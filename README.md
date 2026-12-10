@@ -15,118 +15,116 @@
 
 ---
 
-**MultiTool Relay** connects models from your signed-in **MultiTool Desktop** session to **OpenCode 2** and **T3 Code** on Windows — while keeping full native control of sessions, tools, approvals, skills, MCP servers, and built-in browsers inside whichever client you launch.
+**MultiTool Relay** lets you use models from your signed-in **MultiTool Desktop** app (DeepSeek V4.1 Flash, GigaChat 4 MoA, and more) directly inside **OpenCode 2** and **T3 Code** on Windows.
+
+You don't need to configure projects inside MultiTool — just keep MultiTool Desktop running and signed in. Your projects, file edits, terminal commands, Git workflows, approval prompts, skills, MCP servers, and built-in browsers work inside OpenCode and T3 Code just like built-in models.
 
 > [!NOTE]
-> MultiTool, OpenCode, and T3 Code are separate products. MultiTool Relay is an independent, community-maintained local bridge that connects only to the desktop session already signed in on your machine (`127.0.0.1`).
+> MultiTool, OpenCode, and T3 Code are independent products. MultiTool Relay is a local bridge (`127.0.0.1`) that runs exclusively on your machine using your active MultiTool Desktop session.
 
 ---
 
-## How it works
+## What works
 
-MultiTool handles **model generation only**. The active client harness owns everything else:
+Both **OpenCode 2** and **T3 Code** get the full coding workflow with MultiTool models:
+
+- **Files & code:** reading, searching, editing, and patching files in your workspace.
+- **Terminal:** running shell commands, tests, and build scripts.
+- **Safety & approvals:** interactive approve/deny prompts for edits and commands (choose **Supervised** mode in T3 Code).
+- **Extensions:** project skills (`SKILL.md`), MCP servers, Git integration, and each app's built-in browser.
+- **Attachments:** images (PNG, JPEG, WebP) on all models and PDFs on GigaChat 4 MoA.
+- **Other clients:** the local bridge at `http://127.0.0.1:37923` exposes both OpenAI API (`/v1/chat/completions`) and Anthropic API (`/v1/messages`, e.g. for Claude Code), plus `/health` diagnostics.
 
 ```mermaid
 flowchart LR
-    OC["OpenCode 2 Desktop / CLI"] --> Relay["MultiTool Relay\n127.0.0.1:37923"]
-    T3["T3 Code Desktop\n(OpenCode driver)"] --> Relay
+    OC["OpenCode 2"] --> Relay["MultiTool Relay\n127.0.0.1:37923"]
+    T3["T3 Code"] --> Relay
+    Other["OpenAI / Anthropic\nclients"] --> Relay
     Relay --> MT["MultiTool Desktop\n(signed-in session)"]
     MT --> Models["DeepSeek V4.1 Flash\nGigaChat 4 MoA\nDeepSeek V4 Flash · GigaChat 4"]
 ```
-
-| Client | Connection | What runs where |
-| --- | --- | --- |
-| **OpenCode 2** | Local OpenAI-compatible provider | MultiTool generates replies. OpenCode handles files, shell, approvals, skills, MCP, plugins, subagents, and its built-in browser. |
-| **T3 Code** | Built-in OpenCode driver | T3 presents the chat, approval prompts (**Supervised**), and its native `preview_*` browser. OpenCode runs workspace tools, skills, and MCP using Relay models. |
-| **T3 Code** *(optional)* | Direct ACP v1 agent | MultiTool owns the session directly (text + optional workspace reads). See [ACP.md](ACP.md). |
-| **Claude Code / Anthropic SDK** | Local `/v1/messages` endpoint | Point `ANTHROPIC_BASE_URL` to `http://127.0.0.1:37923` with your local Relay key (`x-api-key` or `Bearer`) to use Relay models in Anthropic-compatible clients. |
 
 ---
 
 ## Requirements
 
-- **Windows 10 or 11 (x64)**
-- **[MultiTool Desktop](https://multitool.works/)** signed in to your account (keep it running while using Relay)
-- **[64-bit CPython 3.11–3.14](https://www.python.org/downloads/windows/)** with `pip` (`python.exe` on `PATH` or Windows `py.exe` launcher)
-- **[OpenCode 2](https://opencode.ai/download)** and/or **[T3 Code Desktop](https://t3.codes/download)**
-  - In **T3-only** mode, Relay can automatically download and SHA-256 verify the pinned OpenCode CLI if OpenCode is not installed.
-  - Node.js 22+ is only needed for the optional direct ACP adapter.
+| Requirement | Notes |
+| --- | --- |
+| **Windows 10 or 11 (64-bit)** | Installs into your user profile — no administrator rights required. |
+| **[MultiTool Desktop](https://multitool.works/)** | Sign in to your account and keep the app running while using Relay. |
+| **[Python 3.11–3.14 (64-bit)](https://www.python.org/downloads/windows/)** | Standard CPython with `pip`. Detected automatically via `PATH` or `py.exe`. |
+| **[OpenCode 2](https://opencode.ai/download)** and/or **[T3 Code](https://t3.codes/download)** | In T3-only mode, the installer can automatically download and verify the required OpenCode CLI if missing. |
 
-Live-tested with **OpenCode 2.3.0–2.5.1** and **T3 Code 0.1.13**.
+Tested with **OpenCode 2.3.0–2.5.1** and **T3 Code 0.1.13**.
 
 ---
 
-## Quick start
+## 1-minute setup
 
-1. Clone this repository or download and extract the ZIP.
-2. Close **T3 Code** before installing or upgrading its provider.
-3. Run the installer from the repository folder (double-click `install.cmd` or run in PowerShell):
+1. Download and extract the repository ZIP (or clone with Git).
+2. Close **T3 Code** if it is currently running.
+3. Double-click **`install.cmd`** or run it from PowerShell in the repository folder:
 
 ```powershell
 .\install.cmd
 ```
 
-*(or `.\install.ps1` directly if PowerShell script execution is enabled)*
+Pick an option from the menu (or pass it directly):
 
-### Installation modes
-
-| Interactive menu | What gets configured | Non-interactive command |
+| Menu option | Best for | Non-interactive command |
 | --- | --- | --- |
-| `1. OpenCode only` | Adds Relay to an installed OpenCode 2. | `.\install.cmd -Target OpenCode` |
-| `2. T3 Code only` | Adds Relay to T3 with a dedicated CLI config (downloads OpenCode CLI if needed). | `.\install.cmd -Target T3` |
-| `3. OpenCode and T3 Code` | Adds Relay to both installed clients. | `.\install.cmd -Target Both` |
+| `1. OpenCode only` | Using Relay in OpenCode 2 only | `.\install.cmd -Target OpenCode` |
+| `2. T3 Code only` | Using Relay in T3 Code only | `.\install.cmd -Target T3` |
+| `3. OpenCode and T3 Code` | Using Relay in both apps | `.\install.cmd -Target Both` |
 
 4. **Restart MultiTool Desktop**, then open your client:
-   - **OpenCode:** select a model under **MultiTool Relay**.
-   - **T3 Code:** select a model under **MultiTool Relay (OpenCode)** and choose **Supervised** for approval prompts.
+   - In **OpenCode**, select a model under **MultiTool Relay**.
+   - In **T3 Code**, select **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash** (select **Supervised** for approval prompts).
 
-Pass `-OpenCodeBinary <path>` to point to a custom OpenCode 2 CLI executable. You can also run `python -B setup_global.py --target opencode|t3|both` directly.
+Use `-OpenCodeBinary <path>` if your OpenCode 2 CLI is in a custom location.
 
 ---
 
-## Diagnostics, upgrades & removal
+## Which model to choose
 
-### Verify installation
+| Model | Tools, MCP & browser | Images | PDF | Recommendation |
+| --- | --- | --- | --- | --- |
+| **MultiTool DeepSeek V4.1 Flash** | Excellent | Yes | No | **Default choice** for coding, shell, MCP, skills, and browser tasks. |
+| **MultiTool GigaChat 4 MoA** | Excellent | Yes | Yes | Best choice when working with PDF documents. |
+| **MultiTool DeepSeek V4 Flash** | Basic | Yes | No | Good for short tasks; may stop early on long multi-step chains. |
+| **MultiTool GigaChat 4** | Basic | Yes | No | Good for simple queries; slower on multi-step workflows. |
+
+### Good to know
+- **Keep MultiTool Desktop running** in the background (you can minimize it).
+- **Responses appear all at once** after each tool-enabled step rather than streaming word-by-word — this is expected.
+- **Audio and video** attachments are not supported.
+
+---
+
+## Verify, upgrade & uninstall
+
+### Run a live health check
 
 ```powershell
-.\install.cmd -Doctor -Live         # OpenCode mode
-.\install.cmd -T3 -Doctor -Live     # T3 or Both mode
+.\install.cmd -Doctor -Live         # OpenCode-only setup
+.\install.cmd -T3 -Doctor -Live     # T3 Code or Both setup
 ```
 
-### Upgrade
+### Upgrade to a newer version
 
-Close T3 Code, download the new version, re-run `.\install.cmd -Target <OpenCode|T3|Both>`, and restart MultiTool. Your local key, custom model limits, projects, and chat history are preserved.
+Close T3 Code, download the latest version, re-run `.\install.cmd -Target <OpenCode|T3|Both>`, and restart MultiTool. Your projects, chats, local key, and custom model limits are preserved.
 
-### Rollback or uninstall
+### Rollback or completely remove
 
 - **Undo the last installer change:** `.\install.cmd -Rollback`
-- **Reversible uninstall** (keeps cached CLI & saved model limits): `.\install.cmd -T3 -Uninstall`
-- **Complete cleanup** (close MultiTool, T3, and OpenCode first):
+- **Temporary disable** (keeps saved model limits): `.\install.cmd -T3 -Uninstall`
+- **Complete removal** (close MultiTool, T3 Code, and OpenCode first):
 
 ```powershell
 .\install.cmd -Uninstall -Purge
 ```
 
-`-Uninstall -Purge` unregisters Relay from MultiTool, OpenCode, and T3 and removes Relay's own data directory, local key, cached CLI, and backups. Your apps, accounts, projects, unrelated providers, and chats remain untouched.
-
----
-
-## Models & compatibility
-
-| Model | Agentic tools & MCP | Vision (PNG/JPEG/WebP) | PDF | Notes |
-| --- | --- | --- | --- | --- |
-| **MultiTool DeepSeek V4.1 Flash** | Recommended | Yes | No | Best all-around model for multi-step coding, skills, MCP, and browser workflows. |
-| **MultiTool GigaChat 4 MoA** | Recommended | Yes | Yes | Supports text and raster PDFs; verified on read/edit/test chains. |
-| **MultiTool DeepSeek V4 Flash** | Short chains | Yes | No | Occasional early stops on long multi-tool chains. |
-| **MultiTool GigaChat 4** | Short chains | Yes | No | Slower on multi-step workflows. |
-
-### Good to know
-
-- **Browser access:** In OpenCode Desktop, Relay uses OpenCode's built-in browser via Code Mode. In T3 Code, the OpenCode browser plugin is disabled automatically so T3 uses its own `preview_*` tools when agent browser access is enabled ([T3 browser docs](https://t3.codes/docs/browser)).
-- **Tool validation & safety:** Every tool call is validated against the harness's JSON Schema before dispatch. Malformed model proposals are retried at most once and never executed outside the harness's permission rules.
-- **Tool-turn buffering:** When tools are enabled, responses are buffered until the step finishes so malformed tool syntax never leaks into the chat UI.
-- **Attachments:** PNG, JPEG, WebP (all models) and PDF (GigaChat 4 MoA) are supported. Audio, video, and remote attachment URLs are rejected.
-- **Limits:** `max_tokens`, `max_completion_tokens`, and forced `tool_choice` are not enforced upstream. See [VALIDATION.md](VALIDATION.md) for the full compatibility matrix.
+Removal only unregisters Relay and deletes its own data folder — your apps, accounts, projects, chats, and other providers remain untouched.
 
 ---
 
@@ -143,8 +141,6 @@ python -B test_hardening.py
 python -B test_install.py
 ```
 
-Pass an OpenCode 2 CLI path to `python -B test_install.py <path-to-opencode>` to include an end-to-end routing and local-key check in an isolated profile.
-
 ---
 
-[Verification & Compatibility](VALIDATION.md) · [Direct ACP Setup](ACP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [License](LICENSE)
+[Compatibility & Verification](VALIDATION.md) · [Direct ACP Setup](ACP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md) · [License](LICENSE)
