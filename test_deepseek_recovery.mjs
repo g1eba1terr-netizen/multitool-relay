@@ -86,6 +86,17 @@ assert.deepEqual(measuredUsage(tokens, tokens), {
 });
 assert.equal(friendlyError(new Error("upstream_incomplete_tool_request")), "UPSTREAM_TOOL_FORMAT");
 
+const alternate='<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="execute">\n<｜｜DSML｜｜ parameter name="code" string="true">return 1;</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>';
+const model41="deepseek-v4.1-flash";
+let alternateReplies=[];
+const alternateCtx={client:{session:{create:async()=>({data:{id:"alt"}}),prompt:async()=>({data:{parts:[{type:"text",text:alternateReplies.shift()}]}})}}};
+const runAlternate=()=>run(alternateCtx,".",{model:model41,messages,tools:[{name:"execute"}]},[{providerID:"deepseek",modelID:model41,variants:[]}],()=>{});
+alternateReplies=[alternate];
+assert.deepEqual(await runAlternate(),{call:{name:"execute",arguments:Object.assign(Object.create(null),{code:"return 1;"})}});
+alternateReplies=[`Surrounding prose. ${alternate}`,alternate.replace('name="execute"','name="unlisted"')];
+await assert.rejects(runAlternate,/native_invalid_tool_call/);
+console.log("PASS DeepSeek V4.1 accepts only the complete alternate envelope with an advertised tool");
+
 const group = {calls:[JSON.parse(original).call,JSON.parse(fresh).call]};
 const ctx = {client:{session:{
   create:async () => ({data:{id:"group"}}),

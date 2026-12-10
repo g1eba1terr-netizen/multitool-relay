@@ -47,11 +47,12 @@ export function decodeCallGroup(obj,tools,parallel){
 export function decodeDeepSeekCall(text,tools){
   return decodeNativeToolCall(text,tools,"DSML");
 }
-export function decodeNativeToolCall(text, tools, dialect, parallel=false) {
+export function decodeNativeToolCall(text, tools, dialect, parallel=false, alternate=false) {
   if(dialect!=="DSML"&&dialect!=="GCML")throw new Error("native_unknown_tool_dialect");
   if(text.length>65536) throw new Error("native_tool_call_too_large");
-  const token="｜"+dialect+"｜";
-  const outer=text.match(new RegExp(String.raw`^<${token}\s*tool_calls>([\s\S]*?)<\/${token}\s*tool_calls>$`,"u"));
+  const token=alternate?"｜｜DSML｜｜":"｜"+dialect+"｜";
+  const tag=alternate?"calls":"tool_calls";
+  const outer=text.match(new RegExp(String.raw`^<${token}\s*${tag}>([\s\S]*?)<\/${token}\s*${tag}>$`,"u"));
   if(!outer)throw new Error("native_invalid_tool_call");
   const invoke=new RegExp(String.raw`^<${token}\s*invoke name="([\w-]{1,64})">([\s\S]*?)<\/${token}\s*invoke>`,"u");
   const argument=new RegExp(String.raw`^<${token}\s*parameter name="([\w.-]{1,128})" string="(true|false)">([\s\S]*?)<\/${token}\s*parameter>`,"u");
@@ -73,7 +74,7 @@ function decodeNativeArguments(text,argument){
   let remain=text.trimStart();
   while(remain){
     const p=remain.match(argument);
-    if(!p||Object.hasOwn(args,p[1])||["__proto__","constructor","prototype"].includes(p[1])||/<\/?｜(?:DSML|GCML)｜/u.test(p[3])){
+    if(!p||Object.hasOwn(args,p[1])||["__proto__","constructor","prototype"].includes(p[1])||/<\/?[｜|]+(?:DSML|GCML)[｜|]+/u.test(p[3])){
       throw new Error("native_invalid_argument");
     }
     try {args[p[1]]=p[2]==="true"?p[3]:JSON.parse(p[3]);}
@@ -99,10 +100,13 @@ function finalAnswer(text) {
   return {answer:text};
 }
 
-function decodeToolReply(text, tools, dialect, requireEnvelope=false, parallel=false) {
+function decodeToolReply(text, tools, dialect, requireEnvelope=false, parallel=false, allowAlternate=false) {
   const input=text.trim();
   if(input.startsWith(answerPrefix)&&input.slice(answerPrefix.length).trim()) {
     return finalAnswer(input.slice(answerPrefix.length).trim());
+  }
+  if(allowAlternate&&/^<｜｜DSML｜｜\s*calls>/u.test(input)&&/<\/｜｜DSML｜｜\s*calls>$/u.test(input)){
+    return decodeNativeToolCall(input,tools,"DSML",parallel,true);
   }
   if(input.startsWith(nativeToolPrefix(dialect))){
     if(!new RegExp(String.raw`<\/｜${dialect}｜\s*tool_calls>$`,"u").test(input))
@@ -236,13 +240,14 @@ export async function run(ctx,dir,job,matches,mark,watch=()=>()=>{},emit=async()
   const text=visibleText(data);
   if(!text)throw new Error("no_text_returned");
   const isDeepSeek=dialect==="DSML";
+  const allowAlternate=job.model==="deepseek-v4.1-flash";
   if(!tools.length){
     if(isDeepSeek)captureUsage(data?.info?.tokens);
     return text;
   }
   let retryDiscovery=false;
   try {
-    const result=decodeToolReply(text,tools,dialect,false,allowParallel);
+    const result=decodeToolReply(text,tools,dialect,false,allowParallel,allowAlternate);
     retryDiscovery=browserAction&&typeof result.answer==="string"&&
       /unavailable|cannot|can.t|not (?:in|available|listed|found)|no (?:T3 |browser |preview )?tools|недоступ|не могу|нет (?:инструмент|доступ)/iu.test(result.answer);
     if(!retryDiscovery){
@@ -265,7 +270,7 @@ export async function run(ctx,dir,job,matches,mark,watch=()=>()=>{},emit=async()
   }});
   if(retry.error||retry.data?.info?.error)throw new Error("session_prompt_failed",{cause:retry.data?.info?.error??retry.error});
   if(variant&&retry.data?.info?.variant!==variant)throw new Error("session_variant_not_confirmed");
-  const result=decodeToolReply(visibleText(retry.data),tools,dialect,true,allowParallel);
+  const result=decodeToolReply(visibleText(retry.data),tools,dialect,true,allowParallel,allowAlternate);
   if(isDeepSeek)captureUsage(data?.info?.tokens,retry.data?.info?.tokens);
   return result;
 }
