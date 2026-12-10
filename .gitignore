@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.log
+*.sqlite*
+*.db
+*.key
+runtime.json
+status.json
+opencode.json
+vendor-r*/
+*.jsonl
+workspace/
+enabled
+debug-events
