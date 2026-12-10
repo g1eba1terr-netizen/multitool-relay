@@ -182,11 +182,14 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     version_cli.write_text('@echo opencode v2.3.0\n',encoding='ascii')
     pwsh=shutil.which('pwsh') or shutil.which('powershell')
 
-    def unified(*args,ok=True):
-        result=subprocess.run([pwsh,'-NoProfile','-File',str(src/'install.ps1'),'-T3',*map(str,args)],
+    def installer(*args,ok=True):
+        result=subprocess.run([pwsh,'-NoProfile','-File',str(src/'install.ps1'),*map(str,args)],
                               env=env,capture_output=True,text=True,timeout=100)
         assert (result.returncode==0)==ok,(args,result.stdout,result.stderr)
         return result.stdout+result.stderr
+
+    def unified(*args,ok=True):
+        return installer('-T3',*args,ok=ok)
 
     assert 'different registration' in unified('-OpenCodeBinary',version_cli,ok=False)
     assert snapshot==[path.read_bytes() for path in (oc,multi,unified_settings)]
@@ -215,6 +218,54 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert (root/'enabled').exists() and 'multitool-opencode' in read(unified_settings)['providerInstances']
     assert read(oc)['providers']['multitool-local']['models']['gigachat-4']['limit']['context']==190000
     print('PASS one PowerShell command installs, rolls back, removes and restores Relay in all three profiles',flush=True)
+
+    legacy_runtime=root.parent/'MultiToolAcp'
+    configured=read(unified_settings)
+    configured['providerInstances']['multitool-relay']={
+        'driver':'acpRegistry','displayName':'MultiTool Relay','enabled':True,
+        'config':{'source':'local','commandArgs':[str(legacy_runtime/name)
+                  for name in ('acp-agent.mjs','acp-runtime.json')]},
+    }
+    write(unified_settings,configured)
+    assert 'Disabled the old direct ACP entry' in unified('-OpenCodeBinary',version_cli)
+    configured=read(unified_settings)
+    legacy=configured['providerInstances']['multitool-relay']
+    assert legacy['displayName']=='MultiTool Relay (ACP)' and not legacy['enabled']
+    legacy['enabled']=True
+    write(unified_settings,configured)
+    assert 'unchanged' in unified('-OpenCodeBinary',version_cli)
+    assert read(unified_settings)['providerInstances']['multitool-relay']['enabled']
+    configured['providerInstances'].pop('multitool-relay')
+    write(unified_settings,configured)
+    print('PASS legacy ACP is renamed and disabled once without blocking explicit opt-in',flush=True)
+
+    cache=root/'tools'/'opencode-2.3.0'/'opencode.exe'
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b'test managed CLI')
+    history=t3_home/'userdata'/'history.db'
+    history.write_bytes(b'test thread history')
+    configured=read(unified_settings)
+    configured['providerInstances']['custom']={'driver':'opencode','config':{'binaryPath':str(cache)}}
+    write(unified_settings,configured)
+    snapshot=[path.read_bytes() for path in (oc,multi,unified_settings)]
+    assert 'Another T3 provider uses a binary' in installer('-Uninstall','-Purge',ok=False)
+    assert (root/'enabled').is_file() and cache.is_file()
+    assert snapshot==[path.read_bytes() for path in (oc,multi,unified_settings)]
+    configured['providerInstances'].pop('custom')
+    write(unified_settings,configured)
+    env['T3CODE_HOME']=str(root/'separate-t3-profile')
+    assert 'An application profile is inside' in installer('-Uninstall','-Purge',ok=False)
+    env['T3CODE_HOME']=str(t3_home)
+    assert cache.is_file() and (root/'enabled').is_file()
+    installer('-Uninstall','-Purge')
+    assert not root.exists()
+    assert read(unified_settings)=={'providerInstances':{'codex':other},'otherSetting':True}
+    assert read(oc)=={'providers':{'fake':{'name':'Other'}}}
+    assert read(multi)=={'plugin':['existing-plugin']}
+    assert version_cli.is_file() and history.read_bytes()==b'test thread history'
+    installer('-Uninstall','-Purge')
+    assert not root.exists()
+    print('PASS complete cleanup removes only Relay data and unregisters both clients',flush=True)
 
     archive=home/'test-cli.zip'
     with ZipFile(archive,'w') as fixture:

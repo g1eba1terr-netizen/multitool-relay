@@ -34,7 +34,7 @@ def acp_provider(args, previous):
         raise SystemExit('Node.js 22 or later must be on PATH.')
     previous = previous or {}
     return {
-        **previous, 'driver': 'acpRegistry', 'displayName': 'MultiTool Relay', 'enabled': True,
+        **previous, 'driver': 'acpRegistry', 'displayName': 'MultiTool Relay (ACP)', 'enabled': True,
         'config': {**previous.get('config', {}), 'source': 'local',
                    'commandPath': node, 'commandArgs': command_args},
     }

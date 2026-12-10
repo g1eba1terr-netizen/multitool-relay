@@ -4,6 +4,7 @@
 
 - Add one-command Windows installation for T3 Code and verified CLI setup when OpenCode is missing.
 - Include T3 registration in rollback, diagnostics and uninstall. Preserve configured model limits across reinstall.
+- Document first-run prerequisites and account requirements, locate supported Python through the Windows launcher, and add one-command cleanup of Relay registrations and local runtime files.
 
 ## 0.1.0-beta.1 · 2026-12-10
 

@@ -1,5 +1,7 @@
 import argparse, json, os, secrets, sys, hashlib, urllib.request, urllib.error, subprocess, tempfile
+import shutil
 from pathlib import Path
+from stat import FILE_ATTRIBUTE_REPARSE_POINT
 from time import strftime
 
 src=Path(__file__).resolve().parent
@@ -84,6 +86,29 @@ def rollback():
     install_transaction({k:None if v["old"] is None else base64.b64decode(v["old"],validate=True) for k,v in history.items()})
     print("Previous files restored. Restart MultiTool and reopen the client that uses Relay.")
 
+def check_purge_root():
+    resolved=root.resolve()
+    if any(profile.resolve().is_relative_to(resolved) for profile in (t3.parent.parent,oc.parent,mt.parent)):
+        raise SystemExit("An application profile is inside the Relay data folder. Move that profile before using -Purge.")
+    try:
+        attributes=getattr(root.lstat(),"st_file_attributes",0)
+    except FileNotFoundError:
+        return
+    if (root.is_symlink() or attributes & FILE_ATTRIBUTE_REPARSE_POINT or not root.is_dir()
+            or resolved!=root.parent.resolve()/"MultiToolOpenCodeBridgeGlobal"):
+        raise SystemExit("Relay data folder is not a regular directory at its standard location. Cleanup stopped.")
+
+
+def purge_runtime():
+    check_purge_root()
+    if root.exists():
+        try:
+            shutil.rmtree(root)
+        except OSError:
+            raise SystemExit("Relay is unregistered. Close MultiTool and any T3 or OpenCode processes still using Relay, then rerun -Uninstall -Purge to delete the remaining files.") from None
+    print("Relay's runtime, cached CLI, local key and installer backups are removed.")
+
+
 def doctor(with_t3=False, live=False):
     if with_t3:
         from opencode_cli import OPENCODE_ID, is_opencode_2
@@ -155,9 +180,11 @@ def main():
     operation.add_argument("--uninstall",action="store_true")
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--t3",action="store_true")
+    parser.add_argument("--purge",action="store_true",help="Remove the managed Relay runtime and T3 registration on uninstall")
     parser.add_argument("--opencode-binary",type=Path)
     args=parser.parse_args()
     if args.live and not args.doctor: parser.error("--live requires --doctor.")
+    if args.purge and not args.uninstall: parser.error("--purge requires --uninstall.")
     if args.opencode_binary and (not args.t3 or args.rollback or args.doctor or args.uninstall):
         parser.error("--opencode-binary requires a T3 installation.")
     if args.rollback:return rollback()
@@ -171,18 +198,39 @@ def main():
     current=providers.get(provider_id)
     keyref="{file:"+((root/"local.key").as_posix())+"}"
     endpoint="http://127.0.0.1:37923/v1"
-    owned=isinstance(current,dict) and current.get("settings",{}).get("baseURL")==endpoint and current.get("settings",{}).get("apiKey")==keyref
+    current_settings=current.get("settings") if isinstance(current,dict) else None
+    owned=isinstance(current_settings,dict) and current_settings.get("baseURL")==endpoint and current_settings.get("apiKey")==keyref
     remove=args.uninstall
     levels={"deepseek-v4.1-flash":("low","medium","high","max"),"deepseek-v4-flash":("low","medium","high","max"),"gigachat-4":("high","low")}
     if current is not None and not owned: raise SystemExit("Provider name collision; existing provider was not changed.")
-    if args.t3:
+    if args.purge: check_purge_root()
+    if args.t3 or args.purge:
         from opencode_cli import OPENCODE_ID, opencode_provider
         settings,before=load(t3)
         instances=settings.get("providerInstances",{})
         if not isinstance(instances,dict): raise SystemExit("Unsupported T3 provider configuration.")
         previous=instances.get(OPENCODE_ID)
         registration=opencode_provider(previous,unregister=remove,binary_path=args.opencode_binary,managed_root=root)
-        if registration!=previous:
+        legacy=instances.get("multitool-relay")
+        legacy_runtime=root.parent/"MultiToolAcp"
+        legacy_config=legacy.get("config") if isinstance(legacy,dict) else None
+        migrate_legacy=(not remove and isinstance(legacy_config,dict) and legacy.get("driver")=="acpRegistry"
+                        and legacy.get("displayName")=="MultiTool Relay" and legacy_config.get("source")=="local"
+                        and legacy_config.get("commandArgs")==[str(legacy_runtime/name)
+                            for name in ("acp-agent.mjs","acp-runtime.json")])
+        if migrate_legacy:
+            instances["multitool-relay"]={**legacy,"enabled":False,"displayName":"MultiTool Relay (ACP)"}
+        if args.purge:
+            runtime=root.resolve()
+            for name,instance in instances.items():
+                if name==OPENCODE_ID or not isinstance(instance,dict) or not isinstance(instance.get("config"),dict):
+                    continue
+                config=instance["config"]
+                executables=(config.get("binaryPath"),config.get("commandPath"))
+                if any(isinstance(path,str) and path and Path(path).expanduser().resolve().is_relative_to(runtime)
+                       for path in executables):
+                    raise SystemExit("Another T3 provider uses a binary in the Relay data folder. Change its binary path before using -Purge.")
+        if registration!=previous or migrate_legacy:
             if remove:
                 instances.pop(OPENCODE_ID)
             else:
@@ -196,7 +244,7 @@ def main():
     elif not remove:
         saved_limits,_=load(targets["limits"])
     if remove:
-        if owned: writes["limits"]=encode(saved_limits)
+        if owned and not args.purge: writes["limits"]=encode(saved_limits)
         providers.pop(provider_id,None)
         if not providers:o.pop("providers",None)
         m["plugin"]=[p for p in plugins if p!=plugin_uri]
@@ -228,8 +276,11 @@ def main():
                   multi=encode(m) if m or mo is not None else None)
     install_transaction(writes,expected)
     if remove:
+        if args.purge: purge_runtime()
         print("Unregistered. Restart MultiTool and reopen the client that uses Relay.")
     elif args.t3:
+        if migrate_legacy:
+            print("Disabled the old direct ACP entry. Old T3 threads are still available; select a Relay OpenCode model for new work.")
         print("Installed for T3 Code. Restart MultiTool, then open T3 and select MultiTool Relay (OpenCode).")
         print("Check the installation with install.ps1 -T3 -Doctor -Live.")
     else:

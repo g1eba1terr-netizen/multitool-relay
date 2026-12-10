@@ -13,7 +13,7 @@ python -B setup_acp.py 'C:\path\to\project' --global-worker --read-only
 python -B setup_t3.py
 ```
 
-Close T3 Code before running the registration commands. Open that folder as a project in MultiTool, then select the same project and **MultiTool Relay** in T3 Code. If MultiTool was already running during setup, restart it. The default runtime is `%LOCALAPPDATA%\MultiToolAcp`, and the default worker port is `37933`.
+Close T3 Code before running the registration commands. Open that folder as a project in MultiTool, then select the same project and **MultiTool Relay (ACP)** in T3 Code. If MultiTool was already running during setup, restart it. The default runtime is `%LOCALAPPDATA%\MultiToolAcp`, and the default worker port is `37933`.
 
 `--global-worker` registers the plugin in MultiTool's own configuration and leaves the project's OpenCode configuration available for OpenCode. The ACP worker still binds its sessions to the chosen project. Omit `--read-only` for a text-only session.
 
