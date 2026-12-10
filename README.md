@@ -39,6 +39,7 @@ flowchart LR
 | **OpenCode 2** | Local OpenAI-compatible provider | MultiTool generates replies. OpenCode handles files, shell, approvals, skills, MCP, plugins, subagents, and its built-in browser. |
 | **T3 Code** | Built-in OpenCode driver | T3 presents the chat, approval prompts (**Supervised**), and its native `preview_*` browser. OpenCode runs workspace tools, skills, and MCP using Relay models. |
 | **T3 Code** *(optional)* | Direct ACP v1 agent | MultiTool owns the session directly (text + optional workspace reads). See [ACP.md](ACP.md). |
+| **Claude Code / Anthropic SDK** | Local `/v1/messages` endpoint | Point `ANTHROPIC_BASE_URL` to `http://127.0.0.1:37923` with your local Relay key (`x-api-key` or `Bearer`) to use Relay models in Anthropic-compatible clients. |
 
 ---
 

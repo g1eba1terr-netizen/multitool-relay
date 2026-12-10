@@ -145,7 +145,15 @@ def doctor(with_t3=False, live=False):
     wanted={"deepseek-v4.1-flash","deepseek-v4-flash","gigachat-4","gigachat-4-moa"}
     if not wanted.issubset(ids) or not wanted.issubset(provider.get("models",{})):
         raise SystemExit("The bridge and OpenCode model lists do not match.")
-    print("OpenCode configuration and local bridge: four models available.")
+    stage=None
+    try:
+        health=call("/health")
+        if isinstance(health,dict) and isinstance(health.get("worker"),dict):
+            stage=health["worker"].get("stage")
+    except (urllib.error.HTTPError,OSError,ValueError):
+        pass
+    suffix=f" (worker: {stage})" if isinstance(stage,str) and stage else ""
+    print(f"OpenCode configuration and local bridge: four models available{suffix}.")
     if not live:return
     try:
         reply=call("/v1/chat/completions",{"model":"deepseek-v4.1-flash","tool_choice":"none","messages":[{"role":"user","content":"Reply with only the number 899."}]})

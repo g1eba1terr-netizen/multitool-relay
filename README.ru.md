@@ -34,6 +34,7 @@ flowchart LR
 
 - **OpenCode 2:** локальный OpenAI-совместимый провайдер **MultiTool Relay**. OpenCode управляет инструментами, правами проекта, навыками, MCP, плагинами и встроенным браузером.
 - **T3 Code:** провайдер **MultiTool Relay (OpenCode)** на встроенном драйвере OpenCode. T3 показывает чат, запросы подтверждения (**Под контролем**) и свой встроенный браузер (`preview_*`).
+- **Claude Code / Anthropic-клиенты:** локальный мост также поддерживает `/v1/messages` (авторизация по `x-api-key` или `Bearer` из `%LOCALAPPDATA%\MultiToolOpenCodeBridgeGlobal\local.key`) и диагностику `GET /health`.
 
 ---
 

@@ -51,7 +51,7 @@ Verified in isolated Windows profiles and CI (`windows-latest`):
 ## Automated test suite
 
 - **Protocol & recovery (`node`):** `test_engine.mjs`, `test_reliability.mjs`, `test_moa_recovery.mjs`, `test_deepseek_recovery.mjs`, `test_acp.mjs` — strict JSON/DSML/GCML parsing, one-shot malformed-tool retry, usage accounting, and direct ACP behavior.
-- **HTTP bridge & hardening (`python`):** `test_bridge.py`, `test_hardening.py` — SSE streaming, JSON Schema validation, opt-in parallel tool-call groups, queue disconnect/cancellation, and idempotency keys.
+- **HTTP bridge & hardening (`python`):** `test_bridge.py`, `test_hardening.py` — OpenAI `/v1/chat/completions`, Anthropic `/v1/messages` (`tool_use`/`tool_result` + SSE), `/health`, JSON Schema validation, opt-in parallel tool-call groups, queue disconnect/cancellation, and idempotency keys.
 - **Installer (`python`):** `test_install.py` — all three targets, interactive menu, `install.cmd`, rollback, uninstall/purge safety checks, and archive SHA-256 verification.
 
 ## Known limitations

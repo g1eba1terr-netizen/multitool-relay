@@ -81,16 +81,93 @@ def valid_usage(u):
   v=details.get(key) if isinstance(details,dict) else None
   if type(v) is int and 0<=v<=total:out[group]={key:v}
  return out
+def anthropic_to_openai(d):
+ out={'model':d.get('model'),'stream':d.get('stream') is True}
+ msgs=[]
+ system=d.get('system')
+ if isinstance(system,str) and system:
+  msgs.append({'role':'system','content':system})
+ elif isinstance(system,list):
+  parts=[b.get('text') for b in system if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)]
+  if len(parts)!=len(system): raise ValueError('Invalid system content block.')
+  if parts: msgs.append({'role':'system','content':'\n'.join(parts)})
+ elif system is not None:
+  raise ValueError('Invalid system field.')
+ incoming=d.get('messages')
+ if not isinstance(incoming,list) or not incoming: raise ValueError('messages required')
+ for m in incoming:
+  if not isinstance(m,dict) or m.get('role') not in ('user','assistant'): raise ValueError('Unsupported message type.')
+  role=m['role']; content=m.get('content')
+  if isinstance(content,str):
+   msgs.append({'role':role,'content':content}); continue
+  if not isinstance(content,list): raise ValueError('Invalid message content.')
+  parts=[]; tool_calls=[]; tool_results=[]
+  for b in content:
+   if not isinstance(b,dict): raise ValueError('Invalid content block.')
+   kind=b.get('type')
+   if kind=='text' and isinstance(b.get('text'),str):
+    parts.append({'type':'text','text':b['text']})
+   elif kind in ('image','document') and isinstance(b.get('source'),dict) and b['source'].get('type')=='base64':
+    mt,data=b['source'].get('media_type'),b['source'].get('data')
+    if not isinstance(mt,str) or not isinstance(data,str): raise ValueError('Invalid attachment block.')
+    url=f'data:{mt};base64,{data}'
+    parts.append({'type':'image_url','image_url':{'url':url}} if kind=='image' else {'type':'file','file':{'file_data':url}})
+   elif kind=='tool_use' and role=='assistant' and isinstance(b.get('id'),str) and isinstance(b.get('name'),str) and isinstance(b.get('input'),dict):
+    tool_calls.append({'id':b['id'],'type':'function','function':{'name':b['name'],'arguments':json.dumps(b['input'])}})
+   elif kind=='tool_result' and role=='user' and isinstance(b.get('tool_use_id'),str):
+    rc=b.get('content','')
+    if isinstance(rc,list):
+     rparts=[]
+     for rb in rc:
+      if isinstance(rb,dict) and rb.get('type')=='text' and isinstance(rb.get('text'),str): rparts.append(rb['text'])
+      else: raise ValueError('Unsupported tool_result block.')
+     rc='\n'.join(rparts)
+    if not isinstance(rc,str): raise ValueError('Invalid tool_result content.')
+    tool_results.append({'role':'tool','tool_call_id':b['tool_use_id'],'content':rc})
+   else:
+    raise ValueError('Unsupported content block.')
+  if tool_results:
+   msgs.extend(tool_results)
+   if parts: msgs.append({'role':'user','content':parts})
+  elif tool_calls:
+   text='\n'.join(p['text'] for p in parts if p.get('type')=='text')
+   msgs.append({'role':'assistant','content':text or None,'tool_calls':tool_calls})
+  else:
+   msgs.append({'role':role,'content':parts})
+ out['messages']=msgs
+ if 'tools' in d:
+  if not isinstance(d['tools'],list): raise ValueError('tools must be an array')
+  converted=[]
+  for t in d['tools']:
+   if not isinstance(t,dict) or not isinstance(t.get('name'),str): raise ValueError('Invalid tool definition')
+   fn={'name':t['name'],'parameters':t.get('input_schema',{})}
+   if isinstance(t.get('description'),str): fn['description']=t['description']
+   converted.append({'type':'function','function':fn})
+  out['tools']=converted
+ tc=d.get('tool_choice')
+ if isinstance(tc,dict) and tc.get('type')=='none': out['tool_choice']='none'
+ return out
+
 class Server(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
  def send(self,code,obj):
   raw=json.dumps(obj).encode()
   self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(raw))); self.end_headers(); self.wfile.write(raw)
  def auth(self):
-  return hmac.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+secret).encode())
+  bearer=hmac.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+secret).encode())
+  apikey=hmac.compare_digest(self.headers.get('x-api-key','').encode(),secret.encode())
+  return bearer or apikey
  def do_GET(self):
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
   if self.path=='/v1/models': return self.send(200,{'object':'list','data':[{'id':m,'object':'model','owned_by':'local'} for m in MODELS]})
+  if self.path=='/health':
+   worker=None
+   try: worker=json.loads((ROOT/'status.json').read_text(encoding='utf-8'))
+   except (OSError,ValueError): pass
+   with lock:
+    queued=sum(1 for j in jobs.values() if j.phase=='queued')
+    running=sum(1 for j in jobs.values() if j.phase=='running')
+   return self.send(200,{'status':'ok','models':list(MODELS),'worker':worker,'queue':{'queued':queued,'running':running,'capacity':4}})
   return self.send(404,{'error':'not found'})
  def do_POST(self):
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
@@ -148,7 +225,11 @@ class Server(BaseHTTPRequestHandler):
        job.phase='done'
       except queue.Full:status,payload=429,{'error':'stream buffer full'}
    return self.send(status,payload)
-  if self.path!='/v1/chat/completions': return self.send(404,{'error':'not found'})
+  anthropic=self.path=='/v1/messages'
+  if self.path not in ('/v1/chat/completions','/v1/messages'): return self.send(404,{'error':'not found'})
+  if anthropic:
+   try: d=anthropic_to_openai(d)
+   except (ValueError,TypeError) as e: return self.send(400,{'type':'error','error':{'type':'invalid_request_error','message':str(e)}})
   model=d.get('model')
   if model not in MODELS: return self.send(404,{'error':{'message':'Model not found.'}})
   variant=self.headers.get('X-MultiTool-Variant') or None
@@ -218,21 +299,35 @@ class Server(BaseHTTPRequestHandler):
   deadline=began+REQUEST_DEADLINE
   job=Job({'model':model,'variant':variant,'messages':clean,'files':files,'tools':list(tools.values()),'stream':streaming,'parallelToolCalls':parallel},reply,streaming,deadline,began+MAX_QUEUE_WAIT)
   base={'id':'chatcmpl-'+jid,'created':int(time.time()),'model':model}
-  def sse(obj):
-   self.wfile.write(('data: '+(obj if isinstance(obj,str) else json.dumps(obj))+'\n\n').encode('utf-8'))
+  msg_id='msg_'+jid
+  def sse(obj,event=None):
+   prefix=(f'event: {event}\n' if event else '')
+   self.wfile.write((prefix+'data: '+(obj if isinstance(obj,str) else json.dumps(obj))+'\n\n').encode('utf-8'))
    self.wfile.flush()
   def chunk(delta,finish=None):
    sse({**base,'object':'chat.completion.chunk','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
+  text_block_open=False
   def start():
    nonlocal started
    if started:return
    self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.send_header('Cache-Control','no-cache'); self.send_header('Connection','close'); self.end_headers()
    started=True
-   chunk({'role':'assistant'})
+   if anthropic:
+    sse({'type':'message_start','message':{'id':msg_id,'type':'message','role':'assistant','model':model,'content':[],'stop_reason':None,'stop_sequence':None,'usage':{'input_tokens':0,'output_tokens':0}}},'message_start')
+   else:
+    chunk({'role':'assistant'})
+  def anthropic_text_delta(piece):
+   nonlocal text_block_open
+   start()
+   if not text_block_open:
+    sse({'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}},'content_block_start')
+    text_block_open=True
+   sse({'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':piece}},'content_block_delta')
   def fail(code,message,label='bridge_error'):
-   err={'error':{'message':message,'type':label,'code':label}}
+   err={'type':'error','error':{'type':label,'message':message}} if anthropic else {'error':{'message':message,'type':label,'code':label}}
    if started:
-    sse(err); sse('[DONE]')
+    if anthropic: sse(err,'error')
+    else: sse(err); sse('[DONE]')
    else: self.send(code,err)
   try:
    with has_job:
@@ -251,8 +346,10 @@ class Server(BaseHTTPRequestHandler):
     if self.peer_gone():return
     if kind=='end':break
     if streaming:
-     start()
-     chunk({'content':result})
+     if anthropic: anthropic_text_delta(result)
+     else:
+      start()
+      chunk({'content':result})
      emitted+=result
    result,usage=result
    if isinstance(result,dict) and isinstance(result.get('error'),str) and result['error'] in UPSTREAM_ERRORS:
@@ -260,6 +357,33 @@ class Server(BaseHTTPRequestHandler):
     return fail(code,message,label)
    try: delta,finish=translate(result,tools,validators,parallel)
    except (ValueError,TypeError,RecursionError):return fail(422,'Invalid tool response; no tool was dispatched.','upstream_tool_format')
+   if anthropic:
+    a_usage={'input_tokens':usage['prompt_tokens'] if usage else 0,'output_tokens':usage['completion_tokens'] if usage else 0}
+    stop_reason='tool_use' if finish=='tool_calls' else 'end_turn'
+    if streaming:
+     if emitted:
+      content=delta.get('content')
+      if not isinstance(content,str) or not content.startswith(emitted):
+       return fail(502,'MultiTool stream differs from its final response.')
+      if content[len(emitted):]: anthropic_text_delta(content[len(emitted):])
+      sse({'type':'content_block_stop','index':0},'content_block_stop')
+     else:
+      start()
+      if 'tool_calls' in delta:
+       for i,call in enumerate(delta['tool_calls']):
+        sse({'type':'content_block_start','index':i,'content_block':{'type':'tool_use','id':call['id'],'name':call['function']['name'],'input':{}}},'content_block_start')
+        sse({'type':'content_block_delta','index':i,'delta':{'type':'input_json_delta','partial_json':call['function']['arguments']}},'content_block_delta')
+        sse({'type':'content_block_stop','index':i},'content_block_stop')
+      elif delta.get('content'):
+       anthropic_text_delta(delta['content'])
+       sse({'type':'content_block_stop','index':0},'content_block_stop')
+     sse({'type':'message_delta','delta':{'stop_reason':stop_reason,'stop_sequence':None},'usage':{'output_tokens':a_usage['output_tokens']}},'message_delta')
+     sse({'type':'message_stop'},'message_stop')
+     return
+    blocks=([{'type':'tool_use','id':c['id'],'name':c['function']['name'],'input':json.loads(c['function']['arguments'])} for c in delta['tool_calls']]
+            if 'tool_calls' in delta else [{'type':'text','text':delta.get('content') or ''}])
+    self.send(200,{'id':msg_id,'type':'message','role':'assistant','model':model,'content':blocks,'stop_reason':stop_reason,'stop_sequence':None,'usage':a_usage})
+    return
    if streaming:
     if emitted:
      content=delta.get('content')
