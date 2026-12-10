@@ -256,7 +256,7 @@ class Server(BaseHTTPRequestHandler):
      match=re.fullmatch(r'data:(image/(?:png|jpeg|webp)|application/pdf'+(r'|audio/wav|video/mp4' if MEDIA_PROBE else '')+r');base64,([A-Za-z0-9+/=]+)',url)
      if not match: return self.send(400,{'error':'Only inline PNG, JPEG, WebP and PDF data URLs are supported; remote URLs are not fetched.'})
      mime,encoded=match.groups()
-     if mime=='application/pdf' and model not in ('gigachat-4-moa','deepseek-v4.1-flash'): return self.send(400,{'error':{'message':'PDF is verified with MultiTool DeepSeek V4.1 Flash and GigaChat 4 MoA.'}})
+     if mime=='application/pdf' and model!='gigachat-4-moa': return self.send(400,{'error':{'message':'PDF is verified only with MultiTool GigaChat 4 MoA.'}})
      try: blob=base64.b64decode(encoded,validate=True)
      except (ValueError,binascii.Error): return self.send(400,{'error':'Invalid attachment encoding.'})
      valid=(mime=='audio/wav' and blob.startswith(b'RIFF') and blob[8:12]==b'WAVE') or (mime=='video/mp4' and blob[4:8]==b'ftyp') or (mime=='image/png' and blob.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and blob.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and blob.startswith(b'RIFF') and blob[8:12]==b'WEBP') or (mime=='application/pdf' and blob.startswith(b'%PDF-'))
