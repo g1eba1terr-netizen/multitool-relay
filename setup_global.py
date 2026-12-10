@@ -338,7 +338,7 @@ def main():
         providers[provider_id]={
           "name":"MultiTool Relay","package":"@opencode/ai/providers/openai-compatible",
           "settings":{"baseURL":endpoint,"apiKey":keyref},
-          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image"]+(["pdf"] if m=="gigachat-4-moa" else []),"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
+          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image"]+(["pdf"] if m in ("gigachat-4-moa","deepseek-v4.1-flash") else []),"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),
               ("deepseek-v4-flash","MultiTool DeepSeek V4 Flash"), ("gigachat-4","MultiTool GigaChat 4"), ("gigachat-4-moa","MultiTool GigaChat 4 MoA")]}
         }

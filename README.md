@@ -32,7 +32,7 @@ Both **OpenCode 2** and **T3 Code** get the full coding workflow with MultiTool 
 - **Terminal:** running shell commands, tests, and build scripts.
 - **Safety & approvals:** interactive approve/deny prompts for edits and commands (choose **Supervised** mode in T3 Code).
 - **Extensions:** project skills (`SKILL.md`), MCP servers, Git integration, and each app's built-in browser.
-- **Attachments:** images (PNG, JPEG, WebP) on all models and PDFs on GigaChat 4 MoA.
+- **Attachments:** images (PNG, JPEG, WebP) on all models and PDFs on DeepSeek V4.1 Flash and GigaChat 4 MoA.
 - **Other clients:** the local bridge at `http://127.0.0.1:37923` exposes both OpenAI API (`/v1/chat/completions`) and Anthropic API (`/v1/messages`, e.g. for Claude Code), plus `/health` diagnostics.
 
 ```mermaid
@@ -89,8 +89,8 @@ Use `-OpenCodeBinary <path>` if your OpenCode 2 CLI is in a custom location.
 
 | Model | Tools, MCP & browser | Images | PDF | Recommendation |
 | --- | --- | --- | --- | --- |
-| **MultiTool DeepSeek V4.1 Flash** | Excellent | Yes | No | **Default choice** for coding, shell, MCP, skills, and browser tasks. |
-| **MultiTool GigaChat 4 MoA** | Excellent | Yes | Yes | Best choice when working with PDF documents. |
+| **MultiTool DeepSeek V4.1 Flash** | Excellent | Yes | Yes | **Default choice** for coding, shell, MCP, skills, PDF, and browser tasks. |
+| **MultiTool GigaChat 4 MoA** | Excellent | Yes | Yes | Strong alternative for multi-step coding and PDF documents. |
 | **MultiTool DeepSeek V4 Flash** | Basic | Yes | No | Good for short tasks; may stop early on long multi-step chains. |
 | **MultiTool GigaChat 4** | Basic | Yes | No | Good for simple queries; slower on multi-step workflows. |
 

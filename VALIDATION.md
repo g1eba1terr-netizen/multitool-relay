@@ -27,12 +27,12 @@ All checks below were executed end-to-end through the real desktop apps, with in
 
 | Model | Agentic tool chains | Reasoning variants | Vision (PNG/JPEG/WebP) | PDF |
 | --- | --- | --- | --- | --- |
-| `deepseek-v4.1-flash` | **Recommended** | `low`, `medium`, `high`, `max` | Yes | Rejected |
+| `deepseek-v4.1-flash` | **Recommended** | `low`, `medium`, `high`, `max` | Yes | Yes |
 | `gigachat-4-moa` | **Recommended** | Default | Yes | Yes (text & raster) |
 | `deepseek-v4-flash` | Short chains (intermittent early stop on long chains) | `low`, `medium`, `high`, `max` | Yes | Rejected |
 | `gigachat-4` | Short chains (slower / timeouts on long chains) | `low`, `high` | Yes | Rejected |
 
-Unsupported inputs (audio, video, remote attachment URLs, oversized files, and PDFs on DeepSeek) are explicitly rejected by the local bridge.
+Unsupported inputs (audio, video, remote attachment URLs, oversized files, and PDFs on models without verified PDF support) are explicitly rejected by the local bridge.
 
 ## Installer & cleanup verification
 
