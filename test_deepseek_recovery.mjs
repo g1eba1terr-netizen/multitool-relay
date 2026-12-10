@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import {setTimeout as sleep} from "node:timers/promises";
+import {run, friendlyError, measuredUsage} from "./engine.mjs";
+
+const model = "deepseek-v4-flash";
+const models = [{providerID:"deepseek", modelID:model, variants:[]}];
+const tools = [{name:"test_tool"}];
+const messages = [{role:"user", content:"Use the test tool if needed."}];
+const call = value => JSON.stringify({call:{name:"test_tool",arguments:{value}}});
+const original = call("discard-me");
+const fresh = call("fresh");
+const answer = '{"answer":"Finished without the tool."}';
+const tokens = {input:20, output:3, reasoning:2, cache:{read:4,write:1}, total:30};
+
+for (const fixture of [
+  {name:"leading prose", first:`Let me use the test tool now. ${original}`, retry:fresh, pause:true},
+  {name:"trailing prose", first:`${original}\nThen I will check the result.`, retry:fresh},
+  {name:"fenced call after prose", first:`First, use the tool.\n\x60\x60\x60json\n${original}\n\x60\x60\x60`, retry:answer},
+  {name:"embedded DSML", first:'I will use it. <｜DSML｜tool_calls><｜DSML｜invoke name="test_tool"></｜DSML｜invoke></｜DSML｜tool_calls>', retry:fresh},
+  {name:"truncated JSON", first:original.slice(0,-1), retry:fresh, stream:false},
+  {name:"second mixed response", first:`Try this. ${original}`, retry:`Try again. ${original}`, error:"upstream_incomplete_tool_request"},
+  {name:"second prose response", first:`Try this. ${original}`, retry:"Still working on it.", error:"upstream_incomplete_tool_request"},
+  {name:"unlisted tool on retry", first:`Try this. ${original}`, retry:fresh.replace("test_tool","unknown"), error:"native_invalid_tool_call"},
+  {name:"two calls on retry", first:`Try this. ${original}`, retry:`${fresh}\n${original}`, error:"upstream_incomplete_tool_request"},
+  {name:"cancellation before retry", first:`Try this. ${original}`, cancelled:true, error:"bridge_job_cancelled"},
+  {name:"whole call", first:fresh, expectedCall:true},
+  {name:"ordinary prose", first:"I can answer this without the test tool."},
+  {name:"explicit answer quotes a call", first:`FINAL_ANSWER: Example ${original}`, sent:`Example ${original}`},
+]) {
+  const prompts = [], deltas = [], stages = [];
+  let receive, usage;
+  const ctx = {client:{session:{
+    create:async () => ({data:{id:"same-session"}}),
+    prompt:async prompt => {
+      prompts.push(prompt);
+      const text = prompts.length === 1 ? fixture.first : fixture.retry;
+      if (prompts.length === 1) {
+        receive?.({type:"session.text.delta", properties:{delta:text.slice(0,30)}});
+        if (fixture.pause) {
+          await sleep(125);
+          assert.deepEqual(deltas, []);
+        }
+        receive?.({type:"session.text.delta", properties:{delta:text.slice(30)}});
+      }
+      return {data:{parts:[{type:"text",text}], info:{tokens}}};
+    },
+  }}};
+  const job = {model, tools, messages, stream:fixture.stream ?? true};
+  const execute = () => run(ctx, ".", job, models, stage => stages.push(stage),
+    (_, listener) => {
+      receive = listener;
+      return () => {receive = undefined;};
+    }, delta => deltas.push(delta), (...attempts) => {usage = measuredUsage(...attempts);},
+    {assertActive:() => {
+      if (fixture.cancelled && stages.includes("retrying_tool_format")) throw new Error("bridge_job_cancelled");
+    }});
+
+  if (fixture.error) await assert.rejects(execute, new RegExp(fixture.error));
+  else {
+    const result = await execute();
+    if (fixture.retry === fresh || fixture.expectedCall) assert.deepEqual(result, JSON.parse(fresh));
+    else if (fixture.retry === answer) assert.deepEqual(result, JSON.parse(answer));
+    else assert.deepEqual(result, {answer:fixture.sent ?? fixture.first});
+    assert.equal(usage?.total_tokens, fixture.retry ? 60 : 30);
+  }
+  assert.equal(prompts.length, fixture.retry ? 2 : 1);
+  assert.ok(prompts.every(p => p.body.tools["*"] === false && p.path.id === "same-session"));
+  if (fixture.retry) assert.ok(!prompts[1].body.parts[0].text.includes("discard-me"));
+  assert.equal(deltas.join(""), fixture.sent ?? "");
+  assert.equal(receive, undefined);
+  console.log(`PASS ${fixture.name}`);
+}
+
+assert.equal(measuredUsage(tokens, undefined), undefined);
+assert.deepEqual(measuredUsage(tokens, tokens), {
+  prompt_tokens:50, completion_tokens:10, total_tokens:60,
+  prompt_tokens_details:{cached_tokens:8}, completion_tokens_details:{reasoning_tokens:4},
+});
+assert.equal(friendlyError(new Error("upstream_incomplete_tool_request")), "UPSTREAM_TOOL_FORMAT");
+
+const group = {calls:[JSON.parse(original).call,JSON.parse(fresh).call]};
+const ctx = {client:{session:{
+  create:async () => ({data:{id:"group"}}),
+  prompt:async () => ({data:{parts:[{type:"text",text:JSON.stringify(group)}]}}),
+}}};
+const executeGroup = parallelToolCalls => run(ctx,".",{model,tools,messages,parallelToolCalls},models,()=>{});
+assert.deepEqual(await executeGroup(true),group);
+await assert.rejects(()=>executeGroup(false),/native_invalid_tool_call/);

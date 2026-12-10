@@ -1,22 +1,76 @@
-# MultiTool → OpenCode Bridge · R7.3 beta
+# MultiTool Relay
 
-Windows x64. Install Python with pip (bundled wheels for CPython 3.11–3.14; live-tested on 3.14), MultiTool and OpenCode Desktop. MultiTool must already be signed in through its normal UI.
+[Русский](README.ru.md)
 
-From the extracted directory:
+Use models from your signed-in **MultiTool Desktop** in **OpenCode** or connect **MultiTool as an ACP agent** in **T3 Code**.
 
-- Install/update: run install.ps1 from PowerShell, then start or restart MultiTool. Reopen OpenCode or run opencode reload if needed.
-- Check: install.ps1 -Doctor. Add -Live for one short DeepSeek request.
-- Roll back the last bridge file/config change: install.ps1 -Rollback. Restart MultiTool to load it.
-- Unregister the bridge: install.ps1 -Uninstall.
+Windows x64 · Beta · MIT · Community-maintained
 
-The installer uses hash-pinned, bundled validator wheels and does not fetch packages from the internet. It keeps valid configured context limits when updating. Local validator files may remain after rollback or uninstallation; they are inert without this bridge. A fresh installation uses conservative defaults.
+| Client | Connection | What runs where |
+| --- | --- | --- |
+| OpenCode 2 | Local OpenAI-compatible provider | MultiTool generates responses. OpenCode handles tools, approvals, skills and MCP. |
+| T3 Code | Local ACP v1 agent | MultiTool keeps its own session and can read files in the registered project with the optional read-only mode. |
 
-## R7.3
+Relay connects to the desktop session already signed in on this machine. MultiTool, OpenCode and T3 Code are separate products. This is an independent project.
 
-- Validates tool arguments against the supplied JSON Schema, including nested fields. Remote schema references are not retrieved. Uses the standard Draft2020-12 validator and its local registry. Invalid request/tool catalog returns 400; invalid tool response returns 422 and is not dispatched. OpenCode owns permissions and tool execution.
-- Drops disconnected queued clients, releases disconnected active client slots, refuses late and repeated worker results, and attempts to abort the associated MultiTool session when its SDK supports it. The client queue and the upstream worker are separate. Immediate stop of generation or token billing is not guaranteed.
-- Accepts an optional Idempotency-Key HTTP request header. An admitted key is not admitted again during the 10-minute in-memory window. This is not persisted and does not guess a key when a client omits it. The bridge cannot guarantee exactly-once shell execution across restarts or arbitrary client retries.
-- Preserves the R7.2 MoA GCML/JSON recovery and DeepSeek token usage reporting.
+## Requirements
 
-See VALIDATION.md. Run node test_engine.mjs, node test_reliability.mjs, node test_moa_recovery.mjs, python test_bridge.py, python test_hardening.py, and python test_install.py to verify locally.
+- Windows x64 and a signed-in MultiTool Desktop.
+- CPython 3.11–3.14 with pip. The OpenCode installer ships hash-pinned validator wheels for offline installation.
+- OpenCode 2 or T3 Code with local ACP providers as applicable. Use Node.js 22 or later for ACP.
+- Live-tested with OpenCode 2.3.0 and T3 Code 0.1.13.
 
+## Quick start
+
+Run commands from this repository in PowerShell.
+
+### OpenCode
+
+```powershell
+.\install.ps1
+```
+
+Restart MultiTool and reopen OpenCode. Select a model under **MultiTool Relay**. The provider ID is `multitool-local`, which keeps existing model selections routable.
+
+```powershell
+.\install.ps1 -Doctor
+.\install.ps1 -Doctor -Live
+```
+
+Use `-Rollback` to restore the most recent installer change or `-Uninstall` to unregister the provider. Restart MultiTool after either operation.
+
+### T3 Code
+
+Close T3 Code. Register the intended project and add the local ACP provider:
+
+```powershell
+python -B setup_acp.py 'C:\path\to\project' --global-worker --read-only
+python -B setup_t3.py
+```
+
+Open the registered folder in MultiTool and restart it if it was already running during setup. In T3 Code, add that same folder as a project and choose **MultiTool Relay**. Omit `--read-only` for a text-only agent. See [ACP setup](ACP.md) for manual registration, multiple projects and removal.
+
+## Compatibility
+
+- OpenCode tools, skills, local MCP, plugins and subagents were tested with DeepSeek V4.1 Flash. GigaChat 4 MoA passed a combined read/edit/test workflow. Older V4 Flash and ordinary GigaChat 4 have intermittent failures on longer chains.
+- Clients can request parallel tool-call groups explicitly. The bridge validates each call before it returns the group. Tool-format recovery is limited to one retry.
+- PNG, JPEG and WebP inputs are supported. PDF is available with GigaChat 4 MoA. Audio, video and remote attachment URLs are rejected.
+- ACP supports one active prompt per session, live cancellation and model selection. The T3 connection currently covers text and optional read-only access. Shell, file writes, client-supplied MCP, attachments and loading sessions after reconnecting remain outside the current ACP scope.
+- `max_tokens` and `max_completion_tokens` do not enforce a hard upstream limit. Forced tool selection and provider-side billing cutoff are unverified or unsupported. See [validation](VALIDATION.md) for measured results.
+
+## Tests
+
+```powershell
+node test_engine.mjs
+node test_reliability.mjs
+node test_moa_recovery.mjs
+node test_deepseek_recovery.mjs
+node test_acp.mjs
+python -B test_bridge.py
+python -B test_hardening.py
+python -B test_install.py
+```
+
+Pass the OpenCode V2 CLI executable to `python -B test_install.py` for a routing and local-key check in an isolated profile.
+
+[ACP setup](ACP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)

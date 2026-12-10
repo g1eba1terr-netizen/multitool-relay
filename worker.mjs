@@ -101,7 +101,7 @@ export const AutoBridgeGlobal = async (ctx) => {
       const execute=["deepseek-v4.1-flash","deepseek-v4-flash","gigachat-4-moa"].includes(job.model)?run:runLegacy;
       let usage;
       const answer=await execute(ctx,dir,job,matches,mark,watch,
-        (delta)=>req("/delta",{id:job.id,delta},3000),(tokens)=>{usage=measuredUsage(tokens);},control);
+        (delta)=>req("/delta",{id:job.id,delta},3000),(...attempts)=>{usage=measuredUsage(...attempts);},control);
       await probe();
       control.assertActive();
       await req("/finish",{id:job.id,result:answer,usage});

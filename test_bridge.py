@@ -66,6 +66,36 @@ def test():
     assert e.code==422 and json.load(e)['error']['code']=='upstream_tool_format'
    ti.join(5)
    print('PASS HTTP 422 malformed command; no tool dispatched')
+   tool={'type':'function','function':{'name':'fixture','parameters':{'type':'object',
+         'properties':{'value':{'type':'string'}},'required':['value']}}}
+   actions=[{'name':'fixture','arguments':{'value':'first'}},{'name':'fixture','arguments':{'value':'second'}}]
+   def group_request(stream,parallel,group):
+    def finish_group():
+     with req('/claim',{}) as r:job=json.load(r)
+     assert job['parallelToolCalls'] is parallel
+     with req('/finish',{'id':job['id'],'result':{'calls':group}}) as r:assert r.status==200
+    runner=threading.Thread(target=finish_group,daemon=True);runner.start()
+    try:
+     with req('/v1/chat/completions',{**d,'stream':stream,'tools':[tool],'parallel_tool_calls':parallel}) as r:
+      if not stream:
+       choice=json.load(r)['choices'][0]
+       return choice['message']['tool_calls'],choice['finish_reason']
+      chunks=[json.loads(line[6:].strip())['choices'][0] for line in r if line.startswith(b'data: ') and line[6:].strip()!=b'[DONE]']
+      return next(c['delta']['tool_calls'] for c in chunks if 'tool_calls' in c['delta']),chunks[-1]['finish_reason']
+    except urllib.error.HTTPError as err:
+     assert err.code==422 and json.load(err)['error']['code']=='upstream_tool_format'
+     return None
+    finally:runner.join(5)
+   for stream in (False,True):
+    calls,finish=group_request(stream,True,actions)
+    assert finish=='tool_calls' and len({c['id'] for c in calls})==2
+    assert [json.loads(c['function']['arguments'])['value'] for c in calls]==['first','second']
+    if stream:assert [c['index'] for c in calls]==[0,1]
+   prior=(root/'actions.log').read_bytes()
+   assert group_request(True,False,actions) is None
+   assert group_request(True,True,[actions[0],{'name':'fixture','arguments':{'value':2}}]) is None
+   assert (root/'actions.log').read_bytes()==prior
+   print('PASS opt-in tool groups, SSE indexes, and atomic validation before dispatch')
   finally:
    proc.terminate();proc.wait(5)
 test()

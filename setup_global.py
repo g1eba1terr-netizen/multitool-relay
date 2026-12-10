@@ -160,7 +160,7 @@ def main():
                       runtime=encode({"python":sys.executable}),enabled=existing(root/"enabled") or b"")
         if plugin_uri not in plugins:plugins.append(plugin_uri)
         providers[provider_id]={
-          "name":"MultiTool","package":"@opencode/ai/providers/openai-compatible",
+          "name":"MultiTool Relay","package":"@opencode/ai/providers/openai-compatible",
           "settings":{"baseURL":endpoint,"apiKey":keyref},
           "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image"]+(["pdf"] if m=="gigachat-4-moa" else []),"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),

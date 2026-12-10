@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.1.0-beta.1 · 2026-12-10
+
+- Add direct MultiTool sessions in T3 Code through ACP v1, with model selection, continuation, cancellation and optional native project reads.
+- Retain the OpenCode V2 provider and add opt-in parallel tool-call groups with validation before dispatch.
+- Recover once when DeepSeek emits a mixed or incomplete tool reply. Validate the new reply before forwarding a call.
+- Provide Windows registration commands, an offline validator wheelhouse and automated regression checks.
+- Record live coverage and model-specific limitations in [VALIDATION](VALIDATION.md).

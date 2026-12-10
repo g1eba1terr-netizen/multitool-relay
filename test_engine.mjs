@@ -5,7 +5,7 @@ const models=[{providerID:"deepseek",modelID:"deepseek-v4.1-flash",variants:["lo
 for (const [name,tools,first,last,want] of [
  ["text",[],"Привет"," мир!","Привет мир!"],
  ["withTools",[{name:"fake"}],"FINAL_ANSWER: Привет"," мир!","Привет мир!"],
- ["plainWithTools",[{name:"fake"}],"Ordinary prose begins immediately with a longer sentence"," and does not call any tools.","Ordinary prose begins immediately with a longer sentence and does not call any tools."],
+ ["plainWithTools",[{name:"fake"}],"Ordinary prose begins immediately with a longer sentence"," and does not call any tools.",""],
  ["dsml",[{name:"fake"}],"<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"fake\">","\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",""],
  ["wrappedJSON",[{name:"fake"}],"<json>\n",'{\"call\":{\"name\":\"fake\",\"arguments\":{}}}\n</json>',""],
  ["gcml",[{name:"shell"}],'<｜GCML｜tool_calls>\n<｜GCML｜invoke name="shell">\n<｜GCML｜parameter name="command" string="true">','python -B qa_doctor.py</｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>',""],
@@ -32,6 +32,7 @@ for (const [name,tools,first,last,want] of [
  }}};
  const value=await run(ctx,".",job,models,()=>{},(_,cb)=>{recv=cb;return()=>{recv=undefined;};},async d=>{assert.equal(ending,false);values.push(d);});
  assert.equal(values.join(""),want);
+ if(name==="plainWithTools")assert.deepEqual(value,{answer:first+last});
  if(name==="gcml"){assert.equal(value.call.name,"shell");assert.equal(value.call.arguments.command,"python -B qa_doctor.py");}
  if(name==="tool"||name==="dsml"||name==="wrappedJSON")assert.equal(value.call.name,"fake");
  assert.equal(recv,undefined);
@@ -56,4 +57,9 @@ assert.throws(()=>decodeNativeToolCall(real,[{name:"read"}],"GCML"));
 assert.throws(()=>decodeNativeToolCall(real.replace("</｜GCML｜invoke>",""),[{name:"shell"}],"GCML"));
 assert.throws(()=>decodeNativeToolCall(real+real,[{name:"shell"}],"GCML"));
 assert.throws(()=>decodeNativeToolCall(real,[{name:"shell"}],"DSML"));
+const second='<｜GCML｜invoke name="read"></｜GCML｜invoke>';
+const multi=real.replace('</｜GCML｜tool_calls>',second+'</｜GCML｜tool_calls>');
+const multiTools=[{name:"shell"},{name:"read"}];
+assert.throws(()=>decodeNativeToolCall(multi,multiTools,"GCML"));
+assert.deepEqual(decodeNativeToolCall(multi,multiTools,"GCML",true).calls.map(call=>call.name),["shell","read"]);
 console.log("PASS reject unlisted, incomplete, multiple and wrong-dialect GCML calls");

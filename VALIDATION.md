@@ -12,3 +12,49 @@ The archived suite is run against the actual package, separately from the live W
 
 Dependency lock verified by pip from bundled wheels. Context settings remained unchanged.
 Exactly-once terminal execution cannot be guaranteed across all clients and process restarts. Immediate provider-side cancellation and billing effects are not guaranteed.
+
+## DeepSeek V4 Flash recovery, 2026-12-10
+
+Tested with the signed-in MultiTool Desktop, the modified bridge loaded from a separate project, and OpenCode CLI 2.3.0 in a separate profile. The existing bridge installation was left in place.
+
+- Normal reply: OpenCode completed one read of a synthetic fixture and returned the exact marker.
+- Mixed reply with a valid schema: the bridge recorded one format retry and emitted one read. OpenCode completed that read and stopped normally. Its final text included the correct marker and the read output header.
+- Invalid argument schema: the retry reached schema validation, returned HTTP 422, and yielded zero tool calls in OpenCode.
+- The manually created test profile initially used the singular `provider` key and returned `provider.no-route`. The R7.3 installer already writes the OpenCode V2 key `providers`. Using that key in the test profile resolved the routing error.
+- The installer-generated configuration passed a separate OpenCode CLI 2.3.0 smoke test. OpenCode resolved the local key reference and sent the expected model to a synthetic loopback endpoint. The same isolated profile passed reinstall, update, rollback, and uninstall checks.
+
+A supported MultiTool SDK interface that returns structured calls for execution by an external client remains unconfirmed.
+
+## OpenCode 2.3.0 tool integration, 2026-12-10
+
+Live MultiTool Desktop and OpenCode CLI ran synthetic projects. Tool completion events, file contents, and shell output were checked independently of the model's final report.
+
+- DeepSeek V4.1 Flash and GigaChat MoA loaded a project skill, obtained a marker from a local MCP server, read and edited a Python fixture, and ran a shell test that verified the edit.
+- DeepSeek V4 Flash completed skill, MCP, and read in the combined scenario, then reported success prematurely. A separate focused run verified read, edit, and shell on the same model.
+- Ordinary GigaChat 4 completed skill, MCP, and read, then exceeded the 200-second combined test window. A separate read/edit/shell run completed in 156 seconds.
+- DeepSeek V4.1 Flash used one Code Mode `execute` call with `Promise.all` to invoke two OpenCode V2 plugin tools and returned both distinct markers.
+- Local HTTP tests verify opt-in parallel call groups in JSON and SSE. An invalid member or a disabled group yields HTTP 422 before any call is emitted.
+- Both DeepSeek Flash versions returned two indexed SSE calls with distinct IDs from the installed bridge and used both marker results in the next response.
+- DeepSeek V4.1 Flash used a test OpenCode subagent and returned its marker. A separate read of a denied synthetic file failed with Permission denied and exposed no marker.
+- The global OpenCode 2.3.0 profile timed out activating the registry entry for opencode-skill-creator. The official 0.3.8 package loaded through a local V2 wrapper. In the working profile all four bridge models were listed, and a separate skill plus local MCP workflow completed. The old profile file was backed up before replacing registration.
+- An ACP v1 client started OpenCode, selected the bridge model, received a completed read tool event, and got the exact marker with an end_turn stop.
+
+## Remaining compatibility checks, 2026-12-10
+
+Verified on Windows with the installed bridge, MultiTool Desktop, and OpenCode 2.3.0. Attachments and marker strings were synthetic. No bridge runtime files were changed during the audit.
+
+- All 14 advertised model/mode combinations returned the exact marker, including older DeepSeek V4 Flash Max. OpenCode's model selector with the #max suffix also produced a verified Max request. An unsupported MoA mode returned HTTP 400.
+- All four models read a PNG marker. Ordinary GigaChat 4 also read the PNG in Low and High. DeepSeek V4.1 Flash read JPEG and WebP and returned two distinct markers from two images in one request.
+- GigaChat 4 MoA returned the exact marker from both a text PDF and an image-only PDF through the HTTP bridge and through OpenCode file attachments. V4.1 Flash returned the exact marker from an OpenCode PNG attachment.
+- The bridge rejected a PDF on DeepSeek, a remote URL, malformed image data, audio/video media types, five attachments, and an attachment over the local size limit.
+- Live disconnect during streaming reached the worker's cancelled state, emitted no tool call, and allowed the next request to finish. OpenCode ACP also returned cancelled after a text chunk and then end_turn with the exact marker on a new prompt in the same session. Upstream generation and billing cutoff were outside the observed boundary.
+- With the original timeout settings, a queued request timed out at 60.1 seconds with HTTP 503, an active request timed out at 180.0 seconds with HTTP 504, and the late worker result returned HTTP 410. All seven local regression scripts passed.
+- DeepSeek V4.1 Flash reported 336 completion tokens with max_tokens=16 and 696 with max_completion_tokens=16. Those parameters do not enforce a generation limit.
+- tool_choice=none prevented tool calls. tool_choice=required accepted a plain answer, and forcing alpha allowed the model to request beta. Forced selection is not enforced.
+- Ordinary GigaChat 4 Low read the PNG marker in three consecutive probes. The combined audit still failed after 232 seconds, with 10 retries after HTTP 502, a worker session_prompt_failed status, and no tool calls. The separate short read/edit/shell workflow remains verified.
+- Older DeepSeek V4 Flash again ended the combined workflow early after skill and MCP calls. No edit or test was recorded. The separate focused read/edit/shell workflow remains verified.
+
+## MultiTool Relay 0.1.0-beta.1
+
+- Installed both integrations in the regular Windows profiles. T3 Code read a synthetic file through native ACP and repeated its marker in the same chat. OpenCode completed one read through the Relay provider and returned the same exact marker.
+- The local protocol, HTTP and installer suites passed, including scoped T3 provider registration, repeat installation and unregistration.

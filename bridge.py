@@ -194,6 +194,7 @@ class Server(BaseHTTPRequestHandler):
   if not clean: return self.send(400,{'error':'no user messages'})
   try: tools,validators=prepare_tools(d)
   except (ValueError,TypeError,RecursionError) as e:return self.send(400,{'error':{'message':str(e),'code':'invalid_tool_catalog'}})
+  parallel=d.get('parallel_tool_calls') is True
   tag=self.headers.get('Idempotency-Key')
   digest=None
   if tag is not None:
@@ -215,7 +216,7 @@ class Server(BaseHTTPRequestHandler):
   emitted=''
   began=time.monotonic()
   deadline=began+REQUEST_DEADLINE
-  job=Job({'model':model,'variant':variant,'messages':clean,'files':files,'tools':list(tools.values()),'stream':streaming},reply,streaming,deadline,began+MAX_QUEUE_WAIT)
+  job=Job({'model':model,'variant':variant,'messages':clean,'files':files,'tools':list(tools.values()),'stream':streaming,'parallelToolCalls':parallel},reply,streaming,deadline,began+MAX_QUEUE_WAIT)
   base={'id':'chatcmpl-'+jid,'created':int(time.time()),'model':model}
   def sse(obj):
    self.wfile.write(('data: '+(obj if isinstance(obj,str) else json.dumps(obj))+'\n\n').encode('utf-8'))
@@ -257,7 +258,7 @@ class Server(BaseHTTPRequestHandler):
    if isinstance(result,dict) and isinstance(result.get('error'),str) and result['error'] in UPSTREAM_ERRORS:
     code,label,message=UPSTREAM_ERRORS[result['error']]
     return fail(code,message,label)
-   try: delta,finish=translate(result,tools,validators)
+   try: delta,finish=translate(result,tools,validators,parallel)
    except (ValueError,TypeError,RecursionError):return fail(422,'Invalid tool response; no tool was dispatched.','upstream_tool_format')
    if streaming:
     if emitted:
@@ -298,20 +299,29 @@ class Server(BaseHTTPRequestHandler):
  def fail_safe(self,op):
   try:op()
   except (ConnectionResetError,BrokenPipeError,ConnectionAbortedError):pass
-def translate(result,tools,validators):
+def translate(result,tools,validators,parallel=False):
  if isinstance(result,str): return {'role':'assistant','content':result},'stop'
  if 'error' in result: raise ValueError(str(result['error'])[:100])
- if isinstance(result.get('answer'),str) and result['answer'].strip(): return {'role':'assistant','content':result['answer']},'stop'
- action=result.get('call')
- if not isinstance(action,dict) or not isinstance(action.get('name'),str) or action['name'] not in tools:
-  raise ValueError('MultiTool did not return an allowed tool name.')
- name=action['name']
- args=action.get('arguments')
- if not isinstance(args,dict): raise ValueError('Tool arguments must be an object.')
- try:validators[name].validate(args)
- except Exception:raise ValueError("Tool arguments do not match the declared schema") from None
- with (ROOT/'actions.log').open('a',encoding='ascii') as log: log.write(name+'\n')
- return {'role':'assistant','content':None,'tool_calls':[{'id':'call_'+uuid.uuid4().hex,'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]},'tool_calls'
+ if 'calls' in result:
+  actions=result['calls']
+  if not parallel or set(result)!={'calls'} or not isinstance(actions,list) or len(actions)<2:
+   raise ValueError('Invalid or disabled parallel tool call group.')
+ else:
+  if isinstance(result.get('answer'),str) and result['answer'].strip(): return {'role':'assistant','content':result['answer']},'stop'
+  actions=[result.get('call')]
+ calls=[]
+ for action in actions:
+  if not isinstance(action,dict) or not isinstance(action.get('name'),str) or action['name'] not in tools:
+   raise ValueError('MultiTool did not return an allowed tool name.')
+  name=action['name']
+  args=action.get('arguments')
+  if not isinstance(args,dict): raise ValueError('Tool arguments must be an object.')
+  try:validators[name].validate(args)
+  except Exception:raise ValueError("Tool arguments do not match the declared schema") from None
+  calls.append({'id':'call_'+uuid.uuid4().hex,'type':'function','function':{'name':name,'arguments':json.dumps(args)}})
+ with (ROOT/'actions.log').open('a',encoding='ascii') as log:
+  log.writelines(call['function']['name']+'\n' for call in calls)
+ return {'role':'assistant','content':None,'tool_calls':calls},'tool_calls'
 def post(path,data,timeout=28):
  req=urllib.request.Request(f'http://127.0.0.1:{PORT}'+path,json.dumps(data).encode(),{'Authorization':'Bearer '+secret,'Content-Type':'application/json'})
  with urllib.request.urlopen(req,timeout=timeout) as r: return json.load(r)
