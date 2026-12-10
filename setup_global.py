@@ -165,8 +165,8 @@ def doctor(with_t3=False, live=False):
 
 def ensure_vendor(location):
     location.mkdir(parents=True,exist_ok=True)
-    vendor=location/"vendor-r73"
-    check="import sys;sys.path.insert(0,sys.argv[1]);from importlib.metadata import version;from jsonschema import Draft202012Validator; from referencing import Registry; assert version('jsonschema')=='4.25.1'; assert version('rpds-py')=='0.30.0'; Draft202012Validator({'type':'integer'},registry=Registry()).validate(1)"
+    vendor=location/"vendor-r74"
+    check="import sys;sys.path.insert(0,sys.argv[1]);from importlib.metadata import version;from jsonschema import Draft202012Validator; from referencing import Registry; from pypdf import PdfReader; assert version('jsonschema')=='4.25.1'; assert version('rpds-py')=='0.30.0'; assert version('pypdf')=='7.3.1'; Draft202012Validator({'type':'integer'},registry=Registry()).validate(1)"
     def verified(path):
         return subprocess.run([sys.executable,"-I","-c",check,str(path)],capture_output=True,timeout=15).returncode==0
     if vendor.exists():
@@ -338,7 +338,7 @@ def main():
         providers[provider_id]={
           "name":"MultiTool Relay","package":"@opencode/ai/providers/openai-compatible",
           "settings":{"baseURL":endpoint,"apiKey":keyref},
-          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image"]+(["pdf"] if m=="gigachat-4-moa" else []),"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
+          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image","pdf"],"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),
               ("deepseek-v4-flash","MultiTool DeepSeek V4 Flash"), ("gigachat-4","MultiTool GigaChat 4"), ("gigachat-4-moa","MultiTool GigaChat 4 MoA")]}
         }

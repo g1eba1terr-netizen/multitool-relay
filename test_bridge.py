@@ -170,6 +170,45 @@ def test():
     assert err.code==422 and body['type']=='error' and body['error']['type']=='upstream_tool_format'
    tab.join(5)
    print('PASS Anthropic /v1/messages text, SSE streaming, tool_use/tool_result, and 422 validation')
+   # PDF extraction for non-MoA models + native PDF pass-through for GigaChat 4 MoA
+   import base64
+   def make_pdf(text=None):
+    stream=(f'BT /F1 18 Tf 72 720 Td ({text}) Tj ET' if text else '').encode('ascii')
+    objs=[b'1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n',
+          b'2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n',
+          b'3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n',
+          b'4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n',
+          b'5 0 obj << /Length '+str(len(stream)).encode()+b' >> stream\n'+stream+b'\nendstream endobj\n']
+    buf=bytearray(b'%PDF-1.4\n'); offs=[]
+    for o in objs: offs.append(len(buf)); buf.extend(o)
+    xref=len(buf); buf.extend(f'xref\n0 {len(objs)+1}\n0000000000 65535 f \n'.encode())
+    for off in offs: buf.extend(f'{off:010d} 00000 n \n'.encode())
+    buf.extend(f'trailer << /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+    return 'data:application/pdf;base64,'+base64.b64encode(bytes(buf)).decode('ascii')
+   pdf_text_url=make_pdf('PDF-EXTRACT-MARKER-99')
+   pdf_scan_url=make_pdf(None)
+   def ds_pdf_runner():
+    with req('/claim',{}) as r: job=json.load(r)
+    assert not job['files'] and 'PDF-EXTRACT-MARKER-99' in job['messages'][0]['content']
+    with req('/finish',{'id':job['id'],'result':'PDF-EXTRACT-MARKER-99'}) as r: assert r.status==200
+   tpdf=threading.Thread(target=ds_pdf_runner,daemon=True);tpdf.start()
+   with req('/v1/chat/completions',{'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':[{'type':'text','text':'Read PDF'},{'type':'file','file':{'file_data':pdf_text_url}}]}]}) as r:
+    assert json.load(r)['choices'][0]['message']['content']=='PDF-EXTRACT-MARKER-99'
+   tpdf.join(5)
+   try:
+    with req('/v1/chat/completions',{'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':[{'type':'text','text':'Read scan'},{'type':'file','file':{'file_data':pdf_scan_url}}]}]}):
+     raise AssertionError('Expected 400 on scanned PDF for DeepSeek')
+   except urllib.error.HTTPError as err:
+    assert err.code==400 and 'GigaChat 4 MoA' in json.load(err)['error']['message']
+   def moa_pdf_runner():
+    with req('/claim',{}) as r: job=json.load(r)
+    assert len(job['files'])==1 and job['files'][0]['mime']=='application/pdf'
+    with req('/finish',{'id':job['id'],'result':'MOA-PDF-OK'}) as r: assert r.status==200
+   tmoa=threading.Thread(target=moa_pdf_runner,daemon=True);tmoa.start()
+   with req('/v1/chat/completions',{'model':'gigachat-4-moa','messages':[{'role':'user','content':[{'type':'text','text':'Read scan'},{'type':'file','file':{'file_data':pdf_scan_url}}]}]}) as r:
+    assert json.load(r)['choices'][0]['message']['content']=='MOA-PDF-OK'
+   tmoa.join(5)
+   print('PASS text PDF extraction for DeepSeek and native PDF pass-through for GigaChat 4 MoA')
   finally:
    proc.terminate();proc.wait(5)
 test()

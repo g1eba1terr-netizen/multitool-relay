@@ -1,13 +1,14 @@
-import os,sys,json,threading,queue,uuid,time,urllib.request,hmac,re,base64,binascii,socket,select,hashlib,math
+import io,os,sys,json,threading,queue,uuid,time,urllib.request,hmac,re,base64,binascii,socket,select,hashlib,math
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from collections import deque
 from dataclasses import dataclass
 ROOT=Path(__file__).parent
-sys.path.insert(0,str(ROOT/"vendor-r73"))
+sys.path.insert(0,str(ROOT/"vendor-r74"))
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
+from pypdf import PdfReader
 PORT=int(os.environ.get("MT_BRIDGE_PORT","37923"))
 MEDIA_PROBE=False
 MODELS=('deepseek-v4.1-flash','deepseek-v4-flash','gigachat-4','gigachat-4-moa')
@@ -28,6 +29,33 @@ class Job:
  deadline:float
  claim_by:float
  phase:str="queued"
+
+def extract_pdf_text(blob,max_chars=120000):
+ try:
+  reader=PdfReader(io.BytesIO(blob),strict=False)
+  if reader.is_encrypted:
+   raise ValueError('Encrypted PDF is not supported on this model. Use MultiTool GigaChat 4 MoA or decrypt the file.')
+  pages=[]
+  total=0
+  for idx,page in enumerate(reader.pages,1):
+   text=(page.extract_text() or '').strip()
+   if not text: continue
+   block=f'[Page {idx}]\n{text}'
+   if total+len(block)>max_chars:
+    remain=max_chars-total
+    if remain>0: pages.append(block[:remain])
+    pages.append('[PDF text truncated at limit]')
+    break
+   pages.append(block)
+   total+=len(block)
+ except ValueError:
+  raise
+ except Exception:
+  raise ValueError('Could not extract text from PDF.') from None
+ out='\n\n'.join(pages).strip()
+ if not out:
+  raise ValueError('This PDF has no extractable text (scanned PDF). Use MultiTool GigaChat 4 MoA for scanned PDFs.')
+ return out
 
 def strict_pairs(pairs):
  out={}
@@ -239,6 +267,7 @@ class Server(BaseHTTPRequestHandler):
   if not isinstance(msgs,list) or not msgs: return self.send(400,{'error':'messages required'})
   clean=[]
   files=[]
+  attachments=0
   for m in msgs:
    if not isinstance(m,dict): return self.send(400,{'error':'invalid message'})
    role=m.get('role')
@@ -256,15 +285,20 @@ class Server(BaseHTTPRequestHandler):
      match=re.fullmatch(r'data:(image/(?:png|jpeg|webp)|application/pdf'+(r'|audio/wav|video/mp4' if MEDIA_PROBE else '')+r');base64,([A-Za-z0-9+/=]+)',url)
      if not match: return self.send(400,{'error':'Only inline PNG, JPEG, WebP and PDF data URLs are supported; remote URLs are not fetched.'})
      mime,encoded=match.groups()
-     if mime=='application/pdf' and model!='gigachat-4-moa': return self.send(400,{'error':{'message':'PDF is verified only with MultiTool GigaChat 4 MoA.'}})
      try: blob=base64.b64decode(encoded,validate=True)
      except (ValueError,binascii.Error): return self.send(400,{'error':'Invalid attachment encoding.'})
      valid=(mime=='audio/wav' and blob.startswith(b'RIFF') and blob[8:12]==b'WAVE') or (mime=='video/mp4' and blob[4:8]==b'ftyp') or (mime=='image/png' and blob.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and blob.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and blob.startswith(b'RIFF') and blob[8:12]==b'WEBP') or (mime=='application/pdf' and blob.startswith(b'%PDF-'))
-     if not valid or len(blob)>5500000 or len(files)>=4: return self.send(400,{'error':'Invalid file, file too large, or more than four attachments.'})
+     if not valid or len(blob)>5500000 or attachments>=4: return self.send(400,{'error':'Invalid file, file too large, or more than four attachments.'})
+     attachments+=1
      ext={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','application/pdf':'pdf','audio/wav':'wav','video/mp4':'mp4'}[mime]
-     name=f'attachment-{len(files)+1}.{ext}'
-     files.append({'type':'file','mime':mime,'filename':name,'url':url})
-     chunks.append(f'[See attached {name}]')
+     name=f'attachment-{attachments}.{ext}'
+     if mime=='application/pdf' and model!='gigachat-4-moa':
+      try: extracted=extract_pdf_text(blob)
+      except ValueError as err: return self.send(400,{'error':{'message':str(err)}})
+      chunks.append(f'[Extracted text from {name}]\n{extracted}\n[/Extracted text from {name}]')
+     else:
+      files.append({'type':'file','mime':mime,'filename':name,'url':url})
+      chunks.append(f'[See attached {name}]')
     c='\n'.join(chunks)
    if c is None and role=='assistant' and m.get('tool_calls'): c=''
    if not isinstance(c,str) or role not in ('system','developer','user','assistant','tool'): return self.send(400,{'error':{'message':'Unsupported message type.'}})
