@@ -105,3 +105,38 @@ const ctx = {client:{session:{
 const executeGroup = parallelToolCalls => run(ctx,".",{model,tools,messages,parallelToolCalls},models,()=>{});
 assert.deepEqual(await executeGroup(true),group);
 await assert.rejects(()=>executeGroup(false),/native_invalid_tool_call/);
+
+const schemaTools=[{
+  name:"bash",
+  parameters:{type:"object",properties:{command:{type:"string"},description:{type:"string"}},required:["command","description"],additionalProperties:false},
+}];
+let retryPrompts=[], schemaReplies=[];
+const schemaCtx={client:{session:{
+  create:async()=>({data:{id:"schema"}}),
+  prompt:async(req)=>{retryPrompts.push(req.body.parts[0].text); return {data:{parts:[{type:"text",text:schemaReplies.shift()}]}};},
+}}};
+// 1) Missing required argument triggers guided retry
+retryPrompts=[]; schemaReplies=[
+  '{"call":{"name":"bash","arguments":{"command":"git status"}}}',
+  '{"call":{"name":"bash","arguments":{"command":"git status","description":"Check repo status"}}}',
+];
+const r1=await run(schemaCtx,".",{model:model41,tools:schemaTools,messages},[{providerID:"deepseek",modelID:model41,variants:[]}],()=>{});
+assert.equal(r1.call.arguments.description,"Check repo status");
+assert.match(retryPrompts[1],/Missing required parameter\(s\) \[description\]/);
+// 2) Unescaped Windows path backslash in JSON triggers backslash-escape hint
+retryPrompts=[]; schemaReplies=[
+  '{"call":{"name":"bash","arguments":{"command":"cd C:\\Users\\test\\proj","description":"Open folder"}}}'.replace("\\\\Users\\\\test\\\\proj","\\Users\\test\\proj"),
+  '{"call":{"name":"bash","arguments":{"command":"cd C:\\\\Users\\\\test\\\\proj","description":"Open folder"}}}',
+];
+const r2=await run(schemaCtx,".",{model:model41,tools:schemaTools,messages},[{providerID:"deepseek",modelID:model41,variants:[]}],()=>{});
+assert.equal(r2.call.arguments.command,"cd C:\\Users\\test\\proj");
+assert.match(retryPrompts[1],/escape backslashes/);
+// 3) Multiple calls when parallel is disabled triggers single-call hint
+retryPrompts=[]; schemaReplies=[
+  JSON.stringify({calls:[{name:"bash",arguments:{command:"a",description:"a"}},{name:"bash",arguments:{command:"b",description:"b"}}]}),
+  '{"call":{"name":"bash","arguments":{"command":"a","description":"a"}}}',
+];
+const r3=await run(schemaCtx,".",{model:model41,tools:schemaTools,messages,parallelToolCalls:false},[{providerID:"deepseek",modelID:model41,variants:[]}],()=>{});
+assert.equal(r3.call.arguments.command,"a");
+assert.match(retryPrompts[1],/Only one tool call is allowed/);
+console.log("PASS guided retry recovers missing required args, unescaped Windows paths, and disabled parallel calls");

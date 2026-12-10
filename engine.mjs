@@ -32,6 +32,48 @@ const jsonTagPrefix="<json>";
 const nativeToolPrefix=dialect=>"<｜"+dialect+"｜";
 export const parallelInstruction=' For independent tool requests, you may return {"calls":[{"name":"EXACT_TOOL_NAME","arguments":{}},{"name":"EXACT_TOOL_NAME","arguments":{}}]}. Calls in the same response cannot depend on each other.';
 
+function failWithDetail(code,detail){
+  const err=new Error(code);
+  if(detail)err.detail=detail;
+  return err;
+}
+
+function checkCallSchema(call,tools){
+  const tool=tools.find(t=>t.name===call.name);
+  const schema=tool?.parameters;
+  if(!schema||typeof schema!=="object")return null;
+  const args=call.arguments;
+  if(Array.isArray(schema.required)){
+    const missing=schema.required.filter(k=>!Object.hasOwn(args,k));
+    if(missing.length){
+      const allowed=schema.properties&&typeof schema.properties==="object"?` Allowed parameters: [${Object.keys(schema.properties).join(", ")}].`:"";
+      return `Missing required parameter(s) [${missing.join(", ")}] for tool "${call.name}".${allowed}`;
+    }
+  }
+  if(schema.additionalProperties===false&&schema.properties&&typeof schema.properties==="object"){
+    const extra=Object.keys(args).filter(k=>!Object.hasOwn(schema.properties,k));
+    if(extra.length){
+      return `Unexpected parameter(s) [${extra.join(", ")}] for tool "${call.name}". Allowed parameters: [${Object.keys(schema.properties).join(", ")}].`;
+    }
+  }
+  if(schema.properties&&typeof schema.properties==="object"){
+    for(const [k,v] of Object.entries(args)){
+      const prop=schema.properties[k];
+      const expected=prop&&typeof prop==="object"?prop.type:null;
+      if(typeof expected!=="string")continue;
+      const ok=(expected==="string"&&typeof v==="string")||
+        (expected==="number"&&typeof v==="number"&&Number.isFinite(v))||
+        (expected==="integer"&&typeof v==="number"&&Number.isInteger(v))||
+        (expected==="boolean"&&typeof v==="boolean")||
+        (expected==="array"&&Array.isArray(v))||
+        (expected==="object"&&v!==null&&typeof v==="object"&&!Array.isArray(v))||
+        (expected==="null"&&v===null);
+      if(!ok)return `Parameter "${k}" for tool "${call.name}" must be of type ${expected}.`;
+    }
+  }
+  return null;
+}
+
 function validCall(call,tools){
   return call && typeof call==="object" && !Array.isArray(call) && Object.keys(call).length===2 &&
     Object.hasOwn(call,"name") && Object.hasOwn(call,"arguments") &&
@@ -40,6 +82,9 @@ function validCall(call,tools){
 }
 
 export function decodeCallGroup(obj,tools,parallel){
+  if(!parallel&&Object.keys(obj).length===1&&Array.isArray(obj.calls)&&obj.calls.length>=2){
+    throw failWithDetail("native_invalid_tool_call","Only one tool call is allowed per response (parallel tool calls are disabled).");
+  }
   if(!parallel||Object.keys(obj).length!==1||!Array.isArray(obj.calls)||obj.calls.length<2||
     !obj.calls.every(call=>validCall(call,tools)))throw new Error("native_invalid_tool_call");
   return {calls:obj.calls};
@@ -66,6 +111,7 @@ export function decodeNativeToolCall(text, tools, dialect, parallel=false, alter
   }
   if(calls.length===1)return {call:calls[0]};
   if(parallel&&calls.length>1)return {calls};
+  if(!parallel&&calls.length>1)throw failWithDetail("native_invalid_tool_call","Only one tool call is allowed per response (parallel tool calls are disabled).");
   throw new Error("native_invalid_tool_call");
 }
 
@@ -123,7 +169,12 @@ function decodeToolReply(text, tools, dialect, requireEnvelope=false, parallel=f
     let obj;
     try {obj=JSON.parse(fenced??wrapped??input);}
     catch {
-      if(looksLikeCall||requireEnvelope)throw new Error("upstream_incomplete_tool_request");
+      if(looksLikeCall||requireEnvelope){
+        const hint=/\\(?![\\"\/bfnrtu])/.test(fenced??wrapped??input)
+          ?"Invalid JSON syntax: escape backslashes as \\\\ inside JSON strings (for example in Windows file paths)."
+          :undefined;
+        throw failWithDetail("upstream_incomplete_tool_request",hint);
+      }
     }
     if(obj && typeof obj==="object" && !Array.isArray(obj)){
       if(Object.hasOwn(obj,"calls"))return decodeCallGroup(obj,tools,parallel);
@@ -246,8 +297,16 @@ export async function run(ctx,dir,job,matches,mark,watch=()=>()=>{},emit=async()
     return text;
   }
   let retryDiscovery=false;
+  let retryDetail="";
   try {
     const result=decodeToolReply(text,tools,dialect,false,allowParallel,allowAlternate);
+    if(isDeepSeek&&(result.call||result.calls)){
+      const list=result.calls??[result.call];
+      for(const c of list){
+        const problem=checkCallSchema(c,tools);
+        if(problem)throw failWithDetail("native_invalid_argument",problem);
+      }
+    }
     retryDiscovery=browserAction&&typeof result.answer==="string"&&
       /unavailable|cannot|can.t|not (?:in|available|listed|found)|no (?:T3 |browser |preview )?tools|недоступ|не могу|нет (?:инструмент|доступ)/iu.test(result.answer);
     if(!retryDiscovery){
@@ -257,15 +316,17 @@ export async function run(ctx,dir,job,matches,mark,watch=()=>()=>{},emit=async()
   } catch(e){
     const retryableDeepSeekError=isDeepSeek&&["native_invalid_tool_call","native_invalid_argument"].includes(e?.message);
     if(e?.message!=="upstream_incomplete_tool_request"&&!retryableDeepSeekError)throw e;
+    retryDetail=typeof e?.detail==="string"?e.detail:"";
   }
   mark("retrying_tool_format",{model:model.modelID});
   control.assertActive?.();
+  const detailNote=retryDetail?` Specific issue: ${retryDetail}`:"";
   const retry=await ctx.client.session.prompt({path:{id:session.data.id},query,body:{
     model:{providerID:model.providerID,modelID:model.modelID},variant,
     system:systemPrompt,tools:{"*":false},
     parts:[{type:"text",text:(retryDiscovery?
       'The user requested a browser action, and no tools have run in this turn. The top-level catalog can omit nested tools. Call execute with its documented discovery helper to look for browser access, including preview_open and preview_snapshot in T3. ':
-      'Your previous tool request was malformed or used a name or arguments outside the supplied tool catalog. No tool ran. ')+
+      'Your previous tool request was malformed or used a name or arguments outside the supplied tool catalog. No tool ran.'+detailNote+' ')+
       'Consult the catalog and return a new standalone JSON object: {"call":{"name":"EXACT_TOOL_NAME","arguments":{}}}.'+(allowParallel?parallelInstruction:'')+' Omit surrounding prose and do not use DSML, GCML, XML or Markdown fences. If the necessary tool is unavailable or no tool is needed, output {"answer":"your final answer"}.'}]
   }});
   if(retry.error||retry.data?.info?.error)throw new Error("session_prompt_failed",{cause:retry.data?.info?.error??retry.error});
