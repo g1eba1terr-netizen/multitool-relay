@@ -8,11 +8,23 @@ param(
   [Parameter(ParameterSetName='Install')]
   [Parameter(ParameterSetName='Uninstall')]
   [Parameter(ParameterSetName='Doctor')][switch]$T3,
+  [Parameter(ParameterSetName='Install')][ValidateSet('OpenCode','T3','Both')][string]$Target,
   [Parameter(ParameterSetName='Install')][string]$OpenCodeBinary
 )
 $ErrorActionPreference='Stop'
 if($Purge -and -not $Uninstall){throw '-Purge requires -Uninstall.'}
-if($OpenCodeBinary -and -not $T3){throw '-OpenCodeBinary requires -T3.'}
+if($Target -and $T3){throw 'Choose either -Target or the legacy -T3 switch.'}
+if(-not ($Uninstall -or $Rollback -or $Doctor -or $T3 -or $Target)){
+  Write-Host '1. OpenCode only'
+  Write-Host '2. T3 Code only'
+  Write-Host '3. OpenCode and T3 Code'
+  $choices=@{'1'='OpenCode';'2'='T3';'3'='Both'}
+  Write-Host 'Choose 1, 2 or 3 (Enter to cancel): ' -NoNewline
+  $choice=[Console]::ReadLine()
+  if(-not $choice){exit 0}
+  $Target=$choices[$choice.Trim()]
+  if(-not $Target){throw 'Choose 1, 2 or 3, or pass -Target OpenCode, T3 or Both.'}
+}
 
 $python=(Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $pythonArguments=@()
@@ -49,6 +61,7 @@ if($Rollback){$flags+='--rollback'}
 if($Doctor){$flags+='--doctor'}
 if($Live){$flags+='--live'}
 if($T3){$flags+='--t3'}
+if($Target){$flags+=@('--target',$Target.ToLowerInvariant())}
 if($OpenCodeBinary){
   $flags+=@('--opencode-binary',$OpenCodeBinary)
 }

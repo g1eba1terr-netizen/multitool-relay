@@ -18,23 +18,21 @@
 
 Скачайте ZIP репозитория и распакуйте его или клонируйте через Git. Для приватного репозитория потребуется доступ на GitHub. Откройте PowerShell в папке с `install.ps1`. Закройте T3 перед установкой.
 
-**Для T3 Code**
-
-```powershell
-.\install.ps1 -T3
-```
-
-Установщик добавит провайдер в T3, OpenCode и MultiTool. Если OpenCode 2 CLI отсутствует, он скачает проверенный OpenCode 2.3.0 и установит его в каталог Relay. Перезапустите MultiTool, откройте локальный проект в T3 и выберите **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash**. Выберите **Под контролем**, чтобы видеть запросы OpenCode на подтверждение. Диагностика — `.\install.ps1 -T3 -Doctor -Live`.
-
-**Для OpenCode**
-
 ```powershell
 .\install.ps1
 ```
 
-Перезапустите MultiTool и откройте OpenCode. Выберите модель из группы **MultiTool Relay**. Диагностика — `.\install.ps1 -Doctor -Live`.
+| Пункт меню | Что настраивается | Команда без меню |
+| --- | --- | --- |
+| 1. Только OpenCode | Провайдер в установленном OpenCode 2. | `.\install.ps1 -Target OpenCode` |
+| 2. Только T3 Code | Провайдер в T3 и отдельный файл конфигурации Relay для его фонового OpenCode CLI. | `.\install.ps1 -Target T3` |
+| 3. Оба | Провайдер в установленном OpenCode 2 и в T3. | `.\install.ps1 -Target Both` |
 
-Если политика PowerShell запрещает скрипты, те же операции доступны через `python -B setup_global.py --t3` для T3 и `python -B setup_global.py` для OpenCode.
+Установщик проверяет наличие нужных приложений и сообщает, что установить. В режиме «только T3» он найдёт совместимый OpenCode CLI или скачает проверенную версию 2.3.0. Если ваш CLI установлен в нестандартной папке, передайте его полный путь через `-OpenCodeBinary`.
+
+Перезапустите MultiTool и откройте выбранный клиент. В OpenCode выберите модель из группы **MultiTool Relay**. В T3 выберите **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash** и режим **Под контролем**, если хотите видеть запросы на подтверждение. Для проверки используйте `.\install.ps1 -Doctor -Live` в режиме OpenCode или `.\install.ps1 -T3 -Doctor -Live` в режиме T3.
+
+Если политика PowerShell запрещает скрипты, запустите `python -B setup_global.py --target t3`, `--target opencode` или `--target both`.
 
 ## Удаление одной командой
 

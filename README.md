@@ -28,13 +28,17 @@ MultiTool is the only account required for Relay models. The installer generates
 
 Clone the repository or download and extract its ZIP. A private repository requires GitHub access. Run the commands in PowerShell from the folder containing `install.ps1`.
 
-### OpenCode
-
 ```powershell
 .\install.ps1
 ```
 
-Restart MultiTool and reopen OpenCode. Select a model under **MultiTool Relay**. The provider ID is `multitool-local`, which keeps existing model selections routable.
+| Menu | Configuration | Without the menu |
+| --- | --- | --- |
+| 1. OpenCode only | Adds Relay to an installed OpenCode 2. | `.\install.ps1 -Target OpenCode` |
+| 2. T3 Code only | Adds Relay to T3 with a dedicated OpenCode CLI config. | `.\install.ps1 -Target T3` |
+| 3. OpenCode and T3 Code | Adds Relay to both installed clients. | `.\install.ps1 -Target Both` |
+
+The installer checks the required apps. T3-only can download and verify the pinned OpenCode 2.3.0 CLI. Pass `-OpenCodeBinary` for a custom CLI location. Restart MultiTool and reopen your selected client. In OpenCode choose **MultiTool Relay**. In T3 choose a model in **MultiTool Relay (OpenCode)** and use **Supervised** for approval prompts.
 
 ```powershell
 .\install.ps1 -Doctor
@@ -43,19 +47,7 @@ Restart MultiTool and reopen OpenCode. Select a model under **MultiTool Relay**.
 
 Use `-Rollback` to restore the most recent installer change or `-Uninstall` to unregister the provider. Restart MultiTool after either operation.
 
-### T3 Code
-
-Close T3 Code and run this command from the repository.
-
-```powershell
-.\install.ps1 -T3
-```
-
-The installer registers Relay in MultiTool, configures the OpenCode provider and adds it to T3. It uses an existing supported OpenCode 2 CLI or downloads the pinned Windows x64 OpenCode 2.3.0 CLI and verifies its SHA-256. Use `-OpenCodeBinary` with an absolute path for a custom installation. T3 runs the CLI in the background. The OpenCode desktop app is optional.
-
-Restart MultiTool, open T3 Code and select a model under **MultiTool Relay (OpenCode)**. Use **Supervised** in the composer for OpenCode's approval prompts. T3 uses the project's OpenCode configuration, skills and MCP servers.
-
-Run `.\install.ps1 -T3 -Doctor -Live` to check the registration, model catalog and a live reply. If PowerShell policy prevents running scripts, use `python -B setup_global.py --t3` or `python -B setup_global.py` for OpenCode alone.
+Close T3 Code before installing or upgrading its provider. Run `.\install.ps1 -T3 -Doctor -Live` to check the T3 registration, model catalog and a live reply. If PowerShell policy prevents running scripts, run `python -B setup_global.py --target t3` with `t3`, `opencode` or `both` as appropriate.
 
 The T3 installer disables the older default direct ACP registration once. If an existing thread reports an `acpRegistry` session error, switch its model to a MultiTool model under **MultiTool Relay (OpenCode)**. T3 can [carry conversation context when switching providers](https://t3.codes/docs/portable-handoffs).
 

@@ -182,9 +182,9 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     version_cli.write_text('@echo opencode v2.3.0\n',encoding='ascii')
     pwsh=shutil.which('pwsh') or shutil.which('powershell')
 
-    def installer(*args,ok=True):
+    def installer(*args,ok=True,selection=None):
         result=subprocess.run([pwsh,'-NoProfile','-File',str(src/'install.ps1'),*map(str,args)],
-                              env=env,capture_output=True,text=True,timeout=100)
+                              env=env,input=selection,capture_output=True,text=True,timeout=100)
         assert (result.returncode==0)==ok,(args,result.stdout,result.stderr)
         return result.stdout+result.stderr
 
@@ -266,6 +266,34 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     installer('-Uninstall','-Purge')
     assert not root.exists()
     print('PASS complete cleanup removes only Relay data and unregisters both clients',flush=True)
+
+    apps=Path(env['LOCALAPPDATA'])/'Programs'
+    missing=installer('-Target','Both','-OpenCodeBinary',version_cli,ok=False)
+    assert 'Install MultiTool Desktop' in missing and 'Install T3 Code Desktop' in missing
+    assert not root.exists()
+    multi_app=apps/'MultiTool'/'MultiTool.exe'
+    multi_app.parent.mkdir(parents=True)
+    multi_app.touch()
+    assert 'OpenCode 2.0.18' in installer('-Target','OpenCode','-OpenCodeBinary',home/'missing.exe',ok=False)
+    t3_before=unified_settings.read_bytes()
+    menu=installer('-OpenCodeBinary',version_cli,selection='1\n')
+    assert all(label in menu for label in ('OpenCode only','T3 Code only','OpenCode and T3 Code'))
+    assert 'multitool-local' in read(oc)['providers'] and unified_settings.read_bytes()==t3_before
+    installer('-Uninstall','-Purge')
+    t3_app=apps/'t3code'/'T3 Code (Beta).exe'
+    t3_app.parent.mkdir(parents=True)
+    t3_app.touch()
+    open_before=oc.read_bytes()
+    installer('-OpenCodeBinary',version_cli,selection='2\n')
+    t3_only=read(unified_settings)['providerInstances']['multitool-opencode']
+    private=root/'t3-opencode.json'
+    assert t3_only['environment']==[{'name':'OPENCODE_CONFIG','value':str(private),'sensitive':False}]
+    assert 'multitool-local' in read(private)['providers'] and oc.read_bytes()==open_before
+    installer('-Uninstall','-Purge')
+    installer('-OpenCodeBinary',version_cli,selection='3\n')
+    both=read(unified_settings)['providerInstances']['multitool-opencode']
+    assert 'multitool-local' in read(oc)['providers'] and 'environment' not in both and not private.exists()
+    print('PASS interactive menu, dependency checks and isolated configuration for all three install targets',flush=True)
 
     archive=home/'test-cli.zip'
     with ZipFile(archive,'w') as fixture:

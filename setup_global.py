@@ -38,7 +38,7 @@ def emit(p,data):
 modules=("worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py")
 targets={ "open":oc, "multi":mt, **{n:root/n for n in modules},
     "work":root/"workspace"/"opencode.json", "runtime":root/"runtime.json", "enabled":root/"enabled",
-    "t3":t3, "limits":root/"model-limits.json"}
+    "t3":t3, "limits":root/"model-limits.json", "t3_open":root/"t3-opencode.json"}
 rollback_path=root/"rollback-local.json"
 
 def existing(p):
@@ -110,6 +110,7 @@ def purge_runtime():
 
 
 def doctor(with_t3=False, live=False):
+    open_config=oc
     if with_t3:
         from opencode_cli import OPENCODE_ID, is_opencode_2
         settings,_=load(t3)
@@ -119,8 +120,11 @@ def doctor(with_t3=False, live=False):
         binary=driver.get("binaryPath") if isinstance(driver,dict) else None
         if not isinstance(binary,str) or not is_opencode_2(Path(binary)):
             raise SystemExit("T3: MultiTool Relay (OpenCode) is missing, disabled, or its OpenCode 2 CLI does not work.")
+        if any(isinstance(item,dict) and item.get("name")=="OPENCODE_CONFIG" and item.get("value")==str(targets["t3_open"])
+               for item in (entry.get("environment") or [])):
+            open_config=targets["t3_open"]
         print("T3 Code registration and OpenCode 2 CLI verified.")
-    o,_=load(oc); m,_=load(mt)
+    o,_=load(open_config); m,_=load(mt)
     provider=o.get("providers",{}).get(provider_id,{})
     if provider.get("settings",{}).get("baseURL")!="http://127.0.0.1:37923/v1":
         raise SystemExit("OpenCode: MultiTool provider not installed.")
@@ -172,6 +176,38 @@ def ensure_vendor(location):
     return vendor
 
 
+def installed_desktop(folder, names):
+    locations=[Path(os.environ["LOCALAPPDATA"])/"Programs"]
+    locations.extend(Path(os.environ[key]) for key in ("ProgramFiles","ProgramFiles(x86)") if os.environ.get(key))
+    for name in names:
+        if shutil.which(name) or any((location/folder/name).is_file() for location in locations):
+            return True
+    if sys.platform=="win32":
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+            for name in names:
+                try:
+                    with winreg.OpenKey(hive,rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}") as key:
+                        if Path(os.path.expandvars(winreg.QueryValue(key,None).strip('"'))).is_file(): return True
+                except OSError:
+                    continue
+    return False
+
+
+def check_desktops(with_t3):
+    missing=[]
+    if installed_desktop("MultiTool",("MultiTool.exe",)):
+        print("Found MultiTool Desktop. Sign in there before running the live check.",flush=True)
+    else:
+        missing.append("Install MultiTool Desktop from https://multitool.works/ and sign in.")
+    if with_t3:
+        if installed_desktop("t3code",("T3 Code.exe","T3 Code (Beta).exe","T3 Code (Alpha).exe","T3 Code (Nightly).exe")):
+            print("Found T3 Code Desktop.",flush=True)
+        else:
+            missing.append("Install T3 Code Desktop from https://t3.codes/download.")
+    return missing
+
+
 def main():
     parser=argparse.ArgumentParser(description="Install MultiTool Relay for OpenCode and optionally T3 Code.")
     operation=parser.add_mutually_exclusive_group()
@@ -180,18 +216,35 @@ def main():
     operation.add_argument("--uninstall",action="store_true")
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--t3",action="store_true")
+    parser.add_argument("--target",choices=("opencode","t3","both"))
     parser.add_argument("--purge",action="store_true",help="Remove the managed Relay runtime and T3 registration on uninstall")
     parser.add_argument("--opencode-binary",type=Path)
     args=parser.parse_args()
     if args.live and not args.doctor: parser.error("--live requires --doctor.")
     if args.purge and not args.uninstall: parser.error("--purge requires --uninstall.")
-    if args.opencode_binary and (not args.t3 or args.rollback or args.doctor or args.uninstall):
-        parser.error("--opencode-binary requires a T3 installation.")
+    if args.target and (args.t3 or args.rollback or args.doctor or args.uninstall):
+        parser.error("--target is only for installation and cannot be combined with --t3.")
+    if args.opencode_binary and (not (args.t3 or args.target) or args.rollback or args.doctor or args.uninstall):
+        parser.error("--opencode-binary requires an installation target.")
     if args.rollback:return rollback()
     if args.doctor:return doctor(args.t3,args.live)
-    o,oo=load(oc); m,mo=load(mt)
+    with_t3=args.t3 or args.target in ("t3","both")
+    open_slot="t3_open" if args.target=="t3" else "open"
+    if args.target:
+        missing=check_desktops(with_t3)
+        if args.target in ("opencode","both"):
+            from opencode_cli import resolve_opencode_cli
+            try:
+                args.opencode_binary=resolve_opencode_cli(root,explicit=args.opencode_binary,allow_download=False)
+            except SystemExit as error:
+                missing.append(str(error))
+            else:
+                print(f"Found OpenCode 2 CLI: {args.opencode_binary}",flush=True)
+        if missing:
+            raise SystemExit("Installation prerequisites:\n"+"\n".join(missing)+"\nRelay configuration was not changed.")
+    o,oo=load(targets[open_slot]); m,mo=load(mt)
     writes={}
-    expected={"open":oo,"multi":mo}
+    expected={open_slot:oo,"multi":mo}
     providers=o.setdefault("providers",{})
     plugins=m.setdefault("plugin",[])
     if not isinstance(providers,dict) or not isinstance(plugins,list): raise SystemExit("Unsupported configuration types.")
@@ -204,13 +257,20 @@ def main():
     levels={"deepseek-v4.1-flash":("low","medium","high","max"),"deepseek-v4-flash":("low","medium","high","max"),"gigachat-4":("high","low")}
     if current is not None and not owned: raise SystemExit("Provider name collision; existing provider was not changed.")
     if args.purge: check_purge_root()
-    if args.t3 or args.purge:
+    if with_t3 or args.purge:
         from opencode_cli import OPENCODE_ID, opencode_provider
         settings,before=load(t3)
         instances=settings.get("providerInstances",{})
         if not isinstance(instances,dict): raise SystemExit("Unsupported T3 provider configuration.")
         previous=instances.get(OPENCODE_ID)
         registration=opencode_provider(previous,unregister=remove,binary_path=args.opencode_binary,managed_root=root)
+        if registration is not None:
+            from opencode_cli import configure_t3_open_code
+            registration=configure_t3_open_code(registration,targets["t3_open"],open_slot=="t3_open")
+            if args.target=="t3":
+                print(f"OpenCode CLI for T3: {registration['config']['binaryPath']}",flush=True)
+        if remove:
+            writes["t3_open"]=None
         legacy=instances.get("multitool-relay")
         legacy_runtime=root.parent/"MultiToolAcp"
         legacy_config=legacy.get("config") if isinstance(legacy,dict) else None
@@ -272,16 +332,17 @@ def main():
                 if merged["output"]<merged["context"] and merged.get("input",1)<=merged["context"]:
                     new_model["limit"]=merged
     if remove:writes["enabled"]=None
-    writes.update(open=encode(o) if o or oo is not None else None,
-                  multi=encode(m) if m or mo is not None else None)
+    writes[open_slot]=encode(o) if o or oo is not None else None
+    writes["multi"]=encode(m) if m or mo is not None else None
     install_transaction(writes,expected)
     if remove:
         if args.purge: purge_runtime()
         print("Unregistered. Restart MultiTool and reopen the client that uses Relay.")
-    elif args.t3:
+    elif with_t3:
         if migrate_legacy:
             print("Disabled the old direct ACP entry. Old T3 threads are still available; select a Relay OpenCode model for new work.")
-        print("Installed for T3 Code. Restart MultiTool, then open T3 and select MultiTool Relay (OpenCode).")
+        clients="OpenCode and T3 Code" if open_slot=="open" else "T3 Code"
+        print(f"Installed for {clients}. Restart MultiTool and reopen the selected clients.")
         print("Check the installation with install.ps1 -T3 -Doctor -Live.")
     else:
         print("Installed. Start or restart MultiTool and reload OpenCode settings. Run install.ps1 -Doctor -Live to check.")

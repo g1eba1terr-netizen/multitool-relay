@@ -61,7 +61,7 @@ def install_pinned_cli(target):
     return target
 
 
-def resolve_opencode_cli(root, previous=None, explicit=None):
+def resolve_opencode_cli(root, previous=None, explicit=None, *, allow_download=True):
     if explicit:
         candidate = Path(explicit).expanduser().resolve()
         if not is_opencode_2(candidate):
@@ -69,11 +69,13 @@ def resolve_opencode_cli(root, previous=None, explicit=None):
         return candidate
     managed = root / 'tools' / f'opencode-{VERSION}' / 'opencode.exe'
     desktop = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'ai.opencode.desktop' / 'resources' / 'opencode-cli.exe'
-    for value in (previous, shutil.which('opencode'), shutil.which('opencode-cli'), desktop):
+    for value in (previous, shutil.which('opencode'), shutil.which('opencode-cli'), shutil.which('opencode2'), desktop):
         if value:
             candidate = Path(value).expanduser().resolve()
             if candidate != managed and is_opencode_2(candidate):
                 return candidate
+    if not allow_download:
+        raise SystemExit('OpenCode 2 CLI was not found. Install OpenCode 2 from https://opencode.ai/download, pass -OpenCodeBinary, or select T3 only to let Relay install a private CLI.')
     if managed.is_file() and sha256(managed) == CLI_SHA256:
         return managed
     print(f'Installing OpenCode CLI {VERSION} for T3 Code.', flush=True)
@@ -107,3 +109,21 @@ def opencode_provider(previous, *, unregister=False, binary_path=None, managed_r
         **previous, 'driver': 'opencode', 'displayName': name, 'enabled': True,
         'config': {**config, 'binaryPath': str(binary)},
     }
+
+
+def configure_t3_open_code(registration, config_file, use_private_config):
+    environment = registration.get('environment', [])
+    if not isinstance(environment, list) or not all(isinstance(item, dict) for item in environment):
+        raise SystemExit('The Relay T3 provider has unsupported environment settings.')
+    managed = {'name':'OPENCODE_CONFIG', 'value':str(config_file), 'sensitive':False}
+    updated = [item for item in environment if not (item.get('name') == managed['name']
+               and item.get('value') == managed['value'])]
+    if use_private_config:
+        if any(item.get('name') == managed['name'] for item in updated):
+            raise SystemExit('The Relay T3 provider already has a custom OPENCODE_CONFIG. Remove that override before selecting T3 only.')
+        updated.append(managed)
+    if updated:
+        registration['environment'] = updated
+    else:
+        registration.pop('environment', None)
+    return registration
