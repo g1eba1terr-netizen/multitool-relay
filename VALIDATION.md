@@ -70,3 +70,5 @@ Verified on Windows with the installed bridge, MultiTool Desktop, and OpenCode 2
 
 - `install.ps1 -T3` created the MultiTool, OpenCode and T3 registrations on an isolated Windows profile with no OpenCode CLI. It downloaded the pinned Windows x64 release, verified both hashes, and the installed CLI reported `opencode v2.3.0`.
 - Installer regression tests cover repeat install, rollback of all three configurations, uninstall and reinstall with custom model limits, provider ID collision, invalid binaries and ZIP hash mismatch.
+- The Windows installation was unregistered and restored from a fresh GitHub clone of installer revision `6d80e2d`. The three registrations, all four custom model limits and other provider settings matched after reinstallation. A second run reported no changes. The live diagnostic found four models and received the expected DeepSeek reply.
+- After reinstall, T3 ran a new DeepSeek V4.1 Flash thread that returned independent markers from a file, a project skill and local MCP. A follow-up edited the fixture and reported the expected shell output. The edit was verified on disk, and an earlier T3 thread was still available.

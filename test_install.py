@@ -126,8 +126,9 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     other={'driver':'codex','enabled':False}
     write(settings,{'providerInstances':{'codex':other}})
 
-    def install_script(script,*args,ok=True):
-        result=subprocess.run([sys.executable,str(src/script),*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
+    def install_script(script,*args,ok=True,test_env=None):
+        result=subprocess.run([sys.executable,str(src/script),*map(str,args)],env=test_env or env,
+                              capture_output=True,text=True,timeout=20)
         assert (result.returncode==0)==ok,(script,result.stdout,result.stderr)
         return result.stdout+result.stderr
 
@@ -151,12 +152,12 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     native_cli.parent.mkdir(parents=True)
     native_cli.touch()
     native_args=('--opencode','--settings',settings)
-    install_script('setup_t3.py',*native_args)
+    install_script('setup_t3.py',*native_args,test_env={**env,'PATH':str(home)})
     native=read(settings)['providerInstances']
     assert native['codex']==other
     assert native['multitool-opencode']=={
         'displayName':'MultiTool Relay (OpenCode)', 'driver':'opencode', 'enabled':True,
-        'config':{'binaryPath':str(native_cli)},
+        'config':{'binaryPath':str(native_cli.resolve())},
     }
     before=settings.read_bytes()
     backup_count=len(list(t3.glob('settings.json.relay-*.bak')))
@@ -194,7 +195,7 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     original=[path.read_bytes() for path in (oc,multi,unified_settings)]
     unified('-OpenCodeBinary',version_cli)
     after=[path.read_bytes() for path in (oc,multi,unified_settings)]
-    assert read(unified_settings)['providerInstances']['multitool-opencode']['config']['binaryPath']==str(version_cli)
+    assert read(unified_settings)['providerInstances']['multitool-opencode']['config']['binaryPath']==str(version_cli.resolve())
     assert read(unified_settings)['providerInstances']['codex']==other
     assert read(oc)['providers']['fake']['name']=='Other'
     assert read(multi)['plugin'][0]=='existing-plugin'
