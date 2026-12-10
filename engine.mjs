@@ -327,7 +327,7 @@ export async function run(ctx,dir,job,matches,mark,watch=()=>()=>{},emit=async()
     parts:[{type:"text",text:(retryDiscovery?
       'The user requested a browser action, and no tools have run in this turn. The top-level catalog can omit nested tools. Call execute with its documented discovery helper to look for browser access, including preview_open and preview_snapshot in T3. ':
       'Your previous tool request was malformed or used a name or arguments outside the supplied tool catalog. No tool ran.'+detailNote+' ')+
-      'Consult the catalog and return a new standalone JSON object: {"call":{"name":"EXACT_TOOL_NAME","arguments":{}}}.'+(allowParallel?parallelInstruction:'')+' Omit surrounding prose and do not use DSML, GCML, XML or Markdown fences. If the necessary tool is unavailable or no tool is needed, output {"answer":"your final answer"}.'}]
+      'Consult the catalog and return a new standalone JSON object: {"call":{"name":"EXACT_TOOL_NAME","arguments":{}}}.'+(allowParallel?parallelInstruction:'')+' Omit surrounding prose and do not use DSML, GCML, XML or Markdown fences. If the necessary tool is unavailable or no tool is needed, start with FINAL_ANSWER: followed by your answer (or output {"answer":"your final answer"}).'}]
   }});
   if(retry.error||retry.data?.info?.error)throw new Error("session_prompt_failed",{cause:retry.data?.info?.error??retry.error});
   if(variant&&retry.data?.info?.variant!==variant)throw new Error("session_variant_not_confirmed");
