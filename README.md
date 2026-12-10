@@ -47,7 +47,7 @@ The installer checks the required apps. T3-only can download and verify the pinn
 
 Use `-Rollback` to restore the most recent installer change or `-Uninstall` to unregister the provider. Restart MultiTool after either operation.
 
-Close T3 Code before installing or upgrading its provider. Run `.\install.ps1 -T3 -Doctor -Live` to check the T3 registration, model catalog and a live reply. If PowerShell policy prevents running scripts, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` or `python -B setup_global.py --target t3` with `t3`, `opencode` or `both` as appropriate.
+Close T3 Code before installing or upgrading its provider. Run `.\install.ps1 -T3 -Doctor -Live` to check the T3 registration, model catalog and a live reply. If PowerShell policy prevents running scripts, run `.\install.cmd` (or `powershell -ExecutionPolicy Bypass -File .\install.ps1`) or `python -B setup_global.py --target t3` with `t3`, `opencode` or `both` as appropriate. To upgrade to a newer Relay version, close T3 Code, rerun the installer with your target, and restart MultiTool; your local key, model limits, projects and chats are preserved.
 
 The T3 installer disables the older default direct ACP registration once. If an existing thread reports an `acpRegistry` session error, switch its model to a MultiTool model under **MultiTool Relay (OpenCode)**. T3 can [carry conversation context when switching providers](https://t3.codes/docs/portable-handoffs).
 

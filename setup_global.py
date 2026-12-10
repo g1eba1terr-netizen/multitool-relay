@@ -273,6 +273,8 @@ def main():
                 print(f"OpenCode CLI for T3: {registration['config']['binaryPath']}",flush=True)
         if remove:
             writes["t3_open"]=None
+        elif open_slot=="open" and targets["t3_open"].exists():
+            writes["t3_open"]=None
         legacy=instances.get("multitool-relay")
         legacy_runtime=root.parent/"MultiToolAcp"
         legacy_config=legacy.get("config") if isinstance(legacy,dict) else None

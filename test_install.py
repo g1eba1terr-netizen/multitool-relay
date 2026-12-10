@@ -299,11 +299,19 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert read(root/'model-limits.json')['deepseek-v4.1-flash']['context']==262144
     installer('-Target','T3','-OpenCodeBinary',version_cli)
     assert read(private)['providers']['multitool-local']['models']['deepseek-v4.1-flash']['limit']['context']==262144
+    # Switching from T3-only to Both removes the stale private t3-opencode.json
+    installer('-Target','Both','-OpenCodeBinary',version_cli)
+    assert not private.exists() and 'multitool-local' in read(oc)['providers']
     installer('-Uninstall','-Purge')
     installer('-OpenCodeBinary',version_cli,selection='3\n')
     both=read(unified_settings)['providerInstances']['multitool-opencode']
     assert 'multitool-local' in read(oc)['providers'] and not private.exists()
     assert [item['name'] for item in both['environment']]==['OPENCODE_CONFIG_CONTENT']
+    installer('-Uninstall','-Purge')
+    cmd_res=subprocess.run(['cmd.exe','/c',str(src/'install.cmd'),'-Target','Both','-OpenCodeBinary',str(version_cli)],
+                           env=env,capture_output=True,text=True,timeout=100)
+    assert cmd_res.returncode==0,(cmd_res.returncode,cmd_res.stdout,cmd_res.stderr)
+    assert 'multitool-local' in read(oc)['providers'] and not private.exists()
     print('PASS interactive menu, dependency checks and isolated configuration for all three install targets',flush=True)
 
     archive=home/'test-cli.zip'
