@@ -63,6 +63,8 @@ The operation is scoped to Relay. For a reversible uninstall that keeps the CLI 
 
 ## Compatibility
 
+- The active harness supplies instructions, tools and approvals. Relay guides the model to discover nested tools through Code Mode. In T3 the provider uses T3's `preview_*` tools when agent browser access is enabled. In standalone OpenCode Desktop the browser belongs to OpenCode. [T3 browser documentation](https://t3.codes/docs/browser)
+
 - OpenCode tools, skills, local MCP, plugins and subagents were tested with DeepSeek V4.1 Flash. GigaChat 4 MoA passed a combined read/edit/test workflow. Older V4 Flash and ordinary GigaChat 4 have intermittent failures on longer chains.
 - Clients can request parallel tool-call groups explicitly. The bridge validates each call before it returns the group. Tool-format recovery is limited to one retry.
 - PNG, JPEG and WebP inputs are supported. PDF is available with GigaChat 4 MoA. Audio, video and remote attachment URLs are rejected.

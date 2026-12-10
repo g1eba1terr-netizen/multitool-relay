@@ -287,12 +287,15 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     installer('-OpenCodeBinary',version_cli,selection='2\n')
     t3_only=read(unified_settings)['providerInstances']['multitool-opencode']
     private=root/'t3-opencode.json'
-    assert t3_only['environment']==[{'name':'OPENCODE_CONFIG','value':str(private),'sensitive':False}]
+    t3_environment={item['name']:item['value'] for item in t3_only['environment']}
+    assert t3_environment['OPENCODE_CONFIG']==str(private)
+    assert json.loads(t3_environment['OPENCODE_CONFIG_CONTENT'])=={'plugins':['-opencode.browser']}
     assert 'multitool-local' in read(private)['providers'] and oc.read_bytes()==open_before
     installer('-Uninstall','-Purge')
     installer('-OpenCodeBinary',version_cli,selection='3\n')
     both=read(unified_settings)['providerInstances']['multitool-opencode']
-    assert 'multitool-local' in read(oc)['providers'] and 'environment' not in both and not private.exists()
+    assert 'multitool-local' in read(oc)['providers'] and not private.exists()
+    assert [item['name'] for item in both['environment']]==['OPENCODE_CONFIG_CONTENT']
     print('PASS interactive menu, dependency checks and isolated configuration for all three install targets',flush=True)
 
     archive=home/'test-cli.zip'

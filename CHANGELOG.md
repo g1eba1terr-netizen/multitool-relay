@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Discover hidden harness tools through Code Mode, use T3's browser in T3, and retry malformed DeepSeek tool proposals before returning any tool call or answer.
+
 - Add an installer menu for OpenCode, T3 Code or both. T3-only uses a private CLI configuration. Report missing prerequisites before writing the registrations.
 
 - Add one-command Windows installation for T3 Code and verified CLI setup when OpenCode is missing.

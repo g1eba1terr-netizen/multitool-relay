@@ -17,6 +17,7 @@ for (const fixture of [
   {name:"trailing prose", first:`${original}\nThen I will check the result.`, retry:fresh},
   {name:"fenced call after prose", first:`First, use the tool.\n\x60\x60\x60json\n${original}\n\x60\x60\x60`, retry:answer},
   {name:"embedded DSML", first:'I will use it. <｜DSML｜tool_calls><｜DSML｜invoke name="test_tool"></｜DSML｜invoke></｜DSML｜tool_calls>', retry:fresh},
+  {name:"noncanonical DSML browser request needs retry", first:'<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="execute">\n<｜｜DSML｜｜ parameter name="code" string="true">return 1;</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>', retry:fresh},
   {name:"truncated JSON", first:original.slice(0,-1), retry:fresh, stream:false},
   {name:"second mixed response", first:`Try this. ${original}`, retry:`Try again. ${original}`, error:"upstream_incomplete_tool_request"},
   {name:"second prose response", first:`Try this. ${original}`, retry:"Still working on it.", error:"upstream_incomplete_tool_request"},
@@ -24,6 +25,10 @@ for (const fixture of [
   {name:"two calls on retry", first:`Try this. ${original}`, retry:`${fresh}\n${original}`, error:"upstream_incomplete_tool_request"},
   {name:"cancellation before retry", first:`Try this. ${original}`, cancelled:true, error:"bridge_job_cancelled"},
   {name:"whole call", first:fresh, expectedCall:true},
+  {name:"final prefix with browser call on its own line", first:'FINAL_ANSWER: Opening the page.\n{"call":{"name":"execute","arguments":{"code":"bogus"}}}', retry:fresh},
+  {name:"unknown browser tool triggers fresh request", first:'{"call":{"name":"execute","arguments":{"code":"bogus"}}}', retry:fresh},
+  {name:"literal fenced example stays text", first:`FINAL_ANSWER: Example:\n\x60\x60\x60json\n${original}\n\x60\x60\x60`, sent:`Example:\n\x60\x60\x60json\n${original}\n\x60\x60\x60`},
+  {name:"browser unavailable before discovery", first:"Cannot open the page: browser tools are not in the catalog.", retry:fresh, browser:true},
   {name:"ordinary prose", first:"I can answer this without the test tool."},
   {name:"explicit answer quotes a call", first:`FINAL_ANSWER: Example ${original}`, sent:`Example ${original}`},
 ]) {
@@ -45,7 +50,9 @@ for (const fixture of [
       return {data:{parts:[{type:"text",text}], info:{tokens}}};
     },
   }}};
-  const job = {model, tools, messages, stream:fixture.stream ?? true};
+  const job = {model,tools:fixture.browser?[...tools,{name:"execute"}]:tools,
+    messages:fixture.browser?[{role:"user",content:"Открой http://localhost:39003/ во встроенном браузере."}]:messages,
+    stream:fixture.stream ?? true};
   const execute = () => run(ctx, ".", job, models, stage => stages.push(stage),
     (_, listener) => {
       receive = listener;
@@ -66,7 +73,8 @@ for (const fixture of [
   assert.equal(prompts.length, fixture.retry ? 2 : 1);
   assert.ok(prompts.every(p => p.body.tools["*"] === false && p.path.id === "same-session"));
   if (fixture.retry) assert.ok(!prompts[1].body.parts[0].text.includes("discard-me"));
-  assert.equal(deltas.join(""), fixture.sent ?? "");
+  if (fixture.browser) assert.match(prompts[1].body.parts[0].text,/Call execute with its documented discovery helper/);
+  assert.equal(deltas.join(""), "");
   assert.equal(receive, undefined);
   console.log(`PASS ${fixture.name}`);
 }

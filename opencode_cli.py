@@ -1,6 +1,7 @@
 """Find an OpenCode 2 CLI or install the pinned Windows release for T3."""
 
 import hashlib
+import json
 import os
 import platform
 import re
@@ -122,6 +123,11 @@ def configure_t3_open_code(registration, config_file, use_private_config):
         if any(item.get('name') == managed['name'] for item in updated):
             raise SystemExit('The Relay T3 provider already has a custom OPENCODE_CONFIG. Remove that override before selecting T3 only.')
         updated.append(managed)
+    # T3 owns the active browser. The OpenCode Desktop bridge has no desktop
+    # browser attached when this OpenCode process is launched by T3.
+    if not any(item.get('name') == 'OPENCODE_CONFIG_CONTENT' for item in updated):
+        updated.append({'name':'OPENCODE_CONFIG_CONTENT', 'sensitive':False,
+                        'value':json.dumps({'plugins':['-opencode.browser']})})
     if updated:
         registration['environment'] = updated
     else:
