@@ -1,61 +1,124 @@
-# MultiTool Relay
+<p align="center">
+  <img src="assets/cover.jpg" alt="MultiTool Relay — локальный мост моделей для OpenCode и T3 Code на Windows" width="100%">
+</p>
 
-Модели из MultiTool Desktop в T3 Code и OpenCode на Windows. Relay настраивает локального провайдера, а инструменты, правки, команды, скиллы и MCP работают через OpenCode.
+<p align="center">
+  <a href="https://github.com/g1eba1terr-netizen/multitool-relay/actions/workflows/test.yml"><img src="https://github.com/g1eba1terr-netizen/multitool-relay/actions/workflows/test.yml/badge.svg" alt="Windows CI"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white" alt="Windows x64">
+  <img src="https://img.shields.io/badge/python-3.11%E2%80%933.14-3776AB?logo=python&logoColor=white" alt="Python 3.11-3.14">
+  <img src="https://img.shields.io/badge/license-MIT-22C55E" alt="MIT License">
+</p>
 
-## Что установить заранее
+<p align="center">
+  <a href="README.md">English</a> · <strong>Русский</strong>
+</p>
 
-| Требование | Для чего |
+---
+
+**MultiTool Relay** подключает модели из вашей активной сессии **MultiTool Desktop** в **OpenCode 2** и **T3 Code** на Windows. MultiTool отвечает только за генерацию модели, а файлы, терминал, подтверждения, навыки, MCP-серверы и встроенный браузер работают нативно через выбранное приложение.
+
+> [!NOTE]
+> MultiTool, OpenCode и T3 Code — независимые продукты. MultiTool Relay — самостоятельный локальный мост (`127.0.0.1`), использующий уже выполненный вход в MultiTool Desktop на вашем компьютере.
+
+---
+
+## Как это работает
+
+```mermaid
+flowchart LR
+    OC["OpenCode 2 Desktop / CLI"] --> Relay["MultiTool Relay\n127.0.0.1:37923"]
+    T3["T3 Code Desktop\n(драйвер OpenCode)"] --> Relay
+    Relay --> MT["MultiTool Desktop\n(активная сессия)"]
+    MT --> Models["DeepSeek V4.1 Flash\nGigaChat 4 MoA\nDeepSeek V4 Flash · GigaChat 4"]
+```
+
+- **OpenCode 2:** локальный OpenAI-совместимый провайдер **MultiTool Relay**. OpenCode управляет инструментами, правами проекта, навыками, MCP, плагинами и встроенным браузером.
+- **T3 Code:** провайдер **MultiTool Relay (OpenCode)** на встроенном драйвере OpenCode. T3 показывает чат, запросы подтверждения (**Под контролем**) и свой встроенный браузер (`preview_*`).
+
+---
+
+## Что нужно установить заранее
+
+| Требование | Зачем нужно |
 | --- | --- |
-| Windows 10 или 11 x64 и PowerShell | Запуск установщика от своего пользователя. |
-| [MultiTool Desktop](https://multitool.works/) | Войдите в свой аккаунт и убедитесь, что в самом MultiTool отвечает выбранная модель. Держите приложение запущенным во время работы с Relay. |
-| [Python для Windows](https://www.python.org/downloads/windows/) | 64-битный CPython 3.11–3.14 с pip. Установщик найдёт `python.exe` в `PATH` или поддерживаемую версию через `py.exe`. |
-| [T3 Code Desktop](https://t3.codes/download) | Для работы в T3. OpenCode CLI для него установщик найдёт или скачает сам. |
-| [OpenCode 2](https://opencode.ai/download) | Для работы напрямую в OpenCode. Можно использовать Desktop или CLI. |
+| **Windows 10 или 11 x64** | Установка выполняется в профиль текущего пользователя без прав администратора. |
+| **[MultiTool Desktop](https://multitool.works/)** | Войдите в аккаунт и держите приложение запущенным во время работы с Relay. |
+| **[Python 3.11–3.14 (64-bit)](https://www.python.org/downloads/windows/)** | CPython с `pip`. Установщик найдёт `python.exe` в `PATH` или через `py.exe`. |
+| **[OpenCode 2](https://opencode.ai/download)** и/или **[T3 Code Desktop](https://t3.codes/download)** | В режиме «только T3» установщик сам найдёт OpenCode CLI или скачает проверенную версию. |
 
-Для моделей Relay достаточно входа в **MultiTool**. `opencode auth login` используется для других провайдеров, а T3 Connect — для удалённого доступа. Интеграция создаёт локальный ключ автоматически. На первой установке нужен интернет для MultiTool и, если подходящего CLI ещё нет, для загрузки OpenCode. [Локальный и удалённый режимы T3](https://t3.codes/docs)
+Для моделей Relay достаточно входа в **MultiTool**. Локальный ключ генерируется автоматически. Проверено на **OpenCode 2.3.0–2.5.1** и **T3 Code 0.1.13**.
 
-## Установка одной командой
+---
 
-Скачайте ZIP репозитория и распакуйте его или клонируйте через Git. Для приватного репозитория потребуется доступ на GitHub. Откройте PowerShell в папке с `install.ps1`. Закройте T3 перед установкой.
+## Быстрый старт
+
+1. Клонируйте репозиторий или скачайте и распакуйте ZIP.
+2. Закройте **T3 Code** перед установкой.
+3. Запустите установщик из папки репозитория (двойным кликом по `install.cmd` или в терминале):
 
 ```powershell
-.\install.ps1
+.\install.cmd
 ```
+
+*(или `.\install.ps1`, если в PowerShell разрешён запуск скриптов)*
 
 | Пункт меню | Что настраивается | Команда без меню |
 | --- | --- | --- |
-| 1. Только OpenCode | Провайдер в установленном OpenCode 2. | `.\install.ps1 -Target OpenCode` |
-| 2. Только T3 Code | Провайдер в T3 и отдельный файл конфигурации Relay для его фонового OpenCode CLI. | `.\install.ps1 -Target T3` |
-| 3. Оба | Провайдер в установленном OpenCode 2 и в T3. | `.\install.ps1 -Target Both` |
+| `1. OpenCode only` | Провайдер в установленном OpenCode 2. | `.\install.cmd -Target OpenCode` |
+| `2. T3 Code only` | Провайдер в T3 с отдельным конфигом CLI (при необходимости скачает OpenCode CLI). | `.\install.cmd -Target T3` |
+| `3. OpenCode and T3 Code` | Провайдер в обоих клиентах. | `.\install.cmd -Target Both` |
 
-Установщик проверяет наличие нужных приложений и сообщает, что установить. В режиме «только T3» он найдёт совместимый OpenCode CLI или скачает проверенную версию 2.3.0. Если ваш CLI установлен в нестандартной папке, передайте его полный путь через `-OpenCodeBinary`.
+4. **Перезапустите MultiTool Desktop** и откройте выбранный клиент:
+   - **OpenCode:** выберите модель из группы **MultiTool Relay**.
+   - **T3 Code:** выберите **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash** и режим **Под контролем**, чтобы видеть запросы подтверждения.
 
-Перезапустите MultiTool и откройте выбранный клиент. В OpenCode выберите модель из группы **MultiTool Relay**. В T3 выберите **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash** и режим **Под контролем**, если хотите видеть запросы на подтверждение. Для проверки используйте `.\install.ps1 -Doctor -Live` в режиме OpenCode или `.\install.ps1 -T3 -Doctor -Live` в режиме T3.
+Для нестандартного пути CLI передайте `-OpenCodeBinary <путь>`. Также можно запускать напрямую: `python -B setup_global.py --target opencode|t3|both`.
 
-Если политика PowerShell запрещает скрипты, запустите `.\install.cmd` (или `powershell -ExecutionPolicy Bypass -File .\install.ps1`), либо `python -B setup_global.py --target t3`, `--target opencode` или `--target both`. Чтобы обновиться до новой версии Relay, закройте T3 Code, повторно запустите установщик для нужного режима и перезапустите MultiTool — локальный ключ, лимиты моделей, проекты и чаты сохранятся.
+---
 
-## Инструменты и браузер
+## Проверка, обновление и удаление
 
-Relay передаёт модели инструкции и каталог инструментов активного харнеста. OpenCode применяет выбранного агента, правила проекта, команды, скиллы и MCP. В OpenCode Desktop браузером управляет OpenCode. В T3 Code провайдер использует браузер T3 через `preview_*`, когда для проекта включён доступ агента к браузеру. Скрытые инструменты модель ищет в каталоге Code Mode. [Браузер T3 Code](https://t3.codes/docs/browser)
-
-Если в проекте стоит правило `"*": "deny"`, OpenCode разрешает только перечисленные исключения. Используйте правило `ask` для нужного инструмента, чтобы сохранить подтверждения. В CLI без подключённого окна OpenCode встроенный браузер Desktop недоступен. [Инструменты OpenCode](https://opencode.ai/docs/tools/)
-
-## Удаление одной командой
-
-Закройте MultiTool, T3 и запущенные сессии OpenCode. Для полного удаления основной интеграции выполните:
+### Диагностика
 
 ```powershell
-.\install.ps1 -Uninstall -Purge
+.\install.cmd -Doctor -Live         # для режима OpenCode
+.\install.cmd -T3 -Doctor -Live     # для режима T3 или Оба
 ```
 
-Команда снимает регистрацию Relay в MultiTool, OpenCode и текущем профиле T3, удаляет каталог Relay, созданный локальный ключ, скачанный им CLI и резервные копии установщика. Приложения, чаты и проекты находятся за пределами этой операции.
+### Обновление
 
-Для временного отключения с возможностью переустановки с прежними лимитами используйте `.\install.ps1 -T3 -Uninstall`. Для отдельно установленного прямого адаптера есть [инструкция по ACP](ACP.md).
+Закройте T3 Code, скачайте новую версию репозитория, повторно запустите `.\install.cmd -Target <OpenCode|T3|Both>` и перезапустите MultiTool. Локальный ключ, лимиты моделей, проекты и чаты сохранятся.
 
-## Если T3 сообщает `This T3 home is unavailable`
+### Откат и удаление
 
-Этот профиль уже использует другой процесс T3. Если вы запускали `t3 serve` вручную с тем же профилем, завершите его и снова откройте T3 Desktop. Для отдельного сервера используйте собственную папку через `--base-dir`. [Установка и запуск T3 Code](https://t3.codes/docs/install)
+- **Откатить последнее изменение установщика:** `.\install.cmd -Rollback`
+- **Временное отключение** (сохраняет скачанный CLI и лимиты моделей): `.\install.cmd -T3 -Uninstall`
+- **Полное удаление** (сначала закройте MultiTool, T3 и OpenCode):
 
-Если ошибка старого треда содержит `acpRegistry`, откройте выбор модели в этом треде и выберите **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash**. При обновлении `-T3` отключает прежнюю стандартную запись ACP. Историю переносит T3 при смене провайдера. [Как T3 переносит контекст](https://t3.codes/docs/portable-handoffs)
+```powershell
+.\install.cmd -Uninstall -Purge
+```
 
-[English README](README.md) · [Результаты проверок](VALIDATION.md) · [Журнал изменений](CHANGELOG.md)
+Удаление затрагивает только регистрацию и файлы Relay — приложения, аккаунты, сторонние провайдеры, проекты и чаты остаются нетронутыми.
+
+---
+
+## Модели и возможности
+
+| Модель | Инструменты, навыки, MCP | Картинки (PNG/JPEG/WebP) | PDF | Рекомендация |
+| --- | --- | --- | --- | --- |
+| **MultiTool DeepSeek V4.1 Flash** | Рекомендуется | Да | Нет | Основная модель для кода, MCP, навыков и браузера. |
+| **MultiTool GigaChat 4 MoA** | Рекомендуется | Да | Да | Поддерживает текстовые и растровые PDF, стабильна на цепочках. |
+| **MultiTool DeepSeek V4 Flash** | Короткие цепочки | Да | Нет | На длинных цепочках возможны ранние остановки. |
+| **MultiTool GigaChat 4** | Короткие цепочки | Да | Нет | Медленнее на многошаговых задачах. |
+
+### Полезно знать
+
+- **Браузер:** в OpenCode Desktop используется встроенный браузер OpenCode (через Code Mode). В T3 Code плагин браузера OpenCode отключается автоматически, чтобы T3 использовал собственные `preview_*` инструменты ([документация T3](https://t3.codes/docs/browser)).
+- **Правила проекта OpenCode:** если в проекте стоит `"*": "deny"`, разрешаются только явно указанные исключения — используйте `"ask"` для нужных инструментов, чтобы сохранить запросы подтверждения.
+- **Буферизация при инструментах:** когда включены инструменты, ответ приходит целиком по завершении шага (без посимвольного стриминга), чтобы в чат не попадала служебная разметка при проверке и повторе вызова.
+- **Если T3 пишет `This T3 home is unavailable`:** профиль уже занят другим процессом `t3 serve` — завершите его и снова откройте T3 Desktop.
+
+---
+
+[Результаты проверок и совместимость](VALIDATION.md) · [Прямой ACP](ACP.md) · [Журнал изменений](CHANGELOG.md) · [Участие в разработке](CONTRIBUTING.md) · [Безопасность](SECURITY.md) · [Лицензия](LICENSE)
