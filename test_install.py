@@ -291,6 +291,14 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert t3_environment['OPENCODE_CONFIG']==str(private)
     assert json.loads(t3_environment['OPENCODE_CONFIG_CONTENT'])=={'plugins':['-opencode.browser']}
     assert 'multitool-local' in read(private)['providers'] and oc.read_bytes()==open_before
+    assert '-T3 -Doctor' in installer('-Doctor',ok=False)
+    private_doc=read(private)
+    private_doc['providers']['multitool-local']['models']['deepseek-v4.1-flash']['limit']={'context':262144,'input':253952,'output':8192}
+    write(private,private_doc)
+    installer('-T3','-Uninstall')
+    assert read(root/'model-limits.json')['deepseek-v4.1-flash']['context']==262144
+    installer('-Target','T3','-OpenCodeBinary',version_cli)
+    assert read(private)['providers']['multitool-local']['models']['deepseek-v4.1-flash']['limit']['context']==262144
     installer('-Uninstall','-Purge')
     installer('-OpenCodeBinary',version_cli,selection='3\n')
     both=read(unified_settings)['providerInstances']['multitool-opencode']
@@ -316,4 +324,17 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
                 raise AssertionError('Invalid archive hash was accepted')
         assert managed.read_bytes()==b'test CLI'
     print('PASS pinned OpenCode archive is verified before replacing the CLI',flush=True)
+
+    roaming=home/'roaming'
+    old_cli=roaming/'ai.opencode.desktop'/'cli'/'2.3.0-x64'/'opencode-cli.exe'
+    new_cli=roaming/'ai.opencode.desktop'/'cli'/'2.5.1-x64'/'opencode-cli.exe'
+    for candidate in (old_cli,new_cli):
+        candidate.parent.mkdir(parents=True)
+        candidate.touch()
+    with patch.dict(os.environ,{'APPDATA':str(roaming),'LOCALAPPDATA':str(home/'empty-local')}), \
+            patch.object(opencode_cli.shutil,'which',return_value=None), \
+            patch.object(opencode_cli,'is_opencode_2',side_effect=lambda p: p.is_file()):
+        picked=opencode_cli.resolve_opencode_cli(home/'no-managed',allow_download=False)
+        assert picked==new_cli.resolve(),picked
+    print('PASS OpenCode Desktop AppData CLI fallback selects newest compatible version',flush=True)
 

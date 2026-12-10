@@ -1,12 +1,19 @@
-# R7.3 handoff
+# MultiTool Relay handoff
 
-Private Windows x64 beta. See README.md for installation and VALIDATION.md for the original checks.
+Private Windows x64 beta. See [README.md](README.md) for installation and [VALIDATION.md](VALIDATION.md) for recorded live and automated checks.
+
+## Current status
+
+- Local OpenAI-compatible bridge (`127.0.0.1:37923`) powered by a signed-in MultiTool Desktop session, supporting OpenCode 2 (`2.3.0`–`2.5.1`) and T3 Code (`0.1.13`) through the built-in OpenCode driver.
+- Three installer targets (`-Target OpenCode`, `-Target T3`, `-Target Both`), prerequisite checks, `-Doctor`/`-Live`, `-Rollback`, reversible `-T3 -Uninstall`, and full `-Uninstall -Purge`.
+- Live Windows UI runs with `deepseek-v4.1-flash` verified browser access in both harnesses (OpenCode Code Mode browser without hints; T3 native `preview_*` browser with `-opencode.browser` disabled), file read/edit, permission prompt and denial, safe shell execution, project skills, and local MCP.
 
 ## Known gaps
 
-- V4.1 Flash and GigaChat MoA passed an actual OpenCode read/edit/test workflow. Older V4 Flash returned a tool object embedded in prose. The format retry passed a live Windows test with OpenCode 2.3.0. See VALIDATION.md for the live results and the isolated installer check. Ordinary GigaChat 4 did not finish the same workflow within the test window.
-- Current OpenCode 2.3.0 retest passed on text and raster PDFs with MoA and PNG with ordinary GigaChat 4 in Default, Low, and High. See VALIDATION.md for the fixtures and unsupported attachment types.
-- Neither max_tokens nor max_completion_tokens enforces a generation limit. Forced tool_choice modes are not enforced. Local cancellation and ACP recovery passed. Provider-side cancellation and billing cutoff remain unverified.
-- Live validation was on one Windows machine. Rollback was exercised in an isolated profile.
+- `deepseek-v4.1-flash` and `gigachat-4-moa` are the most reliable models for multi-step tool chains. Older `deepseek-v4-flash` and ordinary `gigachat-4` still have intermittent early-stop or timeout issues on longer chains.
+- Neither `max_tokens` nor `max_completion_tokens` enforces an upstream generation limit. Forced `tool_choice` modes are not enforced. Provider-side cancellation and billing cutoff remain unverified.
+- No supported MultiTool SDK interface for native per-request `tools` + `tool_calls` (without prompt-emulated tool envelopes) has been confirmed.
+- T3 Code `0.1.13` may cosmetically label the custom provider model as unavailable in an active thread even while responses succeed; retest after upgrading T3 Code (e.g. `0.1.15`).
+- Attachments (images/PDF) and audio/video rejection are verified in OpenCode and HTTP tests; T3 attachment handling and other models on OpenCode `2.5.1` remain to be rechecked.
 
 Keep accounts, keys, sessions, logs and app data out of commits. The wheelhouse is for offline installation. Use a normal signed-in MultiTool Desktop session.

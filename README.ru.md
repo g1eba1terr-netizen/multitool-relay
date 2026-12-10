@@ -32,7 +32,7 @@
 
 Перезапустите MultiTool и откройте выбранный клиент. В OpenCode выберите модель из группы **MultiTool Relay**. В T3 выберите **MultiTool Relay (OpenCode) → MultiTool DeepSeek V4.1 Flash** и режим **Под контролем**, если хотите видеть запросы на подтверждение. Для проверки используйте `.\install.ps1 -Doctor -Live` в режиме OpenCode или `.\install.ps1 -T3 -Doctor -Live` в режиме T3.
 
-Если политика PowerShell запрещает скрипты, запустите `python -B setup_global.py --target t3`, `--target opencode` или `--target both`.
+Если политика PowerShell запрещает скрипты, запустите `powershell -ExecutionPolicy Bypass -File .\install.ps1` или `python -B setup_global.py --target t3`, `--target opencode` или `--target both`.
 
 ## Инструменты и браузер
 

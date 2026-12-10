@@ -62,6 +62,20 @@ def install_pinned_cli(target):
     return target
 
 
+def desktop_cli_candidates():
+    candidates = []
+    if os.environ.get('LOCALAPPDATA'):
+        candidates.append(Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'ai.opencode.desktop' / 'resources' / 'opencode-cli.exe')
+    if os.environ.get('APPDATA'):
+        cli_root = Path(os.environ['APPDATA']) / 'ai.opencode.desktop' / 'cli'
+        if cli_root.is_dir():
+            def version_key(path):
+                match = re.match(r'^v?(\d+)\.(\d+)\.(\d+)', path.parent.name, re.I)
+                return tuple(map(int, match.groups())) if match else (0, 0, 0)
+            candidates.extend(sorted(cli_root.glob('*/opencode-cli.exe'), key=version_key, reverse=True))
+    return candidates
+
+
 def resolve_opencode_cli(root, previous=None, explicit=None, *, allow_download=True):
     if explicit:
         candidate = Path(explicit).expanduser().resolve()
@@ -69,8 +83,7 @@ def resolve_opencode_cli(root, previous=None, explicit=None, *, allow_download=T
             raise SystemExit('The supplied -OpenCodeBinary must run OpenCode 2.0.18 or later in the 2.x series.')
         return candidate
     managed = root / 'tools' / f'opencode-{VERSION}' / 'opencode.exe'
-    desktop = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'ai.opencode.desktop' / 'resources' / 'opencode-cli.exe'
-    for value in (previous, shutil.which('opencode'), shutil.which('opencode-cli'), shutil.which('opencode2'), desktop):
+    for value in (previous, shutil.which('opencode'), shutil.which('opencode-cli'), shutil.which('opencode2'), *desktop_cli_candidates()):
         if value:
             candidate = Path(value).expanduser().resolve()
             if candidate != managed and is_opencode_2(candidate):

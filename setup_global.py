@@ -127,6 +127,8 @@ def doctor(with_t3=False, live=False):
     o,_=load(open_config); m,_=load(mt)
     provider=o.get("providers",{}).get(provider_id,{})
     if provider.get("settings",{}).get("baseURL")!="http://127.0.0.1:37923/v1":
+        if not with_t3 and targets["t3_open"].is_file():
+            raise SystemExit("OpenCode: MultiTool provider not installed globally. Relay is configured for T3 only; run install.ps1 -T3 -Doctor to check T3.")
         raise SystemExit("OpenCode: MultiTool provider not installed.")
     if not (root/"enabled").is_file() or plugin_uri not in m.get("plugin",[]):
         raise SystemExit("MultiTool: bridge plugin not registered or not enabled.")
@@ -301,10 +303,16 @@ def main():
     saved_limits={}
     if owned and isinstance(current.get("models"),dict):
         saved_limits={name:model.get("limit") for name,model in current["models"].items() if isinstance(model,dict)}
+    elif remove and with_t3 and targets["t3_open"].is_file():
+        t3_doc,_=load(targets["t3_open"])
+        t3_cur=t3_doc.get("providers",{}).get(provider_id)
+        t3_set=t3_cur.get("settings") if isinstance(t3_cur,dict) else None
+        if isinstance(t3_set,dict) and t3_set.get("baseURL")==endpoint and t3_set.get("apiKey")==keyref and isinstance(t3_cur.get("models"),dict):
+            saved_limits={name:model.get("limit") for name,model in t3_cur["models"].items() if isinstance(model,dict)}
     elif not remove:
         saved_limits,_=load(targets["limits"])
     if remove:
-        if owned and not args.purge: writes["limits"]=encode(saved_limits)
+        if saved_limits and not args.purge: writes["limits"]=encode(saved_limits)
         providers.pop(provider_id,None)
         if not providers:o.pop("providers",None)
         m["plugin"]=[p for p in plugins if p!=plugin_uri]

@@ -20,7 +20,7 @@ Relay connects to the desktop session already signed in on this machine. MultiTo
 - [MultiTool Desktop](https://multitool.works/) with a signed-in account and access to the models you want to use. Keep MultiTool running while using Relay.
 - [64-bit CPython 3.11–3.14](https://www.python.org/downloads/windows/) with pip. The installer looks for `python.exe` on `PATH` and can use the Windows `py.exe` launcher.
 - [T3 Code Desktop](https://t3.codes/download) for the T3 workflow, or [OpenCode 2](https://opencode.ai/download) to use Relay from OpenCode directly. The T3 installer provisions OpenCode CLI when needed. Node.js 22 or later is required for the optional direct ACP adapter.
-- Live-tested with OpenCode 2.3.0 and T3 Code 0.1.13.
+- Live-tested with OpenCode 2.3.0–2.5.1 and T3 Code 0.1.13.
 
 MultiTool is the only account required for Relay models. The installer generates the local Relay key. Use `opencode auth login` for other model providers and T3 Connect for remote access. Internet access is needed for MultiTool and for first-time CLI setup when OpenCode 2 is missing.
 
@@ -47,7 +47,7 @@ The installer checks the required apps. T3-only can download and verify the pinn
 
 Use `-Rollback` to restore the most recent installer change or `-Uninstall` to unregister the provider. Restart MultiTool after either operation.
 
-Close T3 Code before installing or upgrading its provider. Run `.\install.ps1 -T3 -Doctor -Live` to check the T3 registration, model catalog and a live reply. If PowerShell policy prevents running scripts, run `python -B setup_global.py --target t3` with `t3`, `opencode` or `both` as appropriate.
+Close T3 Code before installing or upgrading its provider. Run `.\install.ps1 -T3 -Doctor -Live` to check the T3 registration, model catalog and a live reply. If PowerShell policy prevents running scripts, run `powershell -ExecutionPolicy Bypass -File .\install.ps1` or `python -B setup_global.py --target t3` with `t3`, `opencode` or `both` as appropriate.
 
 The T3 installer disables the older default direct ACP registration once. If an existing thread reports an `acpRegistry` session error, switch its model to a MultiTool model under **MultiTool Relay (OpenCode)**. T3 can [carry conversation context when switching providers](https://t3.codes/docs/portable-handoffs).
 
