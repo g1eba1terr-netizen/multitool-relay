@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add one-command Windows installation for T3 Code and verified CLI setup when OpenCode is missing.
+- Include T3 registration in rollback, diagnostics and uninstall. Preserve configured model limits across reinstall.
+
 ## 0.1.0-beta.1 · 2026-12-10
 
 - Add direct MultiTool sessions in T3 Code through ACP v1, with model selection, continuation, cancellation and optional native project reads.

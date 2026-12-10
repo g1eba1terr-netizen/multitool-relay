@@ -1,0 +1,109 @@
+"""Find an OpenCode 2 CLI or install the pinned Windows release for T3."""
+
+import hashlib
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+
+VERSION = '2.3.0'
+OPENCODE_ID = 'multitool-opencode'
+ARCHIVE_URL = f'https://github.com/anomalyco/opencode/releases/download/v{VERSION}/opencode-windows-x64-baseline.zip'
+ARCHIVE_SHA256 = 'a3abde3f736a1b51acb28466001333189184507096cb2fe0d684fe822cbd37ec'
+ARCHIVE_SIZE = 124586663
+CLI_SHA256 = '2359208e2f81539fd16eb755a4d8a747e87c6fd5cd59a49bb552f8a610d33eb9'
+
+
+def sha256(path):
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def is_opencode_2(path):
+    if not path.is_file():
+        return False
+    try:
+        result = subprocess.run([str(path), '--version'], capture_output=True, text=True, timeout=10)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return False
+    version = re.fullmatch(r'(?:opencode\s+)?v?2\.(\d+)\.(\d+)(?:[-+][\w.-]+)?', result.stdout.strip(), re.I)
+    return result.returncode == 0 and version is not None and tuple(map(int, version.groups())) >= (0, 18)
+
+
+def install_pinned_cli(target):
+    if platform.system() != 'Windows' or platform.machine().upper() not in {'AMD64', 'X86_64'}:
+        raise SystemExit('Automatic OpenCode CLI setup requires Windows x64. Pass -OpenCodeBinary to use your installation.')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix='opencode-download-', dir=target.parent) as temp:
+            archive = Path(temp) / 'opencode.zip'
+            with urllib.request.urlopen(ARCHIVE_URL, timeout=45) as response, archive.open('wb') as output:
+                for chunk in iter(lambda: response.read(1024 * 1024), b''):
+                    if output.tell() + len(chunk) > ARCHIVE_SIZE:
+                        raise ValueError('download is larger than the pinned release')
+                    output.write(chunk)
+            if archive.stat().st_size != ARCHIVE_SIZE or sha256(archive) != ARCHIVE_SHA256:
+                raise ValueError('ZIP SHA-256 does not match the pinned release')
+            binary = Path(temp) / target.name
+            with ZipFile(archive) as zip_file, zip_file.open('opencode.exe') as executable, binary.open('wb') as output:
+                shutil.copyfileobj(executable, output)
+            if sha256(binary) != CLI_SHA256 or not is_opencode_2(binary):
+                raise ValueError('the extracted executable failed verification')
+            os.replace(binary, target)
+    except (OSError, ValueError, KeyError, BadZipFile) as error:
+        raise SystemExit(f'OpenCode CLI setup failed: {error}. Use -OpenCodeBinary for an existing OpenCode 2 CLI.') from None
+    return target
+
+
+def resolve_opencode_cli(root, previous=None, explicit=None):
+    if explicit:
+        candidate = Path(explicit).expanduser().resolve()
+        if not is_opencode_2(candidate):
+            raise SystemExit('The supplied -OpenCodeBinary must run OpenCode 2.0.18 or later in the 2.x series.')
+        return candidate
+    managed = root / 'tools' / f'opencode-{VERSION}' / 'opencode.exe'
+    desktop = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'ai.opencode.desktop' / 'resources' / 'opencode-cli.exe'
+    for value in (previous, shutil.which('opencode'), shutil.which('opencode-cli'), desktop):
+        if value:
+            candidate = Path(value).expanduser().resolve()
+            if candidate != managed and is_opencode_2(candidate):
+                return candidate
+    if managed.is_file() and sha256(managed) == CLI_SHA256:
+        return managed
+    print(f'Installing OpenCode CLI {VERSION} for T3 Code.', flush=True)
+    return install_pinned_cli(managed)
+
+
+def opencode_provider(previous, *, unregister=False, binary_path=None, managed_root=None):
+    name = 'MultiTool Relay (OpenCode)'
+    if previous is not None and (
+        not isinstance(previous, dict) or previous.get('driver') != 'opencode'
+        or previous.get('displayName') != name or not isinstance(previous.get('config'), dict)
+    ):
+        raise SystemExit('The T3 provider ID is already used by a different registration.')
+    if unregister:
+        return None
+    previous = previous or {}
+    config = previous.get('config', {})
+    if config.get('serverUrl'):
+        raise SystemExit('This provider already points to an external OpenCode server.')
+    if managed_root is not None:
+        binary = resolve_opencode_cli(managed_root, config.get('binaryPath'), binary_path)
+    else:
+        desktop_cli = (Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'Programs' / 'ai.opencode.desktop'
+                       / 'resources' / 'opencode-cli.exe')
+        candidate = (binary_path or config.get('binaryPath') or shutil.which('opencode')
+                     or shutil.which('opencode-cli') or desktop_cli)
+        binary = Path(candidate).expanduser().resolve()
+        if not binary.is_file():
+            raise SystemExit('OpenCode CLI was not found. Pass --binary with its full path.')
+    return {
+        **previous, 'driver': 'opencode', 'displayName': name, 'enabled': True,
+        'config': {**config, 'binaryPath': str(binary)},
+    }

@@ -1,4 +1,4 @@
-import json, os, secrets, sys, hashlib, urllib.request, urllib.error, subprocess, tempfile
+import argparse, json, os, secrets, sys, hashlib, urllib.request, urllib.error, subprocess, tempfile
 from pathlib import Path
 from time import strftime
 
@@ -7,6 +7,7 @@ home=Path.home()
 root=Path(os.environ["LOCALAPPDATA"])/"MultiToolOpenCodeBridgeGlobal"
 oc=Path(os.environ.get("XDG_CONFIG_HOME") or home/".config")/"opencode"/"opencode.json"
 mt=home/".config"/"gigatool"/"opencode.json"
+t3=Path(os.environ.get("T3CODE_HOME",home/".t3"))/"userdata"/"settings.json"
 provider_id="multitool-local"
 plugin_uri=(root/"worker.mjs").as_uri()
 
@@ -34,7 +35,8 @@ def emit(p,data):
 
 modules=("worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py")
 targets={ "open":oc, "multi":mt, **{n:root/n for n in modules},
-    "work":root/"workspace"/"opencode.json", "runtime":root/"runtime.json", "enabled":root/"enabled"}
+    "work":root/"workspace"/"opencode.json", "runtime":root/"runtime.json", "enabled":root/"enabled",
+    "t3":t3, "limits":root/"model-limits.json"}
 rollback_path=root/"rollback-local.json"
 
 def existing(p):
@@ -46,8 +48,10 @@ def encode(data):
 def digest(raw):
     return None if raw is None else hashlib.sha256(raw).hexdigest()
 
-def install_transaction(writes):
+def install_transaction(writes, expected=None):
     prior={k:existing(targets[k]) for k in writes}
+    if expected and any(prior[k]!=before for k,before in expected.items()):
+        raise SystemExit("Config changed during setup; no files were overwritten.")
     changed={k:v for k,v in writes.items() if prior[k]!=v}
     if not changed:
         print("Configuration unchanged.")
@@ -55,7 +59,7 @@ def install_transaction(writes):
     prior={k:prior[k] for k in changed}
     import base64
     journal={k:{"old":None if v is None else base64.b64encode(v).decode("ascii"),
-                "after":digest(changed[k])} for k,v in prior.items()}
+                "after":digest(changed[k]),"path":str(targets[k].resolve())} for k,v in prior.items()}
     old_journal=existing(rollback_path)
     done=[]
     try:
@@ -73,12 +77,24 @@ def rollback():
     if not rollback_path.is_file(): raise SystemExit("No saved installation change to roll back.")
     history=json.loads(rollback_path.read_bytes())
     if not history or set(history)-set(targets): raise SystemExit("Invalid rollback journal.")
+    if any("path" in v and Path(v["path"])!=targets[k].resolve() for k,v in history.items()):
+        raise SystemExit("Rollback stopped: this backup belongs to different configuration paths.")
     if any(digest(existing(targets[k]))!=v["after"] for k,v in history.items()):
         raise SystemExit("Rollback stopped: config or bridge files changed after installation. Nothing was overwritten.")
     install_transaction({k:None if v["old"] is None else base64.b64decode(v["old"],validate=True) for k,v in history.items()})
-    print("Previous files restored. Restart MultiTool and reload OpenCode settings if they were already running.")
+    print("Previous files restored. Restart MultiTool and reopen the client that uses Relay.")
 
-def doctor():
+def doctor(with_t3=False, live=False):
+    if with_t3:
+        from opencode_cli import OPENCODE_ID, is_opencode_2
+        settings,_=load(t3)
+        providers=settings.get("providerInstances",{})
+        entry=providers.get(OPENCODE_ID) if isinstance(providers,dict) else None
+        driver=entry.get("config") if isinstance(entry,dict) and entry.get("driver")=="opencode" and entry.get("enabled") is True else None
+        binary=driver.get("binaryPath") if isinstance(driver,dict) else None
+        if not isinstance(binary,str) or not is_opencode_2(Path(binary)):
+            raise SystemExit("T3: MultiTool Relay (OpenCode) is missing, disabled, or its OpenCode 2 CLI does not work.")
+        print("T3 Code registration and OpenCode 2 CLI verified.")
     o,_=load(oc); m,_=load(mt)
     provider=o.get("providers",{}).get(provider_id,{})
     if provider.get("settings",{}).get("baseURL")!="http://127.0.0.1:37923/v1":
@@ -99,7 +115,7 @@ def doctor():
     if not wanted.issubset(ids) or not wanted.issubset(provider.get("models",{})):
         raise SystemExit("The bridge and OpenCode model lists do not match.")
     print("OpenCode configuration and local bridge: four models available.")
-    if "--live" not in sys.argv:return
+    if not live:return
     try:
         reply=call("/v1/chat/completions",{"model":"deepseek-v4.1-flash","tool_choice":"none","messages":[{"role":"user","content":"Reply with only the number 899."}]})
         match=reply["choices"][0]["message"]["content"].strip()=="899"
@@ -132,10 +148,23 @@ def ensure_vendor(location):
 
 
 def main():
-    if "--rollback" in sys.argv:return rollback()
-    if "--doctor" in sys.argv:return doctor()
+    parser=argparse.ArgumentParser(description="Install MultiTool Relay for OpenCode and optionally T3 Code.")
+    operation=parser.add_mutually_exclusive_group()
+    operation.add_argument("--rollback",action="store_true")
+    operation.add_argument("--doctor",action="store_true")
+    operation.add_argument("--uninstall",action="store_true")
+    parser.add_argument("--live",action="store_true")
+    parser.add_argument("--t3",action="store_true")
+    parser.add_argument("--opencode-binary",type=Path)
+    args=parser.parse_args()
+    if args.live and not args.doctor: parser.error("--live requires --doctor.")
+    if args.opencode_binary and (not args.t3 or args.rollback or args.doctor or args.uninstall):
+        parser.error("--opencode-binary requires a T3 installation.")
+    if args.rollback:return rollback()
+    if args.doctor:return doctor(args.t3,args.live)
     o,oo=load(oc); m,mo=load(mt)
     writes={}
+    expected={"open":oo,"multi":mo}
     providers=o.setdefault("providers",{})
     plugins=m.setdefault("plugin",[])
     if not isinstance(providers,dict) or not isinstance(plugins,list): raise SystemExit("Unsupported configuration types.")
@@ -143,10 +172,31 @@ def main():
     keyref="{file:"+((root/"local.key").as_posix())+"}"
     endpoint="http://127.0.0.1:37923/v1"
     owned=isinstance(current,dict) and current.get("settings",{}).get("baseURL")==endpoint and current.get("settings",{}).get("apiKey")==keyref
-    remove="--uninstall" in sys.argv
+    remove=args.uninstall
     levels={"deepseek-v4.1-flash":("low","medium","high","max"),"deepseek-v4-flash":("low","medium","high","max"),"gigachat-4":("high","low")}
     if current is not None and not owned: raise SystemExit("Provider name collision; existing provider was not changed.")
+    if args.t3:
+        from opencode_cli import OPENCODE_ID, opencode_provider
+        settings,before=load(t3)
+        instances=settings.get("providerInstances",{})
+        if not isinstance(instances,dict): raise SystemExit("Unsupported T3 provider configuration.")
+        previous=instances.get(OPENCODE_ID)
+        registration=opencode_provider(previous,unregister=remove,binary_path=args.opencode_binary,managed_root=root)
+        if registration!=previous:
+            if remove:
+                instances.pop(OPENCODE_ID)
+            else:
+                instances[OPENCODE_ID]=registration
+            settings["providerInstances"]=instances
+            writes["t3"]=encode(settings)
+            expected["t3"]=before
+    saved_limits={}
+    if owned and isinstance(current.get("models"),dict):
+        saved_limits={name:model.get("limit") for name,model in current["models"].items() if isinstance(model,dict)}
+    elif not remove:
+        saved_limits,_=load(targets["limits"])
     if remove:
+        if owned: writes["limits"]=encode(saved_limits)
         providers.pop(provider_id,None)
         if not providers:o.pop("providers",None)
         m["plugin"]=[p for p in plugins if p!=plugin_uri]
@@ -166,22 +216,22 @@ def main():
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),
               ("deepseek-v4-flash","MultiTool DeepSeek V4 Flash"), ("gigachat-4","MultiTool GigaChat 4"), ("gigachat-4-moa","MultiTool GigaChat 4 MoA")]}
         }
-        if owned:
-            for model,new_model in providers[provider_id]["models"].items():
-                limit=current.get("models",{}).get(model,{}).get("limit",{})
-                if isinstance(limit,dict):
-                    candidate={k:v for k,v in limit.items() if k in {"context","input","output"} and type(v) is int and v>0}
-                    merged={**new_model["limit"],**candidate}
-                    if merged["output"]<merged["context"] and merged.get("input",1)<=merged["context"]:
-                        new_model["limit"]=merged
+        for model,new_model in providers[provider_id]["models"].items():
+            limit=saved_limits.get(model)
+            if isinstance(limit,dict):
+                candidate={k:v for k,v in limit.items() if k in {"context","input","output"} and type(v) is int and v>0}
+                merged={**new_model["limit"],**candidate}
+                if merged["output"]<merged["context"] and merged.get("input",1)<=merged["context"]:
+                    new_model["limit"]=merged
     if remove:writes["enabled"]=None
-    if existing(oc)!=oo or existing(mt)!=mo:
-        raise SystemExit("Config changed during setup; no files were overwritten.")
     writes.update(open=encode(o) if o or oo is not None else None,
                   multi=encode(m) if m or mo is not None else None)
-    install_transaction(writes)
+    install_transaction(writes,expected)
     if remove:
-        print("Unregistered. Restart MultiTool and reload OpenCode settings.")
+        print("Unregistered. Restart MultiTool and reopen the client that uses Relay.")
+    elif args.t3:
+        print("Installed for T3 Code. Restart MultiTool, then open T3 and select MultiTool Relay (OpenCode).")
+        print("Check the installation with install.ps1 -T3 -Doctor -Live.")
     else:
         print("Installed. Start or restart MultiTool and reload OpenCode settings. Run install.ps1 -Doctor -Live to check.")
 

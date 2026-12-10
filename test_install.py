@@ -1,6 +1,10 @@
-import hmac, json, os, subprocess, tempfile, sys, threading
+import hmac, json, os, shutil, subprocess, tempfile, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import opencode_cli
 
 src=Path(__file__).parent
 
@@ -122,9 +126,10 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     other={'driver':'codex','enabled':False}
     write(settings,{'providerInstances':{'codex':other}})
 
-    def install_script(script,*args):
+    def install_script(script,*args,ok=True):
         result=subprocess.run([sys.executable,str(src/script),*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
-        assert result.returncode==0,(script,result.stdout,result.stderr)
+        assert (result.returncode==0)==ok,(script,result.stdout,result.stderr)
+        return result.stdout+result.stderr
 
     acp_args=(project,'--runtime',acp,'--global-worker')
     t3_args=('--runtime',acp,'--settings',settings)
@@ -141,4 +146,91 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     install_script('setup_acp.py',*acp_args,'--unregister')
     assert read(settings)['providerInstances']=={'codex':other} and read(multi)['plugin']==['existing-plugin']
     print('PASS T3 registration is scoped, repeatable and removable',flush=True)
+
+    native_cli=home/'local'/'Programs'/'ai.opencode.desktop'/'resources'/'opencode-cli.exe'
+    native_cli.parent.mkdir(parents=True)
+    native_cli.touch()
+    native_args=('--opencode','--settings',settings)
+    install_script('setup_t3.py',*native_args)
+    native=read(settings)['providerInstances']
+    assert native['codex']==other
+    assert native['multitool-opencode']=={
+        'displayName':'MultiTool Relay (OpenCode)', 'driver':'opencode', 'enabled':True,
+        'config':{'binaryPath':str(native_cli)},
+    }
+    before=settings.read_bytes()
+    backup_count=len(list(t3.glob('settings.json.relay-*.bak')))
+    assert 'unchanged' in install_script('setup_t3.py',*native_args)
+    assert settings.read_bytes()==before and len(list(t3.glob('settings.json.relay-*.bak')))==backup_count
+    install_script('setup_t3.py',*native_args,'--unregister')
+    assert read(settings)['providerInstances']=={'codex':other}
+    write(settings,{'providerInstances':{'multitool-opencode':other}})
+    conflict=settings.read_bytes()
+    assert 'different registration' in install_script('setup_t3.py',*native_args,ok=False)
+    assert settings.read_bytes()==conflict
+    print('PASS T3 OpenCode registration, detection, idempotence, removal and collision handling',flush=True)
+
+    t3_home=home/'t3-profile'
+    unified_settings=t3_home/'userdata'/'settings.json'
+    unified_settings.parent.mkdir(parents=True)
+    env['T3CODE_HOME']=str(t3_home)
+    write(oc,{'providers':{'fake':{'name':'Other'}}})
+    write(unified_settings,{'providerInstances':{'codex':other,'multitool-opencode':other}})
+    snapshot=[path.read_bytes() for path in (oc,multi,unified_settings)]
+    version_cli=home/'OpenCode CLI.cmd'
+    version_cli.write_text('@echo opencode v2.3.0\n',encoding='ascii')
+    pwsh=shutil.which('pwsh') or shutil.which('powershell')
+
+    def unified(*args,ok=True):
+        result=subprocess.run([pwsh,'-NoProfile','-File',str(src/'install.ps1'),'-T3',*map(str,args)],
+                              env=env,capture_output=True,text=True,timeout=100)
+        assert (result.returncode==0)==ok,(args,result.stdout,result.stderr)
+        return result.stdout+result.stderr
+
+    assert 'different registration' in unified('-OpenCodeBinary',version_cli,ok=False)
+    assert snapshot==[path.read_bytes() for path in (oc,multi,unified_settings)]
+    write(unified_settings,{'providerInstances':{'codex':other},'otherSetting':True})
+    assert 'OpenCode 2.0.18' in unified('-OpenCodeBinary',home/'missing.exe',ok=False)
+    original=[path.read_bytes() for path in (oc,multi,unified_settings)]
+    unified('-OpenCodeBinary',version_cli)
+    after=[path.read_bytes() for path in (oc,multi,unified_settings)]
+    assert read(unified_settings)['providerInstances']['multitool-opencode']['config']['binaryPath']==str(version_cli)
+    assert read(unified_settings)['providerInstances']['codex']==other
+    assert read(oc)['providers']['fake']['name']=='Other'
+    assert read(multi)['plugin'][0]=='existing-plugin'
+    assert 'unchanged' in unified('-OpenCodeBinary',version_cli)
+    assert after==[path.read_bytes() for path in (oc,multi,unified_settings)]
+    run('--rollback')
+    assert original==[path.read_bytes() for path in (oc,multi,unified_settings)]
+    unified('-OpenCodeBinary',version_cli)
+    configured=read(oc)
+    configured['providers']['multitool-local']['models']['gigachat-4']['limit']['context']=190000
+    write(oc,configured)
+    unified('-Uninstall')
+    assert 'multitool-local' not in read(oc)['providers'] and not (root/'enabled').exists()
+    assert read(unified_settings)=={'providerInstances':{'codex':other},'otherSetting':True}
+    assert 'is missing' in unified('-Doctor',ok=False)
+    unified('-OpenCodeBinary',version_cli)
+    assert (root/'enabled').exists() and 'multitool-opencode' in read(unified_settings)['providerInstances']
+    assert read(oc)['providers']['multitool-local']['models']['gigachat-4']['limit']['context']==190000
+    print('PASS one PowerShell command installs, rolls back, removes and restores Relay in all three profiles',flush=True)
+
+    archive=home/'test-cli.zip'
+    with ZipFile(archive,'w') as fixture:
+        fixture.writestr('opencode.exe',b'test CLI')
+    managed=home/'managed'/'opencode.exe'
+    with patch.multiple(opencode_cli,ARCHIVE_URL=archive.as_uri(),ARCHIVE_SIZE=archive.stat().st_size,
+                        ARCHIVE_SHA256=opencode_cli.sha256(archive),CLI_SHA256=opencode_cli.hashlib.sha256(b'test CLI').hexdigest(),
+                        is_opencode_2=lambda path:True):
+        opencode_cli.install_pinned_cli(managed)
+        assert managed.read_bytes()==b'test CLI'
+        with patch.object(opencode_cli,'ARCHIVE_SHA256','0'*64):
+            try:
+                opencode_cli.install_pinned_cli(managed)
+            except SystemExit as error:
+                assert 'SHA-256' in str(error)
+            else:
+                raise AssertionError('Invalid archive hash was accepted')
+        assert managed.read_bytes()==b'test CLI'
+    print('PASS pinned OpenCode archive is verified before replacing the CLI',flush=True)
 

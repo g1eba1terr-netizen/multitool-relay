@@ -9,7 +9,8 @@ Windows x64 · Beta · MIT · Community-maintained
 | Client | Connection | What runs where |
 | --- | --- | --- |
 | OpenCode 2 | Local OpenAI-compatible provider | MultiTool generates responses. OpenCode handles tools, approvals, skills and MCP. |
-| T3 Code | Local ACP v1 agent | MultiTool keeps its own session and can read files in the registered project with the optional read-only mode. |
+| T3 Code | Built-in OpenCode provider | T3 presents the chat and approval prompts. OpenCode runs the workspace tools, skills and MCP with MultiTool Relay models. |
+| T3 Code | Optional direct ACP v1 agent | MultiTool owns the session and can read files in the registered project. |
 
 Relay connects to the desktop session already signed in on this machine. MultiTool, OpenCode and T3 Code are separate products. This is an independent project.
 
@@ -17,7 +18,7 @@ Relay connects to the desktop session already signed in on this machine. MultiTo
 
 - Windows x64 and a signed-in MultiTool Desktop.
 - CPython 3.11–3.14 with pip. The OpenCode installer ships hash-pinned validator wheels for offline installation.
-- OpenCode 2 or T3 Code with local ACP providers as applicable. Use Node.js 22 or later for ACP.
+- OpenCode 2 for the standalone OpenCode workflow. The T3 installer can provision OpenCode CLI automatically. Use Node.js 22 or later for the optional direct ACP adapter.
 - Live-tested with OpenCode 2.3.0 and T3 Code 0.1.13.
 
 ## Quick start
@@ -41,21 +42,24 @@ Use `-Rollback` to restore the most recent installer change or `-Uninstall` to u
 
 ### T3 Code
 
-Close T3 Code. Register the intended project and add the local ACP provider:
+Close T3 Code and run this command from the repository.
 
 ```powershell
-python -B setup_acp.py 'C:\path\to\project' --global-worker --read-only
-python -B setup_t3.py
+.\install.ps1 -T3
 ```
 
-Open the registered folder in MultiTool and restart it if it was already running during setup. In T3 Code, add that same folder as a project and choose **MultiTool Relay**. Omit `--read-only` for a text-only agent. See [ACP setup](ACP.md) for manual registration, multiple projects and removal.
+The installer registers Relay in MultiTool, configures the OpenCode provider and adds it to T3. It uses an existing supported OpenCode 2 CLI or downloads the pinned Windows x64 OpenCode 2.3.0 CLI and verifies its SHA-256. Use `-OpenCodeBinary` with an absolute path for a custom installation. T3 runs the CLI in the background. The OpenCode desktop app is optional.
+
+Restart MultiTool, open T3 Code and select a model under **MultiTool Relay (OpenCode)**. Use **Supervised** in the composer for OpenCode's approval prompts. T3 uses the project's OpenCode configuration, skills and MCP servers.
+
+Run `.\install.ps1 -T3 -Doctor -Live` to check the registration, model catalog and a live reply. Close T3 Code before `.\install.ps1 -T3 -Uninstall`. It unregisters the integration and caches the CLI and model limits for reinstalls. For sessions owned directly by MultiTool, see the [optional ACP setup](ACP.md).
 
 ## Compatibility
 
 - OpenCode tools, skills, local MCP, plugins and subagents were tested with DeepSeek V4.1 Flash. GigaChat 4 MoA passed a combined read/edit/test workflow. Older V4 Flash and ordinary GigaChat 4 have intermittent failures on longer chains.
 - Clients can request parallel tool-call groups explicitly. The bridge validates each call before it returns the group. Tool-format recovery is limited to one retry.
 - PNG, JPEG and WebP inputs are supported. PDF is available with GigaChat 4 MoA. Audio, video and remote attachment URLs are rejected.
-- ACP supports one active prompt per session, live cancellation and model selection. The T3 connection currently covers text and optional read-only access. Shell, file writes, client-supplied MCP, attachments and loading sessions after reconnecting remain outside the current ACP scope.
+- Direct ACP supports one active prompt per session, live cancellation, model selection, text and optional workspace reads. Writes, shell, client-supplied MCP, attachments and session loading are outside the direct adapter's scope.
 - `max_tokens` and `max_completion_tokens` do not enforce a hard upstream limit. Forced tool selection and provider-side billing cutoff are unverified or unsupported. See [validation](VALIDATION.md) for measured results.
 
 ## Tests

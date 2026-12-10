@@ -2,6 +2,8 @@
 
 The optional adapter talks to MultiTool Desktop's in-process session SDK. It runs ACP v1 over standard input and output and uses a separate authenticated loopback connection to the MultiTool project worker. The OpenCode provider installation is independent of this adapter.
 
+For the full coding workflow in T3 Code, use its [built-in OpenCode driver with Relay models](README.md#t3-code). Use direct ACP for sessions owned by MultiTool.
+
 ## Register a project
 
 With MultiTool Desktop signed in and Node.js 22 or later available, run from the repository:

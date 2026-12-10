@@ -58,3 +58,15 @@ Verified on Windows with the installed bridge, MultiTool Desktop, and OpenCode 2
 
 - Installed both integrations in the regular Windows profiles. T3 Code read a synthetic file through native ACP and repeated its marker in the same chat. OpenCode completed one read through the Relay provider and returned the same exact marker.
 - The local protocol, HTTP and installer suites passed, including scoped T3 provider registration, repeat installation and unregistration.
+
+## T3 Code through the built-in OpenCode driver
+
+- With T3 Code 0.1.13, OpenCode 2.3.0 and a signed-in MultiTool Desktop on Windows, DeepSeek V4.1 Flash returned markers from a workspace file, a project skill and a local MCP tool. A separate thread used OpenCode to edit a synthetic file and run an `echo` command. The edited marker was verified on disk.
+- In T3 Desktop's Supervised mode, a rejected edit left the fixture unchanged. A new request asked for approval again, and a single approval applied the edit. The benign `echo` command ran without an approval prompt in this mode.
+- A direct ACP write prototype changed a synthetic file without emitting the expected permission request. The direct adapter remains limited to text and optional workspace reads. The T3 coding workflow uses OpenCode's permission handling.
+- After restarting MultiTool, the OpenCode bridge passed a live DeepSeek check, and the existing T3 thread recalled the exact previous shell marker on a follow-up.
+
+## One-command T3 installation
+
+- `install.ps1 -T3` created the MultiTool, OpenCode and T3 registrations on an isolated Windows profile with no OpenCode CLI. It downloaded the pinned Windows x64 release, verified both hashes, and the installed CLI reported `opencode v2.3.0`.
+- Installer regression tests cover repeat install, rollback of all three configurations, uninstall and reinstall with custom model limits, provider ID collision, invalid binaries and ZIP hash mismatch.
