@@ -21,6 +21,7 @@ KEY_TTL=600
 KEY_CAPACITY=512
 MAX_QUEUE_WAIT=int(os.environ.get("MT_BRIDGE_QUEUE_WAIT","300"))
 REQUEST_DEADLINE=int(os.environ.get("MT_BRIDGE_REQUEST_DEADLINE","3600"))
+IDLE_TIMEOUT=int(os.environ.get("MT_BRIDGE_IDLE_TIMEOUT","300"))
 @dataclass
 class Job:
  payload:dict
@@ -29,6 +30,10 @@ class Job:
  deadline:float
  claim_by:float
  phase:str="queued"
+ started_at:float=0.0
+ last_activity:float=0.0
+ chars:int=0
+ stage:str="queued"
 
 def extract_pdf_text(blob,max_chars=120000):
  try:
@@ -176,6 +181,108 @@ def anthropic_to_openai(d):
  if isinstance(tc,dict) and tc.get('type')=='none': out['tool_choice']='none'
  return out
 
+STATUS_HTML="""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MultiTool Relay — Status</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#e2e8f0;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+  .card{width:min(460px,92vw);background:#111827;border:1px solid #1f2937;border-radius:16px;padding:24px 26px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}
+  .title{font-size:18px;font-weight:700;letter-spacing:-.01em;color:#f8fafc}
+  .pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;font-size:13px;font-weight:600;background:#1e293b;color:#94a3b8}
+  .pill.ok{background:rgba(34,197,94,.14);color:#4ade80}
+  .pill.work{background:rgba(56,189,248,.16);color:#38bdf8}
+  .pill.warn{background:rgba(245,158,11,.16);color:#fbbf24}
+  .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+  .pill.work .dot{animation:pulse 1.2s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+  .box{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:12px 14px}
+  .label{font-size:12px;color:#94a3b8;margin-bottom:4px}
+  .val{font-size:17px;font-weight:600;color:#f8fafc;word-break:break-word}
+  .foot{margin-top:16px;font-size:12px;color:#64748b;display:flex;justify-content:space-between}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="top">
+    <div class="title">MultiTool Relay</div>
+    <div id="pill" class="pill"><span class="dot"></span><span id="state">Загрузка...</span></div>
+  </div>
+  <div class="grid">
+    <div class="box"><div class="label">Модель</div><div id="model" class="val">—</div></div>
+    <div class="box"><div class="label">Стадия</div><div id="stage" class="val">—</div></div>
+    <div class="box"><div class="label">Время запроса</div><div id="elapsed" class="val">—</div></div>
+    <div class="box"><div class="label">Получено символов</div><div id="chars" class="val">—</div></div>
+    <div class="box"><div class="label">Последний сигнал</div><div id="idle" class="val">—</div></div>
+    <div class="box"><div class="label">Очередь</div><div id="queue" class="val">—</div></div>
+  </div>
+  <div class="foot"><span>127.0.0.1 — локальный статус</span><span id="updated">—</span></div>
+</div>
+<script>
+const fmt=s=>s<60?`${s}с`:`${Math.floor(s/60)}м ${s%60}с`;
+async function tick(){
+  try{
+    const r=await fetch('/status-data',{cache:'no-store'});
+    const d=await r.json();
+    const pill=document.getElementById('pill'), st=document.getElementById('state');
+    const a=d.active;
+    if(a){
+      pill.className='pill '+(a.idle_sec>30?'warn':'work');
+      st.textContent=a.idle_sec>30?'Ожидание модели':'Модель работает';
+      document.getElementById('model').textContent=a.model+(a.variant?` (${a.variant})`:'');
+      document.getElementById('stage').textContent=a.stage;
+      document.getElementById('elapsed').textContent=fmt(a.elapsed_sec);
+      document.getElementById('chars').textContent=a.chars.toLocaleString('ru-RU');
+      document.getElementById('idle').textContent=a.idle_sec<=1?'прямо сейчас':`${fmt(a.idle_sec)} назад`;
+    }else{
+      pill.className='pill ok';
+      st.textContent='Готов к работе';
+      document.getElementById('model').textContent=`${d.models.length} модели`;
+      document.getElementById('stage').textContent=(d.worker&&d.worker.stage)||'listening';
+      document.getElementById('elapsed').textContent='—';
+      document.getElementById('chars').textContent='—';
+      document.getElementById('idle').textContent='—';
+    }
+    document.getElementById('queue').textContent=`${d.queue.running} в работе · ${d.queue.queued} в очереди`;
+    document.getElementById('updated').textContent=new Date().toLocaleTimeString('ru-RU');
+  }catch{
+    document.getElementById('pill').className='pill warn';
+    document.getElementById('state').textContent='Нет связи с мостом';
+  }
+}
+tick(); setInterval(tick,2000);
+</script>
+</body>
+</html>
+""".encode('utf-8')
+
+def build_status_snapshot():
+ worker=None
+ try: worker=json.loads((ROOT/'status.json').read_text(encoding='utf-8'))
+ except (OSError,ValueError): pass
+ now=time.monotonic()
+ active=None
+ with lock:
+  queued=sum(1 for j in jobs.values() if j.phase=='queued')
+  running_jobs=[j for j in jobs.values() if j.phase=='running']
+  running=len(running_jobs)
+  if running_jobs:
+   cur=running_jobs[0]
+   active={
+    'model':cur.payload.get('model'),
+    'variant':cur.payload.get('variant'),
+    'stage':cur.stage,
+    'elapsed_sec':max(0,int(now-cur.started_at)) if cur.started_at else 0,
+    'idle_sec':max(0,int(now-cur.last_activity)) if cur.last_activity else 0,
+    'chars':cur.chars,
+   }
+ return {'status':'ok','models':list(MODELS),'worker':worker,'queue':{'queued':queued,'running':running,'capacity':4},'active':active}
+
 class Server(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
  def send(self,code,obj):
@@ -186,16 +293,14 @@ class Server(BaseHTTPRequestHandler):
   apikey=hmac.compare_digest(self.headers.get('x-api-key','').encode(),secret.encode())
   return bearer or apikey
  def do_GET(self):
+  if self.path in ('/','/index.html'):
+   self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(STATUS_HTML))); self.end_headers(); self.wfile.write(STATUS_HTML); return
+  if self.path=='/status-data':
+   return self.send(200,build_status_snapshot())
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
   if self.path=='/v1/models': return self.send(200,{'object':'list','data':[{'id':m,'object':'model','owned_by':'local'} for m in MODELS]})
   if self.path=='/health':
-   worker=None
-   try: worker=json.loads((ROOT/'status.json').read_text(encoding='utf-8'))
-   except (OSError,ValueError): pass
-   with lock:
-    queued=sum(1 for j in jobs.values() if j.phase=='queued')
-    running=sum(1 for j in jobs.values() if j.phase=='running')
-   return self.send(200,{'status':'ok','models':list(MODELS),'worker':worker,'queue':{'queued':queued,'running':running,'capacity':4}})
+   return self.send(200,build_status_snapshot())
   return self.send(404,{'error':'not found'})
  def do_POST(self):
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
@@ -217,7 +322,11 @@ class Server(BaseHTTPRequestHandler):
       jid=pending.popleft()
       job=jobs.get(jid)
       if job and job.phase=="queued" and time.monotonic()<job.claim_by:
+       now_t=time.monotonic()
        job.phase="running"
+       job.started_at=now_t
+       job.last_activity=now_t
+       job.stage="generating"
        found={'status':'job','id':jid,**job.payload}
        break
      if found:break
@@ -225,7 +334,7 @@ class Server(BaseHTTPRequestHandler):
      if left<=0:break
      has_job.wait(left)
    return self.send(200,found or {'status':'idle'})
-  if self.path in ('/status','/delta','/finish'):
+  if self.path in ('/status','/delta','/finish','/progress'):
    jid=d.get('id')
    status,payload=200,{'status':'received'}
    with lock:
@@ -236,12 +345,21 @@ class Server(BaseHTTPRequestHandler):
      status,payload=410,{'error':'job cancelled or expired'}
     elif job.phase!='running':
      status,payload=409,{'error':'job is not accepting results'}
+    elif self.path=='/progress':
+     job.last_activity=time.monotonic()
+     chars=d.get('chars')
+     if type(chars) is int and 0<=chars<=10_000_000: job.chars=max(job.chars,chars)
+     stage=d.get('stage')
+     if isinstance(stage,str) and stage in ('generating','retrying_tool_format'): job.stage=stage
     elif self.path=='/delta':
      delta=d.get('delta')
      if not job.stream or not isinstance(delta,str) or not delta or len(delta)>262144:
       status,payload=400,{'error':'invalid delta'}
      else:
-      try:job.replies.put_nowait(('delta',delta))
+      try:
+       job.replies.put_nowait(('delta',delta))
+       job.last_activity=time.monotonic()
+       job.chars+=len(delta)
       except queue.Full:status,payload=429,{'error':'stream buffer full'}
     else:
      answer=d.get('result',d.get('text'))
@@ -374,7 +492,9 @@ class Server(BaseHTTPRequestHandler):
     if now>=deadline:raise queue.Empty()
     with lock:
      queue_wait_expired=job.phase=="queued" and now>=job.claim_by
+     idle_expired=job.phase=="running" and IDLE_TIMEOUT>0 and job.last_activity>0 and (now-job.last_activity)>=IDLE_TIMEOUT
     if queue_wait_expired:return fail(503,"Expired before the MultiTool worker could start.",'bridge_queue_timeout')
+    if idle_expired:return fail(504,f"MultiTool stopped responding (no activity for {IDLE_TIMEOUT}s).",'multitool_idle_timeout')
     try:kind,result=reply.get(timeout=min(.15,deadline-now))
     except queue.Empty:continue
     if self.peer_gone():return

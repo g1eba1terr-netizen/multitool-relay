@@ -209,6 +209,29 @@ def test():
     assert json.load(r)['choices'][0]['message']['content']=='MOA-PDF-OK'
    tmoa.join(5)
    print('PASS text PDF extraction for DeepSeek and native PDF pass-through for GigaChat 4 MoA')
+   # Live status page (GET /), /status-data, and /progress heartbeat
+   with urllib.request.urlopen(f'http://127.0.0.1:{port}/',timeout=10) as r:
+    html=r.read().decode('utf-8')
+    assert r.status==200 and 'MultiTool Relay' in html
+   prog_ready=threading.Event(); prog_done=threading.Event()
+   def prog_runner():
+    with req('/claim',{}) as r: job=json.load(r)
+    with req('/progress',{'id':job['id'],'chars':1234,'stage':'retrying_tool_format'}) as r: assert r.status==200
+    prog_ready.set()
+    assert prog_done.wait(5)
+    with req('/finish',{'id':job['id'],'result':'OK'}) as r: assert r.status==200
+   tp=threading.Thread(target=prog_runner,daemon=True);tp.start()
+   def prog_client():
+    with req('/v1/chat/completions',{'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':'hi'}]}) as r:
+     assert json.load(r)['choices'][0]['message']['content']=='OK'
+   tc=threading.Thread(target=prog_client,daemon=True);tc.start()
+   assert prog_ready.wait(5)
+   with urllib.request.urlopen(f'http://127.0.0.1:{port}/status-data',timeout=10) as r:
+    snap=json.load(r)
+   assert snap['active']['chars']==1234 and snap['active']['stage']=='retrying_tool_format' and snap['queue']['running']==1
+   prog_done.set()
+   tp.join(5); tc.join(5)
+   print('PASS live status page, /status-data, and /progress pulse tracking')
   finally:
    proc.terminate();proc.wait(5)
 test()

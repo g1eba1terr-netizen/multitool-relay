@@ -218,11 +218,39 @@ def check_desktops(with_t3):
     return missing
 
 
+def show_status():
+    if not (root/"local.key").is_file():
+        raise SystemExit("Relay is not installed (missing local key).")
+    headers={"Authorization":"Bearer "+(root/"local.key").read_text().strip()}
+    try:
+        req=urllib.request.Request("http://127.0.0.1:37923/health",headers=headers)
+        with urllib.request.urlopen(req,timeout=4) as r:
+            data=json.load(r)
+    except (urllib.error.HTTPError,OSError,ValueError):
+        raise SystemExit("MultiTool Relay is not responding on http://127.0.0.1:37923/. Check that MultiTool Desktop is open.")
+    def fmt(sec):
+        return f"{sec}s" if sec<60 else f"{sec//60}m {sec%60}s"
+    active=data.get("active")
+    if isinstance(active,dict):
+        model=active.get("model") or "unknown"
+        variant=f" ({active['variant']})" if active.get("variant") else ""
+        stage=active.get("stage") or "generating"
+        elapsed=fmt(int(active.get("elapsed_sec",0)))
+        idle=fmt(int(active.get("idle_sec",0)))
+        chars=int(active.get("chars",0))
+        print(f"MultiTool Relay: WORKING | {model}{variant} | {stage} | {elapsed} | {chars} chars | last activity {idle} ago")
+    else:
+        count=len(data.get("models") or [])
+        stage=(data.get("worker") or {}).get("stage") or "listening"
+        print(f"MultiTool Relay: READY | {count} models | worker: {stage} | http://127.0.0.1:37923/")
+
+
 def main():
     parser=argparse.ArgumentParser(description="Install MultiTool Relay for OpenCode and optionally T3 Code.")
     operation=parser.add_mutually_exclusive_group()
     operation.add_argument("--rollback",action="store_true")
     operation.add_argument("--doctor",action="store_true")
+    operation.add_argument("--status",action="store_true")
     operation.add_argument("--uninstall",action="store_true")
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--t3",action="store_true")
@@ -237,6 +265,7 @@ def main():
     if args.opencode_binary and (not (args.t3 or args.target) or args.rollback or args.doctor or args.uninstall):
         parser.error("--opencode-binary requires an installation target.")
     if args.rollback:return rollback()
+    if args.status:return show_status()
     if args.doctor:return doctor(args.t3,args.live)
     with_t3=args.t3 or args.target in ("t3","both")
     open_slot="t3_open" if args.target=="t3" else "open"
