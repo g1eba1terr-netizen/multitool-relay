@@ -242,10 +242,7 @@ STATUS_HTML=r"""<!doctype html>
       <div class="box"><div class="label">Очередь</div><div id="queue" class="val">—</div></div>
     </div>
   </div>
-  <div id="locked" class="card lock" style="display:none">
-    <span>Для живого стрима рассуждений и ленты инструментов откройте через <code>.\install.cmd -Monitor</code></span>
-  </div>
-  <div id="liveWrap" class="streams" style="display:none">
+  <div id="liveWrap" class="streams">
     <div class="card">
       <div class="pane-head"><span>Рассуждения (Thinking)</span><span id="rlen">0</span></div>
       <pre id="reasoning">Ожидание рассуждений модели...</pre>
@@ -255,18 +252,14 @@ STATUS_HTML=r"""<!doctype html>
       <pre id="output">Ожидание генерации...</pre>
     </div>
   </div>
-  <div id="histCard" class="card" style="display:none">
+  <div id="histCard" class="card">
     <div class="pane-head"><span>Последние шаги и инструменты</span><span id="hcount">0</span></div>
     <div id="hist" class="hist"></div>
   </div>
   <div class="foot"><span>127.0.0.1 — локальный монитор</span><span id="updated">—</span></div>
 </div>
 <script>
-if(location.hash.startsWith('#key=')){
-  sessionStorage.setItem('relay_key',decodeURIComponent(location.hash.slice(5)));
-  history.replaceState(null,'','/');
-}
-const getKey=()=>sessionStorage.getItem('relay_key')||'';
+if(location.hash.startsWith('#key=')) history.replaceState(null,'','/');
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=s=>s<60?`${s}с`:`${Math.floor(s/60)}м ${s%60}с`;
 const stick=(el,val)=>{
@@ -275,10 +268,7 @@ const stick=(el,val)=>{
 };
 async function tick(){
   try{
-    const key=getKey();
-    const res=key?await fetch('/monitor-data',{cache:'no-store',headers:{'Authorization':'Bearer '+key}})
-                 :await fetch('/status-data',{cache:'no-store'});
-    if(res.status===401){sessionStorage.removeItem('relay_key'); return tick();}
+    const res=await fetch('/status-data',{cache:'no-store'});
     const d=await res.json();
     const pill=document.getElementById('pill'), st=document.getElementById('state');
     const a=d.active;
@@ -301,26 +291,17 @@ async function tick(){
     }
     document.getElementById('queue').textContent=`${d.queue.running} / ${d.queue.queued}`;
     document.getElementById('updated').textContent=new Date().toLocaleTimeString('ru-RU');
-    if(d.live){
-      document.getElementById('locked').style.display='none';
-      document.getElementById('liveWrap').style.display='grid';
-      document.getElementById('histCard').style.display='block';
-      const r=d.live.reasoning||'', t=d.live.text||'';
-      document.getElementById('rlen').textContent=r.length?`${r.length} симв.`:'—';
-      document.getElementById('tlen').textContent=t.length?`${t.length} симв.`:'—';
-      stick(document.getElementById('reasoning'),r||(a?'Модель думает...':'Нет активного запроса.'));
-      stick(document.getElementById('output'),t||(a?'Ожидание вывода...':'Нет активного запроса.'));
-      const hist=d.history||[];
-      document.getElementById('hcount').textContent=hist.length;
-      const hc=document.getElementById('hist');
-      hc.innerHTML=hist.length?hist.slice().reverse().map(x=>
-        `<div class="row"><span class="ts">${esc(x.ts)}</span><span class="badge ${esc(x.kind)}">${x.kind==='tool'?'ИНСТРУМЕНТ':x.kind==='answer'?'ОТВЕТ':'ОШИБКА'}</span><span>${esc(x.detail)}</span></div>`
-      ).join(''):'<div class="row"><span class="ts">—</span><span>Пока нет выполненных шагов в этой сессии моста.</span></div>';
-    }else{
-      document.getElementById('locked').style.display='flex';
-      document.getElementById('liveWrap').style.display='none';
-      document.getElementById('histCard').style.display='none';
-    }
+    const r=(d.live&&d.live.reasoning)||'', t=(d.live&&d.live.text)||'';
+    document.getElementById('rlen').textContent=r.length?`${r.length} симв.`:'—';
+    document.getElementById('tlen').textContent=t.length?`${t.length} симв.`:'—';
+    stick(document.getElementById('reasoning'),r||(a?'Модель думает...':'Нет активного запроса.'));
+    stick(document.getElementById('output'),t||(a?'Ожидание вывода...':'Нет активного запроса.'));
+    const hist=d.history||[];
+    document.getElementById('hcount').textContent=hist.length;
+    const hc=document.getElementById('hist');
+    hc.innerHTML=hist.length?hist.slice().reverse().map(x=>
+      `<div class="row"><span class="ts">${esc(x.ts)}</span><span class="badge ${esc(x.kind)}">${x.kind==='tool'?'ИНСТРУМЕНТ':x.kind==='answer'?'ОТВЕТ':'ОШИБКА'}</span><span>${esc(x.detail)}</span></div>`
+    ).join(''):'<div class="row"><span class="ts">—</span><span>Пока нет выполненных шагов в этой сессии моста.</span></div>';
   }catch{
     document.getElementById('pill').className='pill warn';
     document.getElementById('state').textContent='Нет связи с мостом';
@@ -376,11 +357,19 @@ class Server(BaseHTTPRequestHandler):
   bearer=hmac.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+secret).encode())
   apikey=hmac.compare_digest(self.headers.get('x-api-key','').encode(),secret.encode())
   return bearer or apikey
+ def same_loopback(self):
+  host=(self.headers.get('Host') or '').lower()
+  if host not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'): return False
+  origin=(self.headers.get('Origin') or '').lower()
+  if origin and origin not in (f'http://127.0.0.1:{PORT}',f'http://localhost:{PORT}'): return False
+  return True
  def do_GET(self):
   if self.path in ('/','/index.html'):
+   if not self.same_loopback(): return self.send(403,{'error':'forbidden'})
    self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(STATUS_HTML))); self.end_headers(); self.wfile.write(STATUS_HTML); return
   if self.path=='/status-data':
-   return self.send(200,build_status_snapshot(False))
+   if not self.same_loopback(): return self.send(403,{'error':'forbidden'})
+   return self.send(200,build_status_snapshot(True))
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
   if self.path=='/monitor-data':
    return self.send(200,build_status_snapshot(True))
