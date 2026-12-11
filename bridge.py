@@ -14,6 +14,7 @@ MEDIA_PROBE=False
 MODELS=('deepseek-v4.1-flash','deepseek-v4-flash','gigachat-4','gigachat-4-moa')
 jobs={}
 pending=deque()
+monitor_history=deque(maxlen=30)
 lock=threading.Lock()
 has_job=threading.Condition(lock)
 keys={}
@@ -34,6 +35,8 @@ class Job:
  last_activity:float=0.0
  chars:int=0
  stage:str="queued"
+ reasoning_buf:str=""
+ text_buf:str=""
 
 def extract_pdf_text(blob,max_chars=120000):
  try:
@@ -186,12 +189,14 @@ STATUS_HTML="""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MultiTool Relay — Status</title>
+<title>MultiTool Relay — Live Monitor</title>
 <style>
   :root{color-scheme:dark}
-  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#e2e8f0;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
-  .card{width:min(460px,92vw);background:#111827;border:1px solid #1f2937;border-radius:16px;padding:24px 26px;box-shadow:0 20px 50px rgba(0,0,0,.45)}
-  .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;padding:24px 16px;display:flex;justify-content:center;background:#0b0f17;color:#e2e8f0;font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+  .wrap{width:min(860px,96vw);display:flex;flex-direction:column;gap:14px}
+  .card{background:#111827;border:1px solid #1f2937;border-radius:16px;padding:18px 20px;box-shadow:0 16px 40px rgba(0,0,0,.4)}
+  .top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
   .title{font-size:18px;font-weight:700;letter-spacing:-.01em;color:#f8fafc}
   .pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;font-size:13px;font-weight:600;background:#1e293b;color:#94a3b8}
   .pill.ok{background:rgba(34,197,94,.14);color:#4ade80}
@@ -200,35 +205,81 @@ STATUS_HTML="""<!doctype html>
   .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
   .pill.work .dot{animation:pulse 1.2s ease-in-out infinite}
   @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.8)}}
-  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
-  .box{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:12px 14px}
-  .label{font-size:12px;color:#94a3b8;margin-bottom:4px}
-  .val{font-size:17px;font-weight:600;color:#f8fafc;word-break:break-word}
-  .foot{margin-top:16px;font-size:12px;color:#64748b;display:flex;justify-content:space-between}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+  .box{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:10px 12px}
+  .label{font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;margin-bottom:3px}
+  .val{font-size:15px;font-weight:600;color:#f8fafc;word-break:break-word}
+  .streams{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:740px){.streams{grid-template-columns:1fr}}
+  .pane-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:12px;font-weight:600;color:#94a3b8;text-transform:uppercase;letter-spacing:.05em}
+  pre{margin:0;height:260px;overflow:auto;background:#090d16;border:1px solid #1e293b;border-radius:10px;padding:12px;white-space:pre-wrap;word-break:break-word;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:#cbd5e1}
+  #reasoning{color:#93c5fd}
+  .hist{display:flex;flex-direction:column;gap:6px;max-height:190px;overflow:auto}
+  .row{display:flex;align-items:center;gap:10px;padding:7px 10px;background:#0f172a;border:1px solid #1e293b;border-radius:9px;font-size:13px}
+  .ts{color:#64748b;font-family:ui-monospace,Consolas,monospace;font-size:12px;flex:0 0 auto}
+  .badge{padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;flex:0 0 auto}
+  .badge.tool{background:rgba(129,140,248,.18);color:#a5b4fc}
+  .badge.answer{background:rgba(34,197,94,.16);color:#4ade80}
+  .badge.error{background:rgba(248,113,113,.16);color:#f87171}
+  .lock{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#94a3b8;font-size:13px}
+  code{background:#0f172a;padding:2px 6px;border-radius:6px;color:#38bdf8}
+  .foot{font-size:12px;color:#64748b;display:flex;justify-content:space-between}
 </style>
 </head>
 <body>
-<div class="card">
-  <div class="top">
-    <div class="title">MultiTool Relay</div>
-    <div id="pill" class="pill"><span class="dot"></span><span id="state">Загрузка...</span></div>
+<div class="wrap">
+  <div class="card">
+    <div class="top">
+      <div class="title">MultiTool Relay · Live Monitor</div>
+      <div id="pill" class="pill"><span class="dot"></span><span id="state">Загрузка...</span></div>
+    </div>
+    <div class="grid">
+      <div class="box"><div class="label">Модель</div><div id="model" class="val">—</div></div>
+      <div class="box"><div class="label">Стадия</div><div id="stage" class="val">—</div></div>
+      <div class="box"><div class="label">Время</div><div id="elapsed" class="val">—</div></div>
+      <div class="box"><div class="label">Символов</div><div id="chars" class="val">—</div></div>
+      <div class="box"><div class="label">Пульс</div><div id="idle" class="val">—</div></div>
+      <div class="box"><div class="label">Очередь</div><div id="queue" class="val">—</div></div>
+    </div>
   </div>
-  <div class="grid">
-    <div class="box"><div class="label">Модель</div><div id="model" class="val">—</div></div>
-    <div class="box"><div class="label">Стадия</div><div id="stage" class="val">—</div></div>
-    <div class="box"><div class="label">Время запроса</div><div id="elapsed" class="val">—</div></div>
-    <div class="box"><div class="label">Получено символов</div><div id="chars" class="val">—</div></div>
-    <div class="box"><div class="label">Последний сигнал</div><div id="idle" class="val">—</div></div>
-    <div class="box"><div class="label">Очередь</div><div id="queue" class="val">—</div></div>
+  <div id="locked" class="card lock" style="display:none">
+    <span>Для живого стрима рассуждений и ленты инструментов откройте через <code>.\install.cmd -Monitor</code></span>
   </div>
-  <div class="foot"><span>127.0.0.1 — локальный статус</span><span id="updated">—</span></div>
+  <div id="liveWrap" class="streams" style="display:none">
+    <div class="card">
+      <div class="pane-head"><span>Рассуждения (Thinking)</span><span id="rlen">0</span></div>
+      <pre id="reasoning">Ожидание рассуждений модели...</pre>
+    </div>
+    <div class="card">
+      <div class="pane-head"><span>Генерация / Вызов инструмента</span><span id="tlen">0</span></div>
+      <pre id="output">Ожидание генерации...</pre>
+    </div>
+  </div>
+  <div id="histCard" class="card" style="display:none">
+    <div class="pane-head"><span>Последние шаги и инструменты</span><span id="hcount">0</span></div>
+    <div id="hist" class="hist"></div>
+  </div>
+  <div class="foot"><span>127.0.0.1 — локальный монитор</span><span id="updated">—</span></div>
 </div>
 <script>
+if(location.hash.startsWith('#key=')){
+  sessionStorage.setItem('relay_key',decodeURIComponent(location.hash.slice(5)));
+  history.replaceState(null,'','/');
+}
+const getKey=()=>sessionStorage.getItem('relay_key')||'';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=s=>s<60?`${s}с`:`${Math.floor(s/60)}м ${s%60}с`;
+const stick=(el,val)=>{
+  const atBottom=el.scrollHeight-el.scrollTop-el.clientHeight<40;
+  if(el.textContent!==val){el.textContent=val; if(atBottom)el.scrollTop=el.scrollHeight;}
+};
 async function tick(){
   try{
-    const r=await fetch('/status-data',{cache:'no-store'});
-    const d=await r.json();
+    const key=getKey();
+    const res=key?await fetch('/monitor-data',{cache:'no-store',headers:{'Authorization':'Bearer '+key}})
+                 :await fetch('/status-data',{cache:'no-store'});
+    if(res.status===401){sessionStorage.removeItem('relay_key'); return tick();}
+    const d=await res.json();
     const pill=document.getElementById('pill'), st=document.getElementById('state');
     const a=d.active;
     if(a){
@@ -238,7 +289,7 @@ async function tick(){
       document.getElementById('stage').textContent=a.stage;
       document.getElementById('elapsed').textContent=fmt(a.elapsed_sec);
       document.getElementById('chars').textContent=a.chars.toLocaleString('ru-RU');
-      document.getElementById('idle').textContent=a.idle_sec<=1?'прямо сейчас':`${fmt(a.idle_sec)} назад`;
+      document.getElementById('idle').textContent=a.idle_sec<=1?'сейчас':`${fmt(a.idle_sec)} назад`;
     }else{
       pill.className='pill ok';
       st.textContent='Готов к работе';
@@ -248,25 +299,51 @@ async function tick(){
       document.getElementById('chars').textContent='—';
       document.getElementById('idle').textContent='—';
     }
-    document.getElementById('queue').textContent=`${d.queue.running} в работе · ${d.queue.queued} в очереди`;
+    document.getElementById('queue').textContent=`${d.queue.running} / ${d.queue.queued}`;
     document.getElementById('updated').textContent=new Date().toLocaleTimeString('ru-RU');
+    if(d.live){
+      document.getElementById('locked').style.display='none';
+      document.getElementById('liveWrap').style.display='grid';
+      document.getElementById('histCard').style.display='block';
+      const r=d.live.reasoning||'', t=d.live.text||'';
+      document.getElementById('rlen').textContent=r.length?`${r.length} симв.`:'—';
+      document.getElementById('tlen').textContent=t.length?`${t.length} симв.`:'—';
+      stick(document.getElementById('reasoning'),r||(a?'Модель думает...':'Нет активного запроса.'));
+      stick(document.getElementById('output'),t||(a?'Ожидание вывода...':'Нет активного запроса.'));
+      const hist=d.history||[];
+      document.getElementById('hcount').textContent=hist.length;
+      const hc=document.getElementById('hist');
+      hc.innerHTML=hist.length?hist.slice().reverse().map(x=>
+        `<div class="row"><span class="ts">${esc(x.ts)}</span><span class="badge ${esc(x.kind)}">${x.kind==='tool'?'ИНСТРУМЕНТ':x.kind==='answer'?'ОТВЕТ':'ОШИБКА'}</span><span>${esc(x.detail)}</span></div>`
+      ).join(''):'<div class="row"><span class="ts">—</span><span>Пока нет выполненных шагов в этой сессии моста.</span></div>';
+    }else{
+      document.getElementById('locked').style.display='flex';
+      document.getElementById('liveWrap').style.display='none';
+      document.getElementById('histCard').style.display='none';
+    }
   }catch{
     document.getElementById('pill').className='pill warn';
     document.getElementById('state').textContent='Нет связи с мостом';
   }
 }
-tick(); setInterval(tick,2000);
+tick(); setInterval(tick,700);
 </script>
 </body>
 </html>
 """.encode('utf-8')
 
-def build_status_snapshot():
+def record_history(kind,detail):
+ ts=time.strftime('%H:%M:%S')
+ with lock:
+  monitor_history.append({'ts':ts,'kind':kind,'detail':str(detail)[:220]})
+
+def build_status_snapshot(include_live=False):
  worker=None
  try: worker=json.loads((ROOT/'status.json').read_text(encoding='utf-8'))
  except (OSError,ValueError): pass
  now=time.monotonic()
  active=None
+ live={'reasoning':'','text':''}
  with lock:
   queued=sum(1 for j in jobs.values() if j.phase=='queued')
   running_jobs=[j for j in jobs.values() if j.phase=='running']
@@ -281,7 +358,14 @@ def build_status_snapshot():
     'idle_sec':max(0,int(now-cur.last_activity)) if cur.last_activity else 0,
     'chars':cur.chars,
    }
- return {'status':'ok','models':list(MODELS),'worker':worker,'queue':{'queued':queued,'running':running,'capacity':4},'active':active}
+   if include_live:
+    live={'reasoning':cur.reasoning_buf,'text':cur.text_buf}
+  hist=list(monitor_history) if include_live else None
+ out={'status':'ok','models':list(MODELS),'worker':worker,'queue':{'queued':queued,'running':running,'capacity':4},'active':active}
+ if include_live:
+  out['live']=live
+  out['history']=hist
+ return out
 
 class Server(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
@@ -296,11 +380,13 @@ class Server(BaseHTTPRequestHandler):
   if self.path in ('/','/index.html'):
    self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(STATUS_HTML))); self.end_headers(); self.wfile.write(STATUS_HTML); return
   if self.path=='/status-data':
-   return self.send(200,build_status_snapshot())
+   return self.send(200,build_status_snapshot(False))
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
+  if self.path=='/monitor-data':
+   return self.send(200,build_status_snapshot(True))
   if self.path=='/v1/models': return self.send(200,{'object':'list','data':[{'id':m,'object':'model','owned_by':'local'} for m in MODELS]})
   if self.path=='/health':
-   return self.send(200,build_status_snapshot())
+   return self.send(200,build_status_snapshot(False))
   return self.send(404,{'error':'not found'})
  def do_POST(self):
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
@@ -351,6 +437,10 @@ class Server(BaseHTTPRequestHandler):
      if type(chars) is int and 0<=chars<=10_000_000: job.chars=max(job.chars,chars)
      stage=d.get('stage')
      if isinstance(stage,str) and stage in ('generating','retrying_tool_format'): job.stage=stage
+     r_chunk=d.get('reasoning')
+     if isinstance(r_chunk,str) and r_chunk: job.reasoning_buf=(job.reasoning_buf+r_chunk)[-32768:]
+     t_chunk=d.get('text')
+     if isinstance(t_chunk,str) and t_chunk: job.text_buf=(job.text_buf+t_chunk)[-32768:]
     elif self.path=='/delta':
      delta=d.get('delta')
      if not job.stream or not isinstance(delta,str) or not delta or len(delta)>262144:
@@ -508,9 +598,16 @@ class Server(BaseHTTPRequestHandler):
    result,usage=result
    if isinstance(result,dict) and isinstance(result.get('error'),str) and result['error'] in UPSTREAM_ERRORS:
     code,label,message=UPSTREAM_ERRORS[result['error']]
+    record_history('error',f'{model}: {label}')
     return fail(code,message,label)
    try: delta,finish=translate(result,tools,validators,parallel)
-   except (ValueError,TypeError,RecursionError):return fail(422,'Invalid tool response; no tool was dispatched.','upstream_tool_format')
+   except (ValueError,TypeError,RecursionError):
+    record_history('error',f'{model}: upstream_tool_format')
+    return fail(422,'Invalid tool response; no tool was dispatched.','upstream_tool_format')
+   if 'tool_calls' in delta:
+    record_history('tool',f"{model}: {', '.join(c['function']['name'] for c in delta['tool_calls'])}")
+   else:
+    record_history('answer',f"{model}: {len(delta.get('content') or '')} симв.")
    if anthropic:
     a_usage={'input_tokens':usage['prompt_tokens'] if usage else 0,'output_tokens':usage['completion_tokens'] if usage else 0}
     stop_reason='tool_use' if finish=='tool_calls' else 'end_turn'

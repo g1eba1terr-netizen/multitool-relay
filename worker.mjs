@@ -12,7 +12,7 @@ const gateway=Symbol.for("multitool-opencode-bridge-"+root.toLowerCase());
 const lease=Symbol.for("multitool-opencode-bridge-events-"+root.toLowerCase());
 const subscribers=globalThis[lease]??=(new Map());
 const pulseKey=Symbol.for("multitool-opencode-bridge-pulse-"+root.toLowerCase());
-const pulseState=globalThis[pulseKey]??={sid:null,onPulse:null};
+const pulseState=globalThis[pulseKey]??={sid:null,onPulse:null,partTypes:new Map()};
 
 export const AutoBridgeGlobal = async (ctx) => {
   if (!existsSync(join(root,"enabled"))) return {};
@@ -23,9 +23,13 @@ export const AutoBridgeGlobal = async (ctx) => {
     const p=event?.properties??event?.data??{};
     const sid=p.sessionID??p.sessionId??p.part?.sessionID??p.info?.sessionID;
     if(sid&&pulseState.sid===sid&&typeof pulseState.onPulse==="function"){
-      const deltaLen=typeof p.delta==="string"?p.delta.length:0;
-      if(deltaLen>0||["message.updated","message.part.updated","session.step.started"].includes(event.type)){
-        pulseState.onPulse(deltaLen);
+      if(event.type==="message.part.updated"&&p.part?.id&&p.part?.type){
+        pulseState.partTypes.set(p.part.id,p.part.type);
+      }
+      const delta=typeof p.delta==="string"?p.delta:"";
+      const kind=(p.field==="reasoning"||pulseState.partTypes.get(p.partID)==="reasoning")?"reasoning":"text";
+      if(delta||["message.updated","message.part.updated","session.step.started"].includes(event.type)){
+        pulseState.onPulse(delta,kind);
       }
     }
     const receive=sid&&subscribers.get(sid);
@@ -94,13 +98,15 @@ export const AutoBridgeGlobal = async (ctx) => {
         } catch{} finally {checking=false;}
       };
       await probe();
-      let pulseChars=0, lastPulseSent=0, pulseStage="generating";
+      let pulseChars=0, lastPulseSent=0, pulseStage="generating", pendingReasoning="", pendingText="";
       const pushProgress=(force=false)=>{
         if(!job?.id||stopped)return;
         const now=Date.now();
-        if(!force&&now-lastPulseSent<1500)return;
+        if(!force&&now-lastPulseSent<350)return;
         lastPulseSent=now;
-        req("/progress",{id:job.id,chars:pulseChars,stage:pulseStage},1500).catch(()=>{});
+        const rChunk=pendingReasoning, tChunk=pendingText;
+        pendingReasoning=""; pendingText="";
+        req("/progress",{id:job.id,chars:pulseChars,stage:pulseStage,reasoning:rChunk,text:tChunk},1500).catch(()=>{});
       };
       const markJob=(stage,extra={})=>{
         if(stage==="generating"||stage==="retrying_tool_format"){
@@ -112,7 +118,15 @@ export const AutoBridgeGlobal = async (ctx) => {
       const control={onSession:id=>{
         sessionID=id;
         pulseState.sid=id;
-        pulseState.onPulse=(deltaLen)=>{pulseChars+=deltaLen;pushProgress(false);};
+        pulseState.partTypes.clear();
+        pulseState.onPulse=(delta,kind)=>{
+          if(delta){
+            pulseChars+=delta.length;
+            if(kind==="reasoning")pendingReasoning=(pendingReasoning+delta).slice(-16384);
+            else pendingText=(pendingText+delta).slice(-16384);
+          }
+          pushProgress(false);
+        };
         abortIfReady();
       },
         assertActive:()=>{if(stopped)throw new Error("bridge_job_cancelled");}};
@@ -138,7 +152,7 @@ export const AutoBridgeGlobal = async (ctx) => {
       if(stopped){mark("cancelled");return;}
       mark("error",{reason:String(e?.message||"unknown").replace(/[^a-zA-Z0-9 _.-]/g,"").slice(0,100)});
       if(job?.id) try { await req("/finish",{id:job.id,result:{error:friendlyError(e)}},3000); } catch {}
-    } finally {pulseState.sid=null;pulseState.onPulse=null;clearInterval(watchdog);busy=false;}
+    } finally {pulseState.sid=null;pulseState.onPulse=null;pulseState.partTypes.clear();clearInterval(watchdog);busy=false;}
   };
   setInterval(()=>void tick(),1200).unref?.();
   return hook;

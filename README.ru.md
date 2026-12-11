@@ -106,7 +106,8 @@ flowchart LR
 ### Проверить, что всё работает
 
 ```powershell
-.\install.cmd -Status               # живой статус и «пульс» модели (или http://127.0.0.1:37923/)
+.\install.cmd -Monitor              # открыть живой монитор в браузере (мысли, генерация, инструменты)
+.\install.cmd -Status               # краткий статус в терминале
 .\install.cmd -Doctor -Live         # если ставили только OpenCode
 .\install.cmd -T3 -Doctor -Live     # если ставили T3 Code или оба приложения
 ```

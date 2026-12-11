@@ -4,6 +4,7 @@ param(
   [Parameter(ParameterSetName='Uninstall')][switch]$Purge,
   [Parameter(ParameterSetName='Rollback')][switch]$Rollback,
   [Parameter(ParameterSetName='Status')][switch]$Status,
+  [Parameter(ParameterSetName='Monitor')][switch]$Monitor,
   [Parameter(Mandatory,ParameterSetName='Doctor')][switch]$Doctor,
   [Parameter(ParameterSetName='Doctor')][switch]$Live,
   [Parameter(ParameterSetName='Install')]
@@ -15,7 +16,7 @@ param(
 $ErrorActionPreference='Stop'
 if($Purge -and -not $Uninstall){throw '-Purge requires -Uninstall.'}
 if($Target -and $T3){throw 'Choose either -Target or the legacy -T3 switch.'}
-if(-not ($Uninstall -or $Rollback -or $Doctor -or $Status -or $T3 -or $Target)){
+if(-not ($Uninstall -or $Rollback -or $Doctor -or $Status -or $Monitor -or $T3 -or $Target)){
   Write-Host '1. OpenCode only'
   Write-Host '2. T3 Code only'
   Write-Host '3. OpenCode and T3 Code'
@@ -60,6 +61,7 @@ if($Uninstall){$flags+='--uninstall'}
 if($Purge){$flags+='--purge'}
 if($Rollback){$flags+='--rollback'}
 if($Status){$flags+='--status'}
+if($Monitor){$flags+='--monitor'}
 if($Doctor){$flags+='--doctor'}
 if($Live){$flags+='--live'}
 if($T3){$flags+='--t3'}

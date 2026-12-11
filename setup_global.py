@@ -245,12 +245,23 @@ def show_status():
         print(f"MultiTool Relay: READY | {count} models | worker: {stage} | http://127.0.0.1:37923/")
 
 
+def open_monitor():
+    import urllib.parse, webbrowser
+    if not (root/"local.key").is_file():
+        raise SystemExit("Relay is not installed (missing local key).")
+    key=(root/"local.key").read_text().strip()
+    url=f"http://127.0.0.1:37923/#key={urllib.parse.quote(key,safe='')}"
+    webbrowser.open(url)
+    print("Opened MultiTool Relay Live Monitor in your browser (http://127.0.0.1:37923/).")
+
+
 def main():
     parser=argparse.ArgumentParser(description="Install MultiTool Relay for OpenCode and optionally T3 Code.")
     operation=parser.add_mutually_exclusive_group()
     operation.add_argument("--rollback",action="store_true")
     operation.add_argument("--doctor",action="store_true")
     operation.add_argument("--status",action="store_true")
+    operation.add_argument("--monitor",action="store_true")
     operation.add_argument("--uninstall",action="store_true")
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--t3",action="store_true")
@@ -266,6 +277,7 @@ def main():
         parser.error("--opencode-binary requires an installation target.")
     if args.rollback:return rollback()
     if args.status:return show_status()
+    if args.monitor:return open_monitor()
     if args.doctor:return doctor(args.t3,args.live)
     with_t3=args.t3 or args.target in ("t3","both")
     open_slot="t3_open" if args.target=="t3" else "open"

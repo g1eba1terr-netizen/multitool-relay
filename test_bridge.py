@@ -216,7 +216,7 @@ def test():
    prog_ready=threading.Event(); prog_done=threading.Event()
    def prog_runner():
     with req('/claim',{}) as r: job=json.load(r)
-    with req('/progress',{'id':job['id'],'chars':1234,'stage':'retrying_tool_format'}) as r: assert r.status==200
+    with req('/progress',{'id':job['id'],'chars':1234,'stage':'retrying_tool_format','reasoning':'Thinking step 1...','text':'Drafting reply'}) as r: assert r.status==200
     prog_ready.set()
     assert prog_done.wait(5)
     with req('/finish',{'id':job['id'],'result':'OK'}) as r: assert r.status==200
@@ -228,10 +228,13 @@ def test():
    assert prog_ready.wait(5)
    with urllib.request.urlopen(f'http://127.0.0.1:{port}/status-data',timeout=10) as r:
     snap=json.load(r)
-   assert snap['active']['chars']==1234 and snap['active']['stage']=='retrying_tool_format' and snap['queue']['running']==1
+   assert snap['active']['chars']==1234 and snap['active']['stage']=='retrying_tool_format' and 'live' not in snap
+   with req('/monitor-data') as r:
+    mon=json.load(r)
+   assert mon['live']['reasoning']=='Thinking step 1...' and mon['live']['text']=='Drafting reply' and isinstance(mon['history'],list)
    prog_done.set()
    tp.join(5); tc.join(5)
-   print('PASS live status page, /status-data, and /progress pulse tracking')
+   print('PASS live monitor page, auth-gated /monitor-data (reasoning/text/history), and /progress')
   finally:
    proc.terminate();proc.wait(5)
 test()

@@ -106,7 +106,8 @@ Use `-OpenCodeBinary <path>` if your OpenCode 2 CLI is in a custom location.
 ### Run a live health check
 
 ```powershell
-.\install.cmd -Status               # live model pulse (or open http://127.0.0.1:37923/)
+.\install.cmd -Monitor              # open Live Monitor in browser (thinking, output, tool history)
+.\install.cmd -Status               # quick status line in terminal
 .\install.cmd -Doctor -Live         # OpenCode-only setup
 .\install.cmd -T3 -Doctor -Live     # T3 Code or Both setup
 ```
