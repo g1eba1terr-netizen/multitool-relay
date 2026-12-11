@@ -184,7 +184,7 @@ def anthropic_to_openai(d):
  if isinstance(tc,dict) and tc.get('type')=='none': out['tool_choice']='none'
  return out
 
-STATUS_HTML="""<!doctype html>
+STATUS_HTML=r"""<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
