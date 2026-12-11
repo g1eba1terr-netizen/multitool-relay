@@ -19,8 +19,8 @@ has_job=threading.Condition(lock)
 keys={}
 KEY_TTL=600
 KEY_CAPACITY=512
-MAX_QUEUE_WAIT=int(os.environ.get("MT_BRIDGE_QUEUE_WAIT","180"))
-REQUEST_DEADLINE=int(os.environ.get("MT_BRIDGE_REQUEST_DEADLINE","900"))
+MAX_QUEUE_WAIT=int(os.environ.get("MT_BRIDGE_QUEUE_WAIT","300"))
+REQUEST_DEADLINE=int(os.environ.get("MT_BRIDGE_REQUEST_DEADLINE","3600"))
 @dataclass
 class Job:
  payload:dict
