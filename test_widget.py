@@ -1065,9 +1065,50 @@ PROBE = r"""
                                 }
                                 SetupTray();
                                 if(!ReferenceEquals(tray,_trayIcon))throw new Exception("tray setup registered a second icon");
-                                if(tray.ContextMenuStrip.ShowImageMargin || tray.ContextMenuStrip.ShowCheckMargin ||
-                                   tray.ContextMenuStrip.BackColor.GetBrightness()>.25)
-                                    throw new Exception("system tray has a light menu or a stray gutter");
+                                // Paint only the control's own surface into memory. No shell
+                                // input, native context-menu activation or display capture.
+                                if(tray.Text!="MultiTool Relay" || tray.ContextMenuStrip.Items.Count!=2 ||
+                                   !(tray.ContextMenuStrip.Renderer is TrayRenderer))
+                                    throw new Exception("tray hint or native menu drift");
+                                foreach(double ratio in new[]{1.0,1.5}){
+                                    using(var trayMenu=TrayMenu(ratio)){
+                                        trayMenu.PerformLayout();
+                                        var theme=(TrayRenderer)trayMenu.Renderer;
+                                        int inset=theme.Px(5),rowHeight=theme.Px(32);
+                                        if(trayMenu.ShowImageMargin || trayMenu.ShowCheckMargin || trayMenu.ShowItemToolTips ||
+                                           !trayMenu.AutoClose || trayMenu.Region.IsVisible(0,0) ||
+                                           !trayMenu.Region.IsVisible(inset+2,inset+2) || trayMenu.Items.Count!=2)
+                                            throw new Exception("tray menu has a gutter, square corners or cannot dismiss");
+                                        for(int at=0;at<2;at++){
+                                            var command=(Forms.ToolStripMenuItem)trayMenu.Items[at];
+                                            string commandText=at==0?T("Развернуть виджет","Expand widget"):T("Закрыть виджет","Close widget");
+                                            if(command.Text!=commandText || command.AccessibleName!=commandText ||
+                                               command.ShowShortcutKeys || command.AutoToolTip || command.IsOnOverflow ||
+                                               command.Bounds!=new Gdi.Rectangle(inset,inset+at*rowHeight,trayMenu.Width-inset*2,rowHeight) ||
+                                               trayMenu.Height!=2*(rowHeight+inset))
+                                                throw new Exception("tray label, keyboard hints or item bounds: "+command.Text+" "+command.Bounds);
+                                            command.Select();
+                                            using(var painted=new Gdi.Bitmap(trayMenu.Width,trayMenu.Height)){
+                                                trayMenu.DrawToBitmap(painted,trayMenu.ClientRectangle);
+                                                int center=command.Bounds.Top+rowHeight/2,iconInk=0,labelInk=0;
+                                                for(int px=0;px<painted.Width;px++){
+                                                    for(int py=0;py<painted.Height;py++){
+                                                        var rgb=painted.GetPixel(px,py);
+                                                        if(rgb.B-rgb.R>35)throw new Exception("native blue focus leaked into tray");
+                                                        if(rgb.R<100 || py<command.Bounds.Top || py>=command.Bounds.Bottom)continue;
+                                                        if(px<inset+theme.Px(8) || px>=painted.Width-inset-theme.Px(8))
+                                                            throw new Exception("menu gutter or clipped label");
+                                                        if(px<inset+theme.Px(30))iconInk++;else labelInk++;
+                                                    }
+                                                }
+                                                if(iconInk<8 || labelInk<70 || !command.Selected ||
+                                                   painted.GetPixel(inset+2,center).ToArgb()!=TrayRenderer.ColorOf(Edge).ToArgb() ||
+                                                   painted.GetPixel(inset+2,trayMenu.Height-center).ToArgb()!=TrayRenderer.ColorOf(Tile).ToArgb())
+                                                    throw new Exception("tray glyph, label or selection at "+ratio+": "+iconInk+" / "+labelInk);
+                                            }
+                                        }
+                                    }
+                                }
                                 var realMenu=AvatarMenu(true);
                                 realMenu.PlacementTarget=headerAvatar;realMenu.Placement=PlacementMode.Top;
                                 realMenu.Opacity=0;realMenu.IsOpen=true;realMenu.ApplyTemplate();realMenu.UpdateLayout();
@@ -1082,8 +1123,17 @@ PROBE = r"""
                                 realMenu.IsOpen=false;
                                 hideItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));UpdateTrayVisibility();
                                 if(_win.IsVisible || !tray.Visible)throw new Exception("hidden widget could not be restored from tray");
-                                _win.Show();UpdateTrayVisibility();
-                                if(tray.Visible)throw new Exception("showing widget left a tray icon");
+                                Notice("Ctrl+Shift+M");
+                                if(tray.Text!="MultiTool Relay")throw new Exception("notice overwrote the tray name");
+                                tray.ContextMenuStrip.Items[0].PerformClick();UpdateTrayVisibility();
+                                if(!_win.IsVisible || !_isExpanded || tray.Visible)
+                                    throw new Exception("restore from tray failed or left a second icon");
+                                var hiddenOwner=new WidgetApp(_rootDir,0,true,false,false,false,_lang,null);
+                                hiddenOwner._win=new Window{ShowActivated=false,ShowInTaskbar=false};
+                                bool trayExit=false;
+                                hiddenOwner._win.Closed+=delegate{trayExit=true;};
+                                using(var exitMenu=hiddenOwner.TrayMenu(1))exitMenu.Items[1].PerformClick();
+                                if(!trayExit)throw new Exception("tray exit failed for hidden window");
                                 var avatarMenu=AvatarButton(false).ContextMenu;
                                 bool compactExit=false;
                                 if(avatarMenu!=null)foreach(var x in avatarMenu.Items){
@@ -1430,6 +1480,11 @@ def run():
     # Only explicit release alerts may instantiate ToolTip, never attach one to a control.
     assert not re.search(r"\bToolTip\s*=|ToolTipService\.SetToolTip\(", source)
     assert source.count("new ToolTip{") == 1 and "updateTip=new ToolTip{" in source
+    assert "NativeMethods.RegisterHotKey(hwnd,1,NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT,NativeMethods.VK_M)" in source
+    assert 'T("Скрыть в трей","Hide in tray"),"Ctrl + Shift + M"' in source
+    # PerformClick on the isolated tray should restore only its test window,
+    # never foreground it over the user's active application.
+    source = source.replace("_win.Activate();", "_win.InvalidateVisual();")
     # Simulated work areas affect the temporary demo only, never the desktop settings.
     source = source.replace("private Rect WorkArea()", "private Rect? testWorkArea; private Rect WorkArea()")
     source = source.replace("var primary=SystemParameters.WorkArea;",

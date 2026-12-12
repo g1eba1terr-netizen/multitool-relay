@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.0-beta.9 · 2026-12-13
+
+- Match the tray context menu to the widget and remove tray shortcut hints without disabling the shortcut.
+
 ## 0.1.0-beta.8 · 2026-12-13
 
 - Select DeepSeek V4.1 or V4 for the main quota indicator. Relay remembers the choice.

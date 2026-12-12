@@ -89,6 +89,8 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Gdi = System.Drawing;
+using Forms = System.Windows.Forms;
 
 namespace MultiToolRelayWidget
 {
@@ -1171,6 +1173,10 @@ namespace MultiToolRelayWidget
                 FontFamily=new FontFamily("Segoe UI"),FontSize=13,SnapsToDevicePixels=true,UseLayoutRounding=true,
                 HasDropShadow=false};
         }
+        private FrameworkElement MenuLabel(string icon,string caption)
+        {
+            return Prefix(Glyph(icon,Soft,16),Label(caption,13,Ink),9);
+        }
         private MenuItem MenuCommand(string id,string icon,string caption,Action action)
         {
             if(popupItemTemplate==null){
@@ -1188,7 +1194,7 @@ namespace MultiToolRelayWidget
                 popupItemTemplate.Triggers.Add(hot);
             }
             var item=new MenuItem{Template=popupItemTemplate,Height=32,Cursor=Cursors.Hand,
-                Header=Prefix(Glyph(icon,Soft,16),Label(caption,13,Ink),9)};
+                Header=MenuLabel(icon,caption)};
             AutomationProperties.SetAutomationId(item,id);
             AutomationProperties.SetName(item,caption);
             item.Click+=delegate{action();};
@@ -2115,7 +2121,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.8";
+        private const string WidgetVersion="0.1.0-beta.9";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
@@ -2538,20 +2544,25 @@ namespace MultiToolRelayWidget
         }
 
         [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
-        private System.Drawing.Icon TrayMark()
+        private static Gdi.Bitmap TrayBitmap(FrameworkElement visual,int width,int height,double scale)
+        {
+            var size=new Size(width/scale,height/scale);
+            visual.Measure(size);visual.Arrange(new Rect(size));visual.UpdateLayout();
+            var bitmap=new RenderTargetBitmap(width,height,96*scale,96*scale,PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var image=new Gdi.Bitmap(width,height,Gdi.Imaging.PixelFormat.Format32bppPArgb);
+            var data=image.LockBits(new Gdi.Rectangle(0,0,width,height),Gdi.Imaging.ImageLockMode.WriteOnly,image.PixelFormat);
+            try {bitmap.CopyPixels(Int32Rect.Empty,data.Scan0,data.Stride*height,data.Stride);}
+            finally {image.UnlockBits(data);}
+            return image;
+        }
+        private Gdi.Icon TrayMark()
         {
             // Rasterize the same green mascot with centered eyes and no WPF clock.
-            var logo=Beacon(true,false,false);logo.Measure(new Size(30,30));logo.Arrange(new Rect(0,0,30,30));
-            var bitmap=new RenderTargetBitmap(60,60,192,192,PixelFormats.Pbgra32);
-            bitmap.Render(logo);
-            var enc=new PngBitmapEncoder(); enc.Frames.Add(BitmapFrame.Create(bitmap));
-            using(var stream=new MemoryStream()) {
-                enc.Save(stream); stream.Position=0;
-                using(var img=new System.Drawing.Bitmap(stream)) {
-                    var h=img.GetHicon();
-                    try { using(var temp=System.Drawing.Icon.FromHandle(h)) return (System.Drawing.Icon)temp.Clone(); }
-                    finally { DestroyIcon(h); }
-                }
+            using(var img=TrayBitmap(Beacon(true,false,false),60,60,2)){
+                var h=img.GetHicon();
+                try {using(var temp=Gdi.Icon.FromHandle(h))return (Gdi.Icon)temp.Clone();}
+                finally {DestroyIcon(h);}
             }
         }
         private StackPanel Graph(int count,double height)
@@ -3648,7 +3659,6 @@ namespace MultiToolRelayWidget
         private void Notice(string note)
         {
             feedback=note; expires=DateTime.UtcNow.AddSeconds(4);
-            if (!_win.IsVisible && _trayIcon!=null && _notifyEnabled) _trayIcon.Text="MultiTool Relay · "+SingleLineTail(note,40);
         }
         private void CopyOutput()
         {
@@ -4134,7 +4144,7 @@ namespace MultiToolRelayWidget
             if(_trayIcon==null)return;
             bool show=!_win.IsVisible && !_closing;
             if(_trayIcon.Visible!=show)_trayIcon.Visible=show;
-            if(!show)_trayIcon.Text="MultiTool Relay (Ctrl+Shift+M)";
+            if(!show && _trayIcon.ContextMenuStrip!=null && _trayIcon.ContextMenuStrip.Visible)_trayIcon.ContextMenuStrip.Close();
         }
         private void DisposeTray()
         {
@@ -4148,39 +4158,88 @@ namespace MultiToolRelayWidget
             if(menu!=null)menu.Dispose();
             if(mark!=null)mark.Dispose();
         }
-        private sealed class TrayColors : System.Windows.Forms.ProfessionalColorTable
+        // Keep NotifyIcon's native menu owner while the WPF window is hidden:
+        // Windows handles focus, taskbar placement, arrow keys, Escape and dismissal.
+        // Only the paint is ours, using exactly the same labels and icons as RelayMenu.
+        private sealed class TrayRenderer : Forms.ToolStripRenderer
         {
-            private static readonly System.Drawing.Color Surface=System.Drawing.Color.FromArgb(29,30,34);
-            private static readonly System.Drawing.Color Hot=System.Drawing.Color.FromArgb(50,52,57);
-            public override System.Drawing.Color ToolStripDropDownBackground {get{return Surface;}}
-            public override System.Drawing.Color MenuBorder {get{return Hot;}}
-            public override System.Drawing.Color MenuItemBorder {get{return Hot;}}
-            public override System.Drawing.Color MenuItemSelected {get{return Hot;}}
-            public override System.Drawing.Color MenuItemSelectedGradientBegin {get{return Hot;}}
-            public override System.Drawing.Color MenuItemSelectedGradientEnd {get{return Hot;}}
-            public override System.Drawing.Color SeparatorDark {get{return Hot;}}
-            public override System.Drawing.Color SeparatorLight {get{return Surface;}}
+            internal readonly double Scale;
+            internal TrayRenderer(double scale){Scale=scale;}
+            internal int Px(int dip){return (int)Math.Round(dip*Scale);}
+            internal static Gdi.Color ColorOf(Brush b)
+            {
+                var c=((SolidColorBrush)b).Color;
+                return Gdi.Color.FromArgb(c.R,c.G,c.B);
+            }
+            internal Gdi.Drawing2D.GraphicsPath Rounded(Gdi.Size size,int radius,int inset=0)
+            {
+                var path=new Gdi.Drawing2D.GraphicsPath();
+                int d=Px(radius*2),right=size.Width-inset-d,bottom=size.Height-inset-d;
+                path.AddArc(inset,inset,d,d,180,90);
+                path.AddArc(right,inset,d,d,270,90);
+                path.AddArc(right,bottom,d,d,0,90);
+                path.AddArc(inset,bottom,d,d,90,90);
+                path.CloseFigure();
+                return path;
+            }
+            protected override void OnRenderToolStripBackground(Forms.ToolStripRenderEventArgs e)
+            {
+                using(var fill=new Gdi.SolidBrush(ColorOf(Tile)))e.Graphics.FillRectangle(fill,e.ToolStrip.ClientRectangle);
+            }
+            protected override void OnRenderToolStripBorder(Forms.ToolStripRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode=Gdi.Drawing2D.SmoothingMode.AntiAlias;
+                using(var path=Rounded(e.ToolStrip.ClientSize,10,1))
+                using(var pen=new Gdi.Pen(ColorOf(Edge),(float)Scale))e.Graphics.DrawPath(pen,path);
+            }
+            protected override void OnRenderMenuItemBackground(Forms.ToolStripItemRenderEventArgs e)
+            {
+                if(!e.Item.Selected && !e.Item.Pressed)return;
+                e.Graphics.SmoothingMode=Gdi.Drawing2D.SmoothingMode.AntiAlias;
+                using(var path=Rounded(e.Item.Size,6))
+                using(var fill=new Gdi.SolidBrush(ColorOf(Edge)))e.Graphics.FillPath(fill,path);
+            }
+            protected override void OnRenderItemText(Forms.ToolStripItemTextRenderEventArgs e)
+            {
+                e.Graphics.DrawImageUnscaled((Gdi.Bitmap)e.Item.Tag,Px(9),0);
+            }
+        }
+        private void TrayCommand(Forms.ContextMenuStrip menu,string icon,string label,Action action)
+        {
+            var theme=(TrayRenderer)menu.Renderer;
+            // ContextMenuStrip rewrites Padding during layout. Use item margins
+            // instead, so the native selection has identical insets on all sides.
+            int inset=theme.Px(5),top=menu.Items.Count==0?Math.Max(0,inset-menu.DisplayRectangle.Top):0;
+            var item=new Forms.ToolStripMenuItem(label){
+                AccessibleName=label,AutoSize=false,ShowShortcutKeys=false,AutoToolTip=false,
+                DisplayStyle=Forms.ToolStripItemDisplayStyle.Text,Margin=new Forms.Padding(inset,top,0,0),
+                Size=new Gdi.Size(menu.ClientSize.Width-2*inset,theme.Px(32))};
+            var header=MenuLabel(icon,label);
+            TextOptions.SetTextFormattingMode(header,TextFormattingMode.Display);
+            var art=TrayBitmap(header,item.Width-theme.Px(18),item.Height,theme.Scale);
+            item.Tag=art;item.Disposed+=delegate{art.Dispose();};
+            item.Click+=delegate{action();};
+            menu.Items.Add(item);
+        }
+        private Forms.ContextMenuStrip TrayMenu(double scale=0)
+        {
+            var menu=new Forms.ContextMenuStrip{
+                ShowImageMargin=false,ShowCheckMargin=false,ShowItemToolTips=false,DropShadowEnabled=false,
+                AutoClose=true,AutoSize=false,CanOverflow=false,LayoutStyle=Forms.ToolStripLayoutStyle.VerticalStackWithOverflow,
+                BackColor=TrayRenderer.ColorOf(Tile),ForeColor=TrayRenderer.ColorOf(Ink)};
+            if(scale<=0)using(var g=menu.CreateGraphics())scale=g.DpiX/96.0;
+            var theme=new TrayRenderer(scale);
+            menu.Renderer=theme;
+            menu.Size=new Gdi.Size(theme.Px(184),2*(theme.Px(32)+theme.Px(5)));
+            TrayCommand(menu,"home",T("Развернуть виджет","Expand widget"),delegate{_win.Show();SetExpanded(true);_win.Activate();});
+            TrayCommand(menu,"close",T("Закрыть виджет","Close widget"),CloseWidget);
+            using(var shape=theme.Rounded(menu.ClientSize,10))menu.Region=new Gdi.Region(shape);
+            return menu;
         }
         private void SetupTray()
         {
             if(_trayIcon!=null)return;
-            _trayIcon = new System.Windows.Forms.NotifyIcon
-            {
-                Text = "MultiTool Relay (Ctrl+Shift+M)",
-                Icon = TrayMark(),
-                Visible = false
-            };
-            var palette=new TrayColors();
-            var menu = new System.Windows.Forms.ContextMenuStrip{
-                ShowImageMargin=false,ShowCheckMargin=false,BackColor=palette.ToolStripDropDownBackground,
-                ForeColor=System.Drawing.Color.FromArgb(239,240,242),
-                Renderer=new System.Windows.Forms.ToolStripProfessionalRenderer(palette){RoundedEdges=false}
-            };
-            menu.Items.Add(T("Развернуть виджет (Ctrl+Shift+M)", "Expand Widget (Ctrl+Shift+M)"), null, delegate { _win.Show(); SetExpanded(true); _win.Activate(); });
-            menu.Items.Add(T("Свернуть", "Collapse"), null, delegate { _win.Show(); SetExpanded(false); });
-            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
-            menu.Items.Add(T("Выход", "Exit"), null, delegate { CloseWidget(); });
-            _trayIcon.ContextMenuStrip = menu;
+            _trayIcon=new Forms.NotifyIcon{Text="MultiTool Relay",Icon=TrayMark(),Visible=false,ContextMenuStrip=TrayMenu()};
             _trayIcon.BalloonTipClicked+=delegate{
                 if(_closing)return;
                 _showSettings=true;
@@ -4193,7 +4252,7 @@ namespace MultiToolRelayWidget
             {
                 if (e.Button == System.Windows.Forms.MouseButtons.Left)
                 {
-                    if (!_win.IsVisible) { _trayIcon.Text="MultiTool Relay (Ctrl+Shift+M)"; _win.Show(); SetExpanded(true); }
+                    if (!_win.IsVisible) { _win.Show(); SetExpanded(true); }
                     else ToggleWidget();
                     PositionWindow();
                 }
@@ -4377,14 +4436,6 @@ namespace MultiToolRelayWidget
             if (n >= 1000000) return (n / 1000000.0).ToString("0.0", CultureInfo.InvariantCulture) + "M";
             if (n >= 1000) return (n / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "k";
             return n.ToString();
-        }
-
-        private static string SingleLineTail(string s, int maxLen)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            s = s.Replace("\r", " ").Replace("\n", " ").Trim();
-            if (s.Length <= maxLen) return s;
-            return "…" + s.Substring(s.Length - maxLen);
         }
 
         private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
