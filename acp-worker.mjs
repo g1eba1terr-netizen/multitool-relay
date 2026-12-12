@@ -30,7 +30,7 @@ async function readBody(request) {
   if (value && typeof value === "object" && !Array.isArray(value)) return value;
 }
 
-const configuredModel = /^(?:deepseek-v4(?:\.1)?-flash|GigaChat-4(?:-Reasoning)?|GigaChat-3\.5-(?:Ultra-Reasoning|432B-A28B))$/i;
+const configuredModel = /^(?:deepseek-v4(?:\.1)?-flash|GigaChat-4(?:-(?:Reasoning|MoA))?|GigaChat-3\.5-(?:Ultra-Reasoning|432B-A28B))$/i;
 
 export const MultiToolAcp = async ctx => {
   if (!existsSync(config)) return {};

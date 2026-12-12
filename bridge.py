@@ -15,14 +15,32 @@ MODELS=('deepseek-v4.1-flash','deepseek-v4-flash','gigachat-4','gigachat-4-moa')
 jobs={}
 pending=deque()
 monitor_history=deque(maxlen=30)
+session_stats={'completed':0,'tools':0,'errors':0,'prompt_tokens':0,'completion_tokens':0,'total_tokens':0}
 lock=threading.Lock()
 has_job=threading.Condition(lock)
 keys={}
 KEY_TTL=600
 KEY_CAPACITY=512
 MAX_QUEUE_WAIT=int(os.environ.get("MT_BRIDGE_QUEUE_WAIT","300"))
-REQUEST_DEADLINE=int(os.environ.get("MT_BRIDGE_REQUEST_DEADLINE","3600"))
+REQUEST_DEADLINE=int(os.environ.get("MT_BRIDGE_REQUEST_DEADLINE","0"))
+# A queued request or tool-enabled step may think for minutes without an answer
+# delta. Open the stream before the caller's response-header timeout without
+# turning fast validation failures into SSE events. Comments carry no output.
+SSE_HEADER_GRACE=2.0
+SSE_KEEPALIVE_INTERVAL=5.0
 IDLE_TIMEOUT=int(os.environ.get("MT_BRIDGE_IDLE_TIMEOUT","300"))
+def load_runtime_timeouts():
+ global MAX_QUEUE_WAIT,REQUEST_DEADLINE,IDLE_TIMEOUT
+ try: cfg=json.loads((ROOT/'runtime.json').read_text(encoding='utf-8'))
+ except (OSError,ValueError): return
+ if not isinstance(cfg,dict): return
+ if 'MT_BRIDGE_QUEUE_WAIT' not in os.environ and type(cfg.get('max_queue_wait')) is int and 30<=cfg['max_queue_wait']<=1800:
+  MAX_QUEUE_WAIT=cfg['max_queue_wait']
+ if 'MT_BRIDGE_REQUEST_DEADLINE' not in os.environ and type(cfg.get('request_deadline')) is int and (cfg['request_deadline']==0 or 60<=cfg['request_deadline']<=86400):
+  REQUEST_DEADLINE=cfg['request_deadline']
+ if 'MT_BRIDGE_IDLE_TIMEOUT' not in os.environ and type(cfg.get('idle_timeout')) is int and 30<=cfg['idle_timeout']<=1800:
+  IDLE_TIMEOUT=cfg['idle_timeout']
+load_runtime_timeouts()
 @dataclass
 class Job:
  payload:dict
@@ -34,9 +52,21 @@ class Job:
  started_at:float=0.0
  last_activity:float=0.0
  chars:int=0
+ delta_chars:int=0
  stage:str="queued"
  reasoning_buf:str=""
+ reasoning_first:float|None=None
+ reasoning_last:float|None=None
+ native_reasoning_ms:int|None=None
  text_buf:str=""
+ title:str=""
+ last_tool:str=""
+ step:int=1
+ input_chars:int=0
+ created_at:float=0.0
+ prompt_full:str=""
+ origin_session:str=""
+ origin_harness:str=""
 
 def extract_pdf_text(blob,max_chars=120000):
  try:
@@ -106,6 +136,7 @@ UPSTREAM_ERRORS={
  'MODEL_UNAVAILABLE':(503,'upstream_model_unavailable','The model is not available in MultiTool.'),
  'UPSTREAM_TOOL_FORMAT':(422,'upstream_tool_format','MultiTool returned an invalid tool request. No tool was run.'),
  'UPSTREAM_FAILURE':(502,'upstream_error','MultiTool could not complete the request. No more specific cause was reported.'),
+ 'JOB_CANCELLED':(409,'bridge_cancelled','The request was cancelled from the MultiTool Relay widget.'),
 }
 def valid_usage(u):
  if not isinstance(u,dict):return None
@@ -313,10 +344,152 @@ tick(); setInterval(tick,700);
 </html>
 """.encode('utf-8')
 
-def record_history(kind,detail):
+def summarize_job_context(msgs):
+ title=''
+ prompt_full=''
+ input_chars=0
+ step=1
+ tool_names={}
+ last_tool=''
+ for m in msgs:
+  c=m.get('content') or ''
+  input_chars+=len(c)
+  role=m.get('role')
+  if role=='assistant':
+   step+=1
+   for tc in (m.get('tool_calls') or ()):
+    if isinstance(tc,dict) and isinstance(tc.get('id'),str):
+     fn=tc.get('function')
+     if isinstance(fn,dict) and isinstance(fn.get('name'),str):
+      tool_names[tc['id']]=fn['name']
+  elif role=='user':
+   if c.strip():
+    prompt_full=c.strip()[:4096]
+   for line in c.splitlines():
+    cleaned=re.sub(r'\s+',' ',line).strip()
+    if cleaned and not cleaned.startswith('['):
+     title=cleaned[:80]
+     break
+  elif role=='tool':
+   tid=m.get('tool_call_id')
+   if tid in tool_names:
+    last_tool=tool_names[tid]
+ return title or 'Relay request',last_tool,step,input_chars,prompt_full
+
+def history_excerpt(text):
+ # Bound the repeated monitor payload, retaining both context and the final lines.
+ text=text or ''
+ if len(text)<=8192:return text
+ return text[:4094]+'\n…\n'+text[-4095:]
+
+
+# Persist only the existing bounded monitor journal, not worker context or credentials.
+# The Windows account that runs Relay is the only account that can decrypt this file.
+HISTORY_FILE='relay-monitor-history.dpapi'
+HISTORY_LIMIT=4*1024*1024
+history_storage_ok=None
+
+def protect_history(payload, decrypt=False):
+ import ctypes as c
+ from ctypes import wintypes as w
+ class Blob(c.Structure):
+  _fields_=[('size',w.DWORD),('data',c.POINTER(c.c_ubyte))]
+ buffer=(c.c_ubyte*len(payload)).from_buffer_copy(payload)
+ source=Blob(len(payload),c.cast(buffer,c.POINTER(c.c_ubyte)))
+ target=Blob()
+ crypt=c.WinDLL('crypt32',use_last_error=True)
+ kernel=c.WinDLL('kernel32',use_last_error=True)
+ f=crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+ f.argtypes=[c.POINTER(Blob),c.c_void_p,c.POINTER(Blob),c.c_void_p,c.c_void_p,w.DWORD,c.POINTER(Blob)]
+ f.restype=w.BOOL
+ kernel.LocalFree.argtypes=[c.c_void_p]
+ kernel.LocalFree.restype=c.c_void_p
+ if not f(c.byref(source),None,None,None,None,1,c.byref(target)):
+  raise c.WinError(c.get_last_error())
+ try:
+  if target.size>HISTORY_LIMIT:raise ValueError('Relay history exceeds limit')
+  return c.string_at(target.data,target.size)
+ finally:
+  kernel.LocalFree(c.cast(target.data,c.c_void_p))
+
+def load_monitor_history():
+ global history_storage_ok
+ if os.name!='nt':return
+ try:
+  with (ROOT/HISTORY_FILE).open('rb') as f:
+   raw=f.read(HISTORY_LIMIT+1)
+  if len(raw)>HISTORY_LIMIT:raise ValueError('Relay history exceeds limit')
+  data=json.loads(protect_history(raw,True))
+  if not isinstance(data,list):raise ValueError('Invalid Relay history')
+  for e in data[-monitor_history.maxlen:]:
+   if isinstance(e,dict) and isinstance(e.get('id'),str) and e.get('kind') in ('answer','tool','error'):
+    monitor_history.append(e)
+  history_storage_ok=True
+ except FileNotFoundError:pass
+ except (OSError,ValueError):history_storage_ok=False
+
+def save_monitor_history():
+ global history_storage_ok
+ if os.name!='nt':return
+ import tempfile
+ temp=None
+ try:
+  raw=json.dumps(list(monitor_history),ensure_ascii=False,separators=(',',':')).encode('utf-8','backslashreplace')
+  if len(raw)>HISTORY_LIMIT:raise ValueError('Relay history exceeds limit')
+  encrypted=protect_history(raw)
+  with tempfile.NamedTemporaryFile(prefix=HISTORY_FILE+'.',suffix='.tmp',dir=ROOT,delete=False) as f:
+   temp=f.name
+   f.write(encrypted)
+   f.flush()
+   os.fsync(f.fileno())
+  os.replace(temp,ROOT/HISTORY_FILE)
+  temp=None
+  history_storage_ok=True
+ except (OSError,ValueError):history_storage_ok=False
+ finally:
+  if temp:
+   try:os.unlink(temp)
+   except OSError:pass
+
+def reasoning_span_ms(job):
+ # A worker may coalesce several native events into one HTTP progress packet.
+ # The worker's monotonic measurement is independent of transport delay.
+ if job.native_reasoning_ms is not None:return job.native_reasoning_ms
+ if job.reasoning_first is None or job.reasoning_last is None:return None
+ return min(2_147_483_647,max(0,round((job.reasoning_last-job.reasoning_first)*1000)))
+
+def record_history(kind,detail,model=None,variant=None,title='',duration_sec=0,usage=None,snippet='',prompt_full='',reasoning='',output_full='',job_id='',origin_session='',origin_harness='',reasoning_ms=None):
  ts=time.strftime('%H:%M:%S')
+ entry={
+  'id':uuid.uuid4().hex[:12],
+  'job_id':job_id[:12],
+  'origin_session':origin_session,
+  'origin_harness':origin_harness,
+  'ts':ts,
+  'epoch':time.time(),
+  'kind':kind,
+  'detail':str(detail)[:220],
+  'model':model,
+  'variant':variant,
+  'title':(title or '')[:80],
+  'duration_sec':max(0,int(duration_sec)),
+  'usage':usage,
+  'snippet':re.sub(r'\s+',' ',snippet or '').strip()[:160],
+  'prompt_full':(prompt_full or '')[:4096],
+  'reasoning':history_excerpt(reasoning),
+  'reasoning_span_ms':reasoning_ms,
+  'output_full':history_excerpt(output_full),
+ }
  with lock:
-  monitor_history.append({'ts':ts,'kind':kind,'detail':str(detail)[:220]})
+  monitor_history.append(entry)
+  save_monitor_history()
+  if kind=='answer': session_stats['completed']+=1
+  elif kind=='tool': session_stats['tools']+=1
+  elif kind=='error': session_stats['errors']+=1
+  if isinstance(usage,dict):
+   session_stats['prompt_tokens']+=int(usage.get('prompt_tokens') or 0)
+   session_stats['completion_tokens']+=int(usage.get('completion_tokens') or 0)
+   session_stats['total_tokens']+=int(usage.get('total_tokens') or 0)
 
 def build_status_snapshot(include_live=False):
  worker=None
@@ -325,6 +498,7 @@ def build_status_snapshot(include_live=False):
  now=time.monotonic()
  active=None
  live={'reasoning':'','text':''}
+ active_jobs=[]
  with lock:
   queued=sum(1 for j in jobs.values() if j.phase=='queued')
   running_jobs=[j for j in jobs.values() if j.phase=='running']
@@ -335,17 +509,52 @@ def build_status_snapshot(include_live=False):
     'model':cur.payload.get('model'),
     'variant':cur.payload.get('variant'),
     'stage':cur.stage,
+    'title':cur.title,
+    'last_tool':cur.last_tool,
+    'step':cur.step,
+    'input_chars':cur.input_chars,
     'elapsed_sec':max(0,int(now-cur.started_at)) if cur.started_at else 0,
     'idle_sec':max(0,int(now-cur.last_activity)) if cur.last_activity else 0,
     'chars':cur.chars,
    }
    if include_live:
     live={'reasoning':cur.reasoning_buf,'text':cur.text_buf}
-  hist=list(monitor_history) if include_live else None
+  if include_live:
+   for jid,j in jobs.items():
+    if j.phase in ('running','queued'):
+     ref_t=j.started_at if j.started_at else (j.created_at or now)
+     act_t=j.last_activity if j.last_activity else ref_t
+     active_jobs.append({
+      'id':jid[:12],
+      'origin_session':j.origin_session,
+      'origin_harness':j.origin_harness,
+      'phase':j.phase,
+      'model':j.payload.get('model'),
+      'variant':j.payload.get('variant'),
+      'stage':j.stage,
+      'title':j.title,
+      'last_tool':j.last_tool,
+      'step':j.step,
+      'input_chars':j.input_chars,
+      'elapsed_sec':max(0,int(now-ref_t)),
+      'idle_sec':max(0,int(now-act_t)),
+      'chars':j.chars,
+      'reasoning':j.reasoning_buf[-4096:],
+      'reasoning_span_ms':reasoning_span_ms(j),
+      'text':j.text_buf[-4096:],
+      'prompt_full':j.prompt_full,
+     })
+   hist=list(monitor_history)
+   stats=dict(session_stats)
+   cfg={'idle_timeout':IDLE_TIMEOUT,'request_deadline':REQUEST_DEADLINE,'max_queue_wait':MAX_QUEUE_WAIT,'enabled':(ROOT/'enabled').is_file()}
  out={'status':'ok','models':list(MODELS),'worker':worker,'queue':{'queued':queued,'running':running,'capacity':4},'active':active}
  if include_live:
   out['live']=live
   out['history']=hist
+  out['history_saved_locally']=history_storage_ok
+  out['active_jobs']=active_jobs
+  out['stats']=stats
+  out['config']=cfg
  return out
 
 class Server(BaseHTTPRequestHandler):
@@ -369,7 +578,11 @@ class Server(BaseHTTPRequestHandler):
    self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(STATUS_HTML))); self.end_headers(); self.wfile.write(STATUS_HTML); return
   if self.path=='/status-data':
    if not self.same_loopback(): return self.send(403,{'error':'forbidden'})
-   return self.send(200,build_status_snapshot(True))
+   snapshot=build_status_snapshot(True)
+   for job in snapshot['active_jobs']:
+    job.pop('origin_session',None);job.pop('origin_harness',None);job.pop('reasoning_span_ms',None)
+   snapshot['history']=[{k:e.get(k) for k in ('ts','kind','detail')} for e in snapshot['history']]
+   return self.send(200,snapshot)
   if not self.auth(): return self.send(401,{'error':'unauthorized'})
   if self.path=='/monitor-data':
    return self.send(200,build_status_snapshot(True))
@@ -396,8 +609,8 @@ class Server(BaseHTTPRequestHandler):
      while pending:
       jid=pending.popleft()
       job=jobs.get(jid)
-      if job and job.phase=="queued" and time.monotonic()<job.claim_by:
-       now_t=time.monotonic()
+      now_t=time.monotonic()
+      if job and job.phase=="queued" and now_t<min(job.claim_by,job.deadline):
        job.phase="running"
        job.started_at=now_t
        job.last_activity=now_t
@@ -415,7 +628,7 @@ class Server(BaseHTTPRequestHandler):
    with lock:
     job=jobs.get(jid) if isinstance(jid,str) else None
     if self.path=='/status':
-     payload={'status':job.phase if job and time.monotonic()<job.deadline else 'inactive'}
+     payload={'status':job.phase if job and job.phase in ('queued','running') and time.monotonic()<job.deadline else 'inactive'}
     elif not job or time.monotonic()>=job.deadline:
      status,payload=410,{'error':'job cancelled or expired'}
     elif job.phase!='running':
@@ -427,7 +640,13 @@ class Server(BaseHTTPRequestHandler):
      stage=d.get('stage')
      if isinstance(stage,str) and stage in ('generating','retrying_tool_format'): job.stage=stage
      r_chunk=d.get('reasoning')
-     if isinstance(r_chunk,str) and r_chunk: job.reasoning_buf=(job.reasoning_buf+r_chunk)[-32768:]
+     if isinstance(r_chunk,str) and r_chunk:
+      if job.reasoning_first is None:job.reasoning_first=job.last_activity
+      else:job.reasoning_last=job.last_activity
+      job.reasoning_buf=(job.reasoning_buf+r_chunk)[-32768:]
+     span=d.get('reasoning_span_ms')
+     if job.reasoning_buf and type(span) is int and 0<=span<=2_147_483_647:
+      job.native_reasoning_ms=max(job.native_reasoning_ms or 0,span)
      t_chunk=d.get('text')
      if isinstance(t_chunk,str) and t_chunk: job.text_buf=(job.text_buf+t_chunk)[-32768:]
     elif self.path=='/delta':
@@ -438,7 +657,9 @@ class Server(BaseHTTPRequestHandler):
       try:
        job.replies.put_nowait(('delta',delta))
        job.last_activity=time.monotonic()
-       job.chars+=len(delta)
+       # Progress and SSE describe overlapping streams, not additive counters.
+       job.delta_chars+=len(delta)
+       job.chars=max(job.chars,job.delta_chars)
       except queue.Full:status,payload=429,{'error':'stream buffer full'}
     else:
      answer=d.get('result',d.get('text'))
@@ -450,6 +671,50 @@ class Server(BaseHTTPRequestHandler):
        job.phase='done'
       except queue.Full:status,payload=429,{'error':'stream buffer full'}
    return self.send(status,payload)
+  if self.path=='/cancel':
+   target=d.get('id')
+   if target!='all' and (not isinstance(target,str) or not re.fullmatch(r'(?:[a-f0-9]{12}|[a-f0-9]{32})',target)):
+    return self.send(400,{'error':'expected a job id or explicit all'})
+   cancelled=0
+   with has_job:
+    matches=[(jid,j) for jid,j in jobs.items() if j.phase in ('running','queued') and (target=='all' or jid.startswith(target))]
+    if target=='all' or len(matches)<=1:
+     for jid,j in matches:
+      j.phase='cancelled'
+      try: pending.remove(jid)
+      except ValueError: pass
+      # Readers may lag behind a full stream. Never drop the cancellation marker.
+      while True:
+       try: j.replies.get_nowait()
+       except queue.Empty: break
+      j.replies.put_nowait(('end',({'error':'JOB_CANCELLED'},None)))
+      cancelled+=1
+    has_job.notify_all()
+   if target!='all' and len(matches)>1:return self.send(409,{'error':'ambiguous job id'})
+   return self.send(200,{'status':'ok','cancelled':cancelled})
+  if self.path=='/config':
+   global IDLE_TIMEOUT,REQUEST_DEADLINE,MAX_QUEUE_WAIT
+   updates={}
+   for key,lo,hi in (('idle_timeout',30,1800),('request_deadline',60,86400),('max_queue_wait',30,1800)):
+    if key in d:
+     val=d[key]
+     valid_zero=(key=='request_deadline' and val==0)
+     if type(val) is not int or (not valid_zero and not (lo<=val<=hi)):
+      msg=f'{key} must be 0 or an integer between {lo} and {hi}' if key=='request_deadline' else f'{key} must be an integer between {lo} and {hi}'
+      return self.send(400,{'error':msg})
+     updates[key]=val
+   if updates:
+    with lock:
+     if 'idle_timeout' in updates: IDLE_TIMEOUT=updates['idle_timeout']
+     if 'request_deadline' in updates: REQUEST_DEADLINE=updates['request_deadline']
+     if 'max_queue_wait' in updates: MAX_QUEUE_WAIT=updates['max_queue_wait']
+     rt_path=ROOT/'runtime.json'
+     try: rt=json.loads(rt_path.read_text(encoding='utf-8')) if rt_path.is_file() else {}
+     except (OSError,ValueError): rt={}
+     if not isinstance(rt,dict): rt={}
+     rt.update(updates)
+     rt_path.write_text(json.dumps(rt,indent=2),encoding='utf-8')
+   return self.send(200,{'status':'ok','idle_timeout':IDLE_TIMEOUT,'request_deadline':REQUEST_DEADLINE,'max_queue_wait':MAX_QUEUE_WAIT})
   anthropic=self.path=='/v1/messages'
   if self.path not in ('/v1/chat/completions','/v1/messages'): return self.send(404,{'error':'not found'})
   if anthropic:
@@ -499,6 +764,13 @@ class Server(BaseHTTPRequestHandler):
     c='\n'.join(chunks)
    if c is None and role=='assistant' and m.get('tool_calls'): c=''
    if not isinstance(c,str) or role not in ('system','developer','user','assistant','tool'): return self.send(400,{'error':{'message':'Unsupported message type.'}})
+   # The telemetry summary and the worker both consume history. Reject
+   # malformed metadata before acquiring a queue slot or an idempotency key.
+   calls=m.get('tool_calls')
+   if calls is not None and (not isinstance(calls,list) or any(not isinstance(tc,dict) for tc in calls)):
+    return self.send(400,{'error':{'message':'Invalid tool history.'}})
+   if m.get('tool_call_id') is not None and not isinstance(m['tool_call_id'],str):
+    return self.send(400,{'error':{'message':'Invalid tool call id.'}})
    row={'role':role,'content':c}
    for field in ('tool_calls','tool_call_id'):
     if field in m: row[field]=m[field]
@@ -506,6 +778,7 @@ class Server(BaseHTTPRequestHandler):
   if not clean: return self.send(400,{'error':'no user messages'})
   try: tools,validators=prepare_tools(d)
   except (ValueError,TypeError,RecursionError) as e:return self.send(400,{'error':{'message':str(e),'code':'invalid_tool_catalog'}})
+  job_title,last_tool,job_step,input_chars,prompt_full=summarize_job_context(clean)
   parallel=d.get('parallel_tool_calls') is True
   tag=self.headers.get('Idempotency-Key')
   digest=None
@@ -519,7 +792,8 @@ class Server(BaseHTTPRequestHandler):
    if digest is not None and digest in keys:rejection=(409,{'error':{'message':'Request key already admitted; do not replay tools blindly.','code':'duplicate_request'}})
    elif digest is not None and len(keys)>=KEY_CAPACITY:rejection=(429,{'error':{'message':'Bridge request ledger is full.','code':'bridge_busy'}})
    elif not gate.acquire(blocking=False):rejection=(429,{'error':{'message':'Bridge request queue is full.','code':'bridge_busy'}})
-   elif digest is not None:keys[digest]=now+KEY_TTL
+   # A long-running job must not become replayable while it is still active.
+   elif digest is not None:keys[digest]=float('inf')
   if rejection:return self.send(*rejection)
   jid=uuid.uuid4().hex
   reply=queue.Queue(maxsize=256)
@@ -527,17 +801,29 @@ class Server(BaseHTTPRequestHandler):
   started=False
   emitted=''
   began=time.monotonic()
-  deadline=began+REQUEST_DEADLINE
-  job=Job({'model':model,'variant':variant,'messages':clean,'files':files,'tools':list(tools.values()),'stream':streaming,'parallelToolCalls':parallel},reply,streaming,deadline,began+MAX_QUEUE_WAIT)
+  deadline=(began+REQUEST_DEADLINE) if REQUEST_DEADLINE>0 else float('inf')
+  reported=self.headers.get_all('X-OpenCode-Session-ID') or []
+  legacy=self.headers.get_all('X-OpenCode-Session') or []
+  source=(reported or legacy or [''])[0]
+  if not re.fullmatch(r'ses_[A-Za-z0-9_-]{1,120}',source) or any(v!=source for v in reported+legacy):
+   source=''
+  surface=(self.headers.get('X-OpenCode-Client') or '').strip().lower()
+  harness='T3' if surface=='relay-t3' else 'OpenCode' if (
+   (self.headers.get('X-Relay-Harness') or '').strip().lower()=='opencode' or surface in ('desktop','cli','app','opencode-desktop')
+  ) else ''
+  job=Job({'model':model,'variant':variant,'messages':clean,'files':files,'tools':list(tools.values()),'stream':streaming,'parallelToolCalls':parallel},reply,streaming,deadline,began+MAX_QUEUE_WAIT,title=job_title,last_tool=last_tool,step=job_step,input_chars=input_chars,created_at=began,prompt_full=prompt_full,origin_session=source,origin_harness=harness if source else '')
   base={'id':'chatcmpl-'+jid,'created':int(time.time()),'model':model}
   msg_id='msg_'+jid
   def sse(obj,event=None):
+   nonlocal last_wire_activity
    prefix=(f'event: {event}\n' if event else '')
    self.wfile.write((prefix+'data: '+(obj if isinstance(obj,str) else json.dumps(obj))+'\n\n').encode('utf-8'))
    self.wfile.flush()
+   last_wire_activity=time.monotonic()
   def chunk(delta,finish=None):
    sse({**base,'object':'chat.completion.chunk','choices':[{'index':0,'delta':delta,'finish_reason':finish}]})
   text_block_open=False
+  last_wire_activity=began
   def start():
    nonlocal started
    if started:return
@@ -554,7 +840,18 @@ class Server(BaseHTTPRequestHandler):
     sse({'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}},'content_block_start')
     text_block_open=True
    sse({'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':piece}},'content_block_delta')
+  usage=None
+  recorded=False
+  def record_step(kind,detail,snippet,output):
+   nonlocal recorded
+   if recorded:return
+   elapsed=max(0,int(time.monotonic()-(job.started_at or began)))
+   record_history(kind,f'{model}: {detail}',model=model,variant=variant,title=job_title,
+                  duration_sec=elapsed,usage=usage,snippet=snippet,job_id=jid,
+                  prompt_full=prompt_full,reasoning=job.reasoning_buf,output_full=output,origin_session=job.origin_session,origin_harness=job.origin_harness,reasoning_ms=reasoning_span_ms(job))
+   recorded=True
   def fail(code,message,label='bridge_error'):
+   record_step('error',label,message,job.text_buf)
    err={'type':'error','error':{'type':label,'message':message}} if anthropic else {'error':{'message':message,'type':label,'code':label}}
    if started:
     if anthropic: sse(err,'error')
@@ -575,7 +872,16 @@ class Server(BaseHTTPRequestHandler):
     if queue_wait_expired:return fail(503,"Expired before the MultiTool worker could start.",'bridge_queue_timeout')
     if idle_expired:return fail(504,f"MultiTool stopped responding (no activity for {IDLE_TIMEOUT}s).",'multitool_idle_timeout')
     try:kind,result=reply.get(timeout=min(.15,deadline-now))
-    except queue.Empty:continue
+    except queue.Empty:
+     if streaming:
+      now=time.monotonic()
+      if not started and now-began>=SSE_HEADER_GRACE:
+       start()
+      elif started and now-last_wire_activity>=SSE_KEEPALIVE_INTERVAL:
+       self.wfile.write(b': relay keepalive\n\n')
+       self.wfile.flush()
+       last_wire_activity=time.monotonic()
+     continue
     if self.peer_gone():return
     if kind=='end':break
     if streaming:
@@ -587,24 +893,30 @@ class Server(BaseHTTPRequestHandler):
    result,usage=result
    if isinstance(result,dict) and isinstance(result.get('error'),str) and result['error'] in UPSTREAM_ERRORS:
     code,label,message=UPSTREAM_ERRORS[result['error']]
-    record_history('error',f'{model}: {label}')
     return fail(code,message,label)
    try: delta,finish=translate(result,tools,validators,parallel)
    except (ValueError,TypeError,RecursionError):
-    record_history('error',f'{model}: upstream_tool_format')
     return fail(422,'Invalid tool response; no tool was dispatched.','upstream_tool_format')
+   if emitted:
+    content=delta.get('content')
+    if not isinstance(content,str) or not content.startswith(emitted):
+     if MEDIA_PROBE and isinstance(content,str):
+      cut=next((i for i,(a,b) in enumerate(zip(content,emitted)) if a!=b),min(len(content),len(emitted)))
+      diag={'model':model,'variant':variant,'tools':bool(tools),'emitted':len(emitted),'final':len(content),'matching_prefix':cut,'offset_at_final':content.find(emitted[:32]),'offset_at_emitted':emitted.find(content[:32])}
+      with (ROOT/'stream-mismatch.log').open('a',encoding='utf-8') as f:f.write(json.dumps(diag)+'\n')
+     return fail(502,'MultiTool stream differs from its final response.')
    if 'tool_calls' in delta:
-    record_history('tool',f"{model}: {', '.join(c['function']['name'] for c in delta['tool_calls'])}")
+    tool_list=', '.join(c['function']['name'] for c in delta['tool_calls'])
+    tool_dump=json.dumps([{'name':c['function']['name'],'arguments':json.loads(c['function']['arguments'])} for c in delta['tool_calls']],ensure_ascii=False,indent=2)
+    record_step('tool',tool_list,f'Dispatch tool: {tool_list}',tool_dump)
    else:
-    record_history('answer',f"{model}: {len(delta.get('content') or '')} симв.")
+    ans_text=delta.get('content') or ''
+    record_step('answer',f'{len(ans_text)} симв.',ans_text[:160],ans_text)
    if anthropic:
     a_usage={'input_tokens':usage['prompt_tokens'] if usage else 0,'output_tokens':usage['completion_tokens'] if usage else 0}
     stop_reason='tool_use' if finish=='tool_calls' else 'end_turn'
     if streaming:
      if emitted:
-      content=delta.get('content')
-      if not isinstance(content,str) or not content.startswith(emitted):
-       return fail(502,'MultiTool stream differs from its final response.')
       if content[len(emitted):]: anthropic_text_delta(content[len(emitted):])
       sse({'type':'content_block_stop','index':0},'content_block_stop')
      else:
@@ -626,13 +938,6 @@ class Server(BaseHTTPRequestHandler):
     return
    if streaming:
     if emitted:
-     content=delta.get('content')
-     if not isinstance(content,str) or not content.startswith(emitted):
-      if MEDIA_PROBE and isinstance(content,str):
-       cut=next((i for i,(a,b) in enumerate(zip(content,emitted)) if a!=b),min(len(content),len(emitted)))
-       diag={'model':model,'variant':variant,'tools':bool(tools),'emitted':len(emitted),'final':len(content),'matching_prefix':cut,'offset_at_final':content.find(emitted[:32]),'offset_at_emitted':emitted.find(content[:32])}
-       with (ROOT/'stream-mismatch.log').open('a',encoding='utf-8') as f:f.write(json.dumps(diag)+'\n')
-      return fail(502,'MultiTool stream differs from its final response.')
      start()
      if content[len(emitted):]: chunk({'content':content[len(emitted):]})
     else:
@@ -651,6 +956,7 @@ class Server(BaseHTTPRequestHandler):
   finally:
    with lock:
     jobs.pop(jid,None)
+    if digest is not None:keys[digest]=time.monotonic()+KEY_TTL
     if job.phase=="queued":
      try:pending.remove(jid)
      except ValueError:pass
@@ -710,7 +1016,10 @@ def mcp():
    print(json.dumps(resp,ensure_ascii=True),flush=True)
   except (ValueError,TypeError,KeyError): continue
 if __name__=='__main__':
- if sys.argv[1]=='serve': ThreadingHTTPServer(('127.0.0.1',PORT),Server).serve_forever()
+ if sys.argv[1]=='serve':
+  with ThreadingHTTPServer(('127.0.0.1',PORT),Server) as server:
+   load_monitor_history()
+   server.serve_forever()
  elif sys.argv[1]=='mcp': mcp()
 
 

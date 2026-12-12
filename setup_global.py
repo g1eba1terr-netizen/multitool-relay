@@ -35,7 +35,7 @@ def emit(p,data):
     put(p,(json.dumps(data,ensure_ascii=False,indent=2)+"\n").encode("utf-8"))
 
 
-modules=("worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py")
+modules=("worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py","widget.ps1","widget-icons.json","relay_sessions.py")
 targets={ "open":oc, "multi":mt, **{n:root/n for n in modules},
     "work":root/"workspace"/"opencode.json", "runtime":root/"runtime.json", "enabled":root/"enabled",
     "t3":t3, "limits":root/"model-limits.json", "t3_open":root/"t3-opencode.json"}
@@ -109,6 +109,10 @@ def purge_runtime():
     print("Relay's runtime, cached CLI, local key and installer backups are removed.")
 
 
+def relay_key_ref():
+    return "{file:"+(root/"local.key").as_posix()+"}"
+
+
 def doctor(with_t3=False, live=False):
     open_config=oc
     if with_t3:
@@ -130,6 +134,8 @@ def doctor(with_t3=False, live=False):
         if not with_t3 and targets["t3_open"].is_file():
             raise SystemExit("OpenCode: MultiTool provider not installed globally. Relay is configured for T3 only; run install.ps1 -T3 -Doctor to check T3.")
         raise SystemExit("OpenCode: MultiTool provider not installed.")
+    if provider["settings"].get("apiKey")!=relay_key_ref():
+        raise SystemExit("OpenCode: the provider's local key reference is missing or incorrect. No files were changed.")
     if not (root/"enabled").is_file() or plugin_uri not in m.get("plugin",[]):
         raise SystemExit("MultiTool: bridge plugin not registered or not enabled.")
     if not (root/"local.key").is_file(): raise SystemExit("Bridge local key is missing.")
@@ -153,7 +159,7 @@ def doctor(with_t3=False, live=False):
     except (urllib.error.HTTPError,OSError,ValueError):
         pass
     suffix=f" (worker: {stage})" if isinstance(stage,str) and stage else ""
-    print(f"OpenCode configuration and local bridge: four models available{suffix}.")
+    print(f"OpenCode and bridge catalogs agree: four models configured{suffix}. This does not test individual replies.")
     if not live:return
     try:
         reply=call("/v1/chat/completions",{"model":"deepseek-v4.1-flash","tool_choice":"none","messages":[{"role":"user","content":"Reply with only the number 899."}]})
@@ -255,6 +261,22 @@ def open_monitor():
     print("Opened MultiTool Relay Live Monitor in your browser (http://127.0.0.1:37923/).")
 
 
+def open_widget():
+    if not (root/"local.key").is_file():
+        raise SystemExit("Relay is not installed (missing local key).")
+    script=root/"widget.ps1" if (root/"widget.ps1").is_file() else src/"widget.ps1"
+    if not script.is_file():
+        raise SystemExit("Widget script is missing.")
+    shell=shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+    flags=getattr(subprocess,"CREATE_NO_WINDOW",0)|getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0)
+    subprocess.Popen(
+        [shell,"-NoProfile","-ExecutionPolicy","Bypass","-STA","-WindowStyle","Hidden","-File",str(script),"-Root",str(root)],
+        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+        creationflags=flags,close_fds=True,
+    )
+    print("MultiTool Relay widget requested. Use Ctrl+Shift+M to show or collapse it.")
+
+
 def main():
     parser=argparse.ArgumentParser(description="Install MultiTool Relay for OpenCode and optionally T3 Code.")
     operation=parser.add_mutually_exclusive_group()
@@ -262,6 +284,7 @@ def main():
     operation.add_argument("--doctor",action="store_true")
     operation.add_argument("--status",action="store_true")
     operation.add_argument("--monitor",action="store_true")
+    operation.add_argument("--widget",action="store_true")
     operation.add_argument("--uninstall",action="store_true")
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--t3",action="store_true")
@@ -278,6 +301,7 @@ def main():
     if args.rollback:return rollback()
     if args.status:return show_status()
     if args.monitor:return open_monitor()
+    if args.widget:return open_widget()
     if args.doctor:return doctor(args.t3,args.live)
     with_t3=args.t3 or args.target in ("t3","both")
     open_slot="t3_open" if args.target=="t3" else "open"
@@ -300,7 +324,7 @@ def main():
     plugins=m.setdefault("plugin",[])
     if not isinstance(providers,dict) or not isinstance(plugins,list): raise SystemExit("Unsupported configuration types.")
     current=providers.get(provider_id)
-    keyref="{file:"+((root/"local.key").as_posix())+"}"
+    keyref=relay_key_ref()
     endpoint="http://127.0.0.1:37923/v1"
     current_settings=current.get("settings") if isinstance(current,dict) else None
     owned=isinstance(current_settings,dict) and current_settings.get("baseURL")==endpoint and current_settings.get("apiKey")==keyref
@@ -351,17 +375,30 @@ def main():
             settings["providerInstances"]=instances
             writes["t3"]=encode(settings)
             expected["t3"]=before
+    # Keep the destination's overrides. When switching profiles, seed a new
+    # destination from the other Relay-owned profile before any uninstall cache.
     saved_limits={}
     if owned and isinstance(current.get("models"),dict):
         saved_limits={name:model.get("limit") for name,model in current["models"].items() if isinstance(model,dict)}
-    elif remove and with_t3 and targets["t3_open"].is_file():
-        t3_doc,_=load(targets["t3_open"])
-        t3_cur=t3_doc.get("providers",{}).get(provider_id)
-        t3_set=t3_cur.get("settings") if isinstance(t3_cur,dict) else None
-        if isinstance(t3_set,dict) and t3_set.get("baseURL")==endpoint and t3_set.get("apiKey")==keyref and isinstance(t3_cur.get("models"),dict):
-            saved_limits={name:model.get("limit") for name,model in t3_cur["models"].items() if isinstance(model,dict)}
-    elif not remove:
-        saved_limits,_=load(targets["limits"])
+    else:
+        source_slot="open" if open_slot=="t3_open" else "t3_open"
+        if (not remove or with_t3) and targets[source_slot].is_file():
+            try:
+                source,raw=load(targets[source_slot])
+            except SystemExit:
+                # T3-only must not depend on parsing an unrelated OpenCode
+                # config. Never ignore a bad profile if we plan to remove it.
+                if source_slot in writes: raise
+            else:
+                if source_slot in writes: expected[source_slot]=raw
+                source_providers=source.get("providers")
+                prior=source_providers.get(provider_id) if isinstance(source_providers,dict) else None
+                prior_settings=prior.get("settings") if isinstance(prior,dict) else None
+                if (isinstance(prior_settings,dict) and prior_settings.get("baseURL")==endpoint
+                        and prior_settings.get("apiKey")==keyref and isinstance(prior.get("models"),dict)):
+                    saved_limits={name:model.get("limit") for name,model in prior["models"].items() if isinstance(model,dict)}
+        if not remove and not saved_limits:
+            saved_limits,_=load(targets["limits"])
     if remove:
         if saved_limits and not args.purge: writes["limits"]=encode(saved_limits)
         providers.pop(provider_id,None)
@@ -373,12 +410,21 @@ def main():
         if not (root/"local.key").exists():
             with (root/"local.key").open("x",encoding="ascii") as f: f.write(secrets.token_urlsafe(32))
         writes.update({n:(src/n).read_bytes() for n in modules})
+        runtime,runtime_before=load(targets["runtime"])
+        expected["runtime"]=runtime_before
+        runtime["python"]=sys.executable
+        # Store only the CLI that passed the installer's OpenCode version check.
+        cli_path=(registration["config"]["binaryPath"] if with_t3 else args.opencode_binary)
+        if cli_path:
+            runtime["opencode_binary"]=str(cli_path)
+        else:
+            runtime.pop("opencode_binary",None)
         writes.update(work=encode({"permission":{"*":"deny"}}),
-                      runtime=encode({"python":sys.executable}),enabled=existing(root/"enabled") or b"")
+                      runtime=encode(runtime),enabled=existing(root/"enabled") or b"")
         if plugin_uri not in plugins:plugins.append(plugin_uri)
         providers[provider_id]={
           "name":"MultiTool Relay","package":"@opencode/ai/providers/openai-compatible",
-          "settings":{"baseURL":endpoint,"apiKey":keyref},
+          "settings":{"baseURL":endpoint,"apiKey":keyref,"headers":{"X-Relay-Harness":"OpenCode"}},
           "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image","pdf"],"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),
               ("deepseek-v4-flash","MultiTool DeepSeek V4 Flash"), ("gigachat-4","MultiTool GigaChat 4"), ("gigachat-4-moa","MultiTool GigaChat 4 MoA")]}

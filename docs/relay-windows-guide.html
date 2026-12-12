@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Как подключить модели MultiTool к OpenCode и T3 Code, проверить первый ответ и пользоваться виджетом Relay в Windows.">
+<title>MultiTool Relay · Руководство для Windows</title>
+<style>
+:root{--bg:#0a0c10;--surface:#11151b;--line:#2b3039;--ink:#f5f6f8;--soft:#b5bdc9;--gold:#ffc04b;--mint:#88dec2;--measure:1184px}
+*{box-sizing:border-box}
+html{scroll-padding-top:20px}
+body{margin:0;color:var(--ink);background:var(--bg);font:16px/1.58 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+img{max-width:100%;height:auto;display:block}
+a{color:inherit;text-decoration-thickness:1px;text-underline-offset:.28em}
+a:hover{color:var(--gold)}
+button,summary{cursor:pointer;font:inherit;color:inherit}
+button{border:0;background:none;padding:0}
+:focus-visible{outline:3px solid var(--gold);outline-offset:5px;border-radius:5px}
+::selection{background:#ffc04b;color:#141006}
+.wrapper{width:min(var(--measure),90%);margin-inline:auto}
+.skip{position:absolute;left:5%;top:-100px;background:var(--ink);color:var(--bg);padding:12px;z-index:3}
+.skip:focus{top:12px}
+.bar,.foot,.brand,nav,.buttons,.shortcuts{display:flex;align-items:center;gap:24px}
+.bar,.foot{justify-content:space-between}
+.bar{min-height:78px}
+.brand{font-weight:680;gap:6px;text-decoration:none;font-size:18px;letter-spacing:-.45px}
+.brand img{width:48px;margin-left:-10px}
+nav{font-size:14px;color:var(--soft);gap:30px}
+nav a{padding:9px 0;text-decoration:none}
+.hero{isolation:isolate;position:relative;background:#05090e;overflow:hidden;border:1px solid #262f38;border-radius:24px}
+.hero>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:78% center;z-index:-1}
+.intro{width:54%;padding:clamp(38px,4.6vw,66px) 0 clamp(38px,4.6vw,66px) 5%}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.115em;text-transform:uppercase;line-height:1.45;color:var(--gold);margin:0 0 13px}
+h1,h2,h3,p,ul,ol,figure{margin:0}
+h1,h2,h3{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;font-weight:670;line-height:1.12;letter-spacing:-.04em;text-wrap:balance}
+h1{font-size:clamp(43px,5.05vw,70px);margin:0 0 16px}
+h1 span{color:var(--gold)}
+.lead{font-size:clamp(17px,1.42vw,20px);line-height:1.46;color:#d9dee5;max-width:435px}
+.buttons{margin-top:29px;gap:25px;flex-wrap:wrap;font-size:15px;font-weight:600}
+.cta{padding:12px 20px;border-radius:10px;background:var(--gold);text-decoration:none;color:#1f1707}
+.cta:hover{background:#ffcf72;color:#0f0d09}
+section{margin-top:clamp(58px,6vw,88px)}
+section+section{border-top:1px solid var(--line);padding-top:clamp(46px,5.1vw,78px)}
+h2{font-size:clamp(32px,3.25vw,48px);margin:0 0 22px}
+h3{font-size:22px;letter-spacing:-.025em;line-height:1.25}
+p,li,figcaption{color:var(--soft)}
+strong{color:var(--ink);font-weight:640}
+code,kbd{font: .9em/1.45 Consolas,monospace;color:#efeff5;overflow-wrap:anywhere}
+kbd{display:inline-block;padding:3px 7px;border-radius:6px;background:#1c2129;border:1px solid #343b45;border-bottom-width:2px;white-space:nowrap;font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1.06fr;gap:clamp(32px,6vw,94px);align-items:start}
+.grid>*{min-width:0}
+.steps{list-style:none;padding:0;counter-reset:i}
+.steps li{position:relative;padding-left:48px;counter-increment:i}
+.steps li+li{margin-top:26px}
+.steps li:before{content:counter(i);position:absolute;left:0;top:-1px;color:var(--gold);border:1px solid #54432a;border-radius:50%;background:#211c14;display:grid;place-items:center;width:31px;height:31px;font-weight:600}
+.steps h3{color:var(--ink);margin-bottom:7px;font-size:20px}
+.install{align-items:center;margin-top:34px}
+.install figure{text-align:center}
+.shot{display:block;margin-inline:auto;max-width:100%;cursor:zoom-in;border-radius:12px}
+.shot img{margin:auto;border-radius:10px;box-shadow:0 14px 44px #0005}
+.install .shot img{max-height:485px;object-fit:contain}
+figcaption{font-size:13px;margin-top:15px}
+.note{font-size:14px;margin-top:24px;color:var(--soft)}
+.note a,.shortcuts strong{color:var(--mint)}
+.start{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.start article{padding:26px 28px;background:var(--surface);border:1px solid var(--line);border-radius:16px}
+.start h3{margin-bottom:12px}
+.test{padding:22px 0 0;font-size:16px;max-width:880px}
+.test strong{color:var(--mint)}
+.widget{align-items:center}
+.mini{display:flex;align-items:center;gap:16px;color:var(--soft);font-size:14px;margin:20px 0 28px}
+.mini img{flex-shrink:0;width:120px}
+.tablist{display:grid;border-top:1px solid var(--line)}
+.tablist button{display:flex;align-items:center;justify-content:space-between;gap:14px;text-align:left;padding:15px 0;border-bottom:1px solid var(--line);font-weight:600;font-size:17px;color:var(--soft)}
+.tablist button::after{content:"→";font-weight:400;font-size:20px}
+.tablist button[aria-selected=true],.tablist button:hover{color:var(--gold)}
+.tablist button[aria-selected=true]::after{transform:translateX(-6px)}
+.stage{min-height:565px;padding:30px 26px;border-radius:22px;border:1px solid var(--line);background:radial-gradient(ellipse at 50% 0%,#24333a,#10141a 74%);display:grid;align-items:center}
+.stage section{border:0;margin:0;padding:0}
+.stage .shot img{max-height:485px}
+.stage p{margin:22px auto 0;max-width:404px;font-size:15px;line-height:1.5;color:#d1d8e0}
+.stage small{display:block;text-align:center;font-size:13px;color:#acb6c6;margin-top:12px}
+.shortcuts{gap:10px 18px;font-size:14px;flex-wrap:wrap;color:var(--soft);margin-top:25px}
+.shortcuts span{white-space:nowrap}
+.shortcuts kbd{margin-right:4px}
+.faq{display:grid;grid-template-columns: .78fr 1.22fr;gap:48px}
+.faq h2{max-width:400px}
+details{border-bottom:1px solid var(--line)}
+summary{display:flex;justify-content:space-between;align-items:center;gap:12px;list-style:none;font-weight:600;padding:17px 0;font-size:18px;line-height:1.4}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";color:var(--gold);font-size:23px;font-weight:400}
+details[open] summary::after{content:"−"}
+details p{margin-bottom:21px}
+.foot{border-top:1px solid var(--line);margin-top:70px;padding:26px 0 38px;font-size:14px;color:var(--soft)}
+dialog{inset:0;border:1px solid #404856;padding:18px;background:#11151b;border-radius:16px;width:fit-content;max-width:94vw;max-height:94vh;overflow:auto}
+dialog::backdrop{background:rgb(0 0 0/.82)}
+dialog button{display:block;margin:0 0 12px auto;padding:4px 10px;color:var(--gold);font-weight:600}
+dialog img{max-height:75vh;width:auto;margin:auto}
+[hidden]{display:none!important}
+@media(max-width:990px){
+.grid{gap:36px}
+.intro{width:56%;padding-block:38px}
+.hero>img{object-position:83% center}
+.hero::after{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,#04080bec 0%,#04080ba0 48%,transparent 58%)}
+.buttons{gap:20px}
+.lead{font-size:17px}
+.faq{grid-template-columns:.68fr 1.3fr;gap:28px}
+}
+@media(max-width:800px){
+.bar{min-height:66px}
+nav{gap:18px}
+.hero{display:flex;flex-direction:column}
+.hero::after{display:none}
+.hero>img{position:relative;order:2;inset:auto;height:clamp(185px,56vw,338px);object-fit:cover;object-position:right center;mask-image:linear-gradient(to bottom,transparent,#000 16%)}
+.intro{width:auto;max-width:565px;padding:33px 7% 0}
+h1{font-size:clamp(36px,8.6vw,58px)}
+.grid,.faq{grid-template-columns:1fr;gap:26px}
+.install figure{max-width:560px;margin:auto}
+.widget .stage{min-height:auto}
+.stage .shot img{max-height:500px}
+.tablist{display:grid;grid-template-columns:1fr 1fr;gap:8px;border:0}
+.tablist button{justify-content:center;padding:10px 5px;font-size:15px;border:1px solid var(--line);border-radius:10px}
+.tablist button[aria-selected=true]{border-color:#946926;background:#221d14}
+.tablist button::after{display:none}
+.shortcuts{display:none}
+.faq h2{max-width:none;margin:0}
+}
+@media(max-width:610px){
+nav a:not(:last-child){display:none}
+dialog{max-width:100vw;max-height:100dvh;padding:8px}
+dialog img{max-height:none}
+dialog button{padding:10px 14px}
+nav a{color:var(--gold)}
+.wrapper{width:calc(100% - 36px)}
+.hero{border-radius:18px}
+.buttons{font-size:14px;gap:18px;margin-top:23px}
+.cta{padding:12px 15px}
+.intro{padding:27px 6% 0}
+.eyebrow{font-size:11px}
+.lead{font-size:16px}
+.start{grid-template-columns:1fr}
+.start article{padding:20px}
+.mini{align-items:flex-start;gap:11px}
+.mini img{width:101px}
+.steps li{padding-left:42px}
+.steps h3{font-size:19px}
+.stage{padding:16px 12px;border-radius:15px}
+.stage p{margin:16px 5px 0}
+.foot{font-size:13px;margin-top:48px;gap:12px}
+}
+@media(max-width:370px){.buttons{gap:10px}.buttons a{font-size:13px}.cta{padding:11px}.wrapper{width:calc(100% - 28px)}}
+.lead{text-wrap:pretty}
+@media print{body{background:#fff;color:#000}p,li,figcaption,strong,code,.steps h3,h1 span,.eyebrow,h2,h3{color:#111}.hero{background:white}.intro{width:100%}.hero>img,nav,.buttons,.tablist,.foot,.shortcuts{display:none}section,figure,details{break-inside:avoid}.start article,.stage{background:white}.stage p{color:black}.stage{min-height:0}.stage .shot img{max-height:250px}.grid{display:block}summary:after{display:none}}
+</style>
+</head>
+<body id="top">
+<a class="skip" href="#installation">К инструкции по установке</a>
+<header class="wrapper bar">
+  <a href="#top" class="brand"><img alt="" width="58" height="41" src="../assets/guide/ru/quiet.png">MultiTool Relay</a>
+  <nav aria-label="Оглавление"><a href="#installation">Установка</a><a href="#widget">Виджет</a><a href="#help">Помощь</a></nav>
+</header>
+<main class="wrapper">
+  <div class="hero">
+    <img src="../assets/relay-windows-hero.png" width="2172" height="724" alt="">
+    <div class="intro">
+      <p class="eyebrow">Руководство · Windows 10 и 11 x64</p>
+      <h1>MultiTool <span>Relay</span></h1>
+      <p class="lead">Используйте модели и лимиты MultiTool в OpenCode и T3 Code. Проекты, файлы и терминал остаются в привычном приложении.</p>
+      <div class="buttons"><a class="cta" href="#installation">Как установить</a><a href="#widget">Посмотреть виджет</a></div>
+    </div>
+  </div>
+  <section id="installation" aria-labelledby="install-title">
+    <p class="eyebrow">01 · Подключение</p>
+    <h2 id="install-title">Установка на Windows</h2>
+    <div class="grid install">
+      <ol class="steps">
+        <li><h3>Подготовьте приложения</h3>Установите MultiTool Desktop и хотя бы одно приложение: OpenCode 2 или T3 Code. Сохраните работу и полностью закройте все три программы, в том числе в трее возле часов.</li>
+        <li><h3>Запустите установщик</h3>Дважды щёлкните по <code>MultiTool-Relay-Setup.exe</code>. Мастер установит Relay только в ваш профиль Windows. Python уже внутри.</li>
+        <li><h3>Выберите, где работать</h3>На экране «Куда подключить модели?» отметьте <strong>OpenCode</strong>, <strong>T3 Code</strong> или оба приложения. Нажмите <strong>«Установить»</strong>. Для уже установленного моста кнопка называется <strong>«Обновить»</strong>.</li>
+        <li><h3>Запустите MultiTool</h3>Войдите в свой аккаунт и оставьте MultiTool Desktop работать в фоне. Создавать там проект не нужно. Теперь откройте выбранные приложения.</li>
+      </ol>
+      <figure>
+        <button class="shot" type="button" aria-label="Увеличить снимок установщика"><img src="../assets/guide/setup.png" alt="Установщик MultiTool Relay с выбором OpenCode и T3 Code"></button>
+        <figcaption>В примере выбраны оба приложения. Нажмите на снимок, чтобы увеличить.</figcaption>
+      </figure>
+    </div>
+    <p class="note"><strong>Только исходники, без EXE?</strong> Откройте <code>install.cmd</code> из распакованной папки. Для этого способа нужен Python 3.11–3.14 x64 с pip.</p>
+  </section>
+  <section id="first" aria-labelledby="first-title">
+    <p class="eyebrow">02 · Первый запрос</p>
+    <h2 id="first-title">Где выбрать модель</h2>
+    <p>Для первой проверки выберите <strong>MultiTool DeepSeek V4.1 Flash</strong>.</p>
+    <div class="start">
+      <article><h3>OpenCode</h3><p>В новом чате откройте список моделей. Найдите группу <strong>MultiTool Relay</strong> и выберите модель.</p></article>
+      <article><h3>T3 Code</h3><p>В списке провайдеров выберите <strong>MultiTool Relay (OpenCode)</strong>, затем модель. Для ручной проверки действий включите режим <strong>«Под контролем»</strong>.</p></article>
+    </div>
+    <p class="test"><strong>Быстрая проверка.</strong> Отправьте «Ответь одним словом: привет». Если пришёл ответ, текстовый запрос прошёл через мост. Он расходует лимит вашего аккаунта MultiTool. Отдельный ключ модели не нужен.</p>
+  </section>
+  <section id="widget" class="grid widget" aria-labelledby="widget-title">
+    <div>
+      <p class="eyebrow">03 · На рабочем столе</p>
+      <h2 id="widget-title">Как читать виджет</h2>
+      <p>После установки нажмите <strong>«Открыть виджет»</strong>. Позже найдите <strong>MultiTool Relay</strong> в меню «Пуск». Щелчок по персонажу открывает «Новые», повторный щелчок сворачивает панель. Чтобы её переместить, потяните за персонажа.</p>
+      <div class="mini"><img src="../assets/guide/ru/compact.png" width="120" height="41" alt="Обе иконки рядом с персонажем"><span>Значки показывают, в каких приложениях идёт работа или есть уведомление.</span></div>
+      <div class="tablist" role="tablist" aria-label="Примеры экранов виджета">
+        <button id="t-new" type="button" role="tab" aria-controls="example-new" aria-selected="true">Новые</button>
+        <button id="t-result" type="button" role="tab" aria-controls="example-result" aria-selected="false" tabindex="-1">Готово</button>
+        <button id="t-history" type="button" role="tab" aria-controls="example-history" aria-selected="false" tabindex="-1">История</button>
+        <button id="t-chat" type="button" role="tab" aria-controls="example-chat" aria-selected="false" tabindex="-1">Рассуждения</button>
+      </div>
+      <div class="shortcuts"><span><kbd>Ctrl + F</kbd> поиск</span><span><kbd>Ctrl + L</kbd> журнал</span><span><kbd>Esc</kbd> назад</span></div>
+    </div>
+    <div class="stage">
+      <div role="tabpanel" tabindex="0" id="example-new" aria-labelledby="t-new">
+        <button class="shot" type="button" aria-label="Увеличить снимок новых задач"><img alt="OpenCode ожидает подтверждения, T3 работает, осталось 72% лимита DeepSeek V4.1" src="../assets/guide/ru/main.png" width="404" height="456"></button>
+        <p>Жёлтая карточка ждёт решения. Нажмите «Проверить» и прочитайте команду до подтверждения. Снизу виден остаток лимита 4.1. Наведите курсор на круг, чтобы увидеть оба лимита DeepSeek.</p>
+      </div>
+      <div role="tabpanel" tabindex="0" id="example-result" aria-labelledby="t-result" hidden>
+        <button class="shot" type="button" aria-label="Увеличить снимок результата"><img alt="Завершённая задача T3 с кнопкой «Прочитано»" src="../assets/guide/ru/done.png" width="404" height="310"></button>
+        <p>Зелёная карточка сообщает о готовом результате. Откройте ответ или нажмите «Прочитано». Карточка уйдёт из «Новых», а сессия останется в «Истории».</p>
+      </div>
+      <div role="tabpanel" tabindex="0" id="example-history" aria-labelledby="t-history" hidden>
+        <button class="shot" type="button" aria-label="Увеличить снимок истории"><img alt="История с тремя сессиями OpenCode и T3 Code" src="../assets/guide/ru/history.png" width="404" height="272"></button>
+        <p>Нажмите на строку, чтобы открыть диалог. Стрелка ведёт в исходное приложение. Перечёркнутый глаз скрывает сессию, но не удаляет её.</p>
+      </div>
+      <div role="tabpanel" tabindex="0" id="example-chat" aria-labelledby="t-chat" hidden>
+        <button class="shot" type="button" aria-label="Увеличить снимок диалога"><img alt="Вопрос, раскрытый блок «Рассуждения», время выполнения и число токенов над ответом" src="../assets/guide/ru/reasoning.png" width="404" height="653"></button>
+        <p>Если модель передала рассуждения и Relay связал их с этим чатом, откройте блок над ответом. После завершения он свёрнут. Время и токены видны, когда есть данные.</p>
+      </div>
+      <small>Демонстрационные данные. Нажмите на снимок для увеличения.</small>
+    </div>
+  </section>
+  <section class="faq" id="help" aria-labelledby="help-title">
+    <div>
+      <p class="eyebrow">04 · Помощь</p>
+      <h2 id="help-title">Если что-то не работает</h2>
+      <p>Relay соединяет приложения на вашем компьютере. Модели не работают без сети: текст и вложения запроса обрабатываются через MultiTool.</p>
+    </div>
+    <div>
+      <details><summary>Установщик не нашёл приложение. Что делать?</summary><p>Убедитесь, что MultiTool Desktop и выбранное приложение установлены, затем нажмите «Проверить снова». Для подключения OpenCode отдельно или вместе с T3 нужен OpenCode CLI версии 2.0.18 или новее в ветке 2.x. Если выбран только T3 Code и CLI нет, мастер может скачать его. Для загрузки потребуется интернет.</p></details>
+      <details><summary>Почему не видно моделей?</summary><p>Убедитесь, что вошли в MultiTool Desktop. После установки полностью перезапустите MultiTool и приложение, где выбираете модель. Если нужной группы всё ещё нет, откройте установщик и проверьте выбранное приложение.</p></details>
+      <details><summary>Почему вместо процента стоит прочерк?</summary><p>Виджет не получил свежие данные о лимите. Прочерк не означает нулевой остаток. Проверьте, запущен ли MultiTool Desktop. Лимиты отображаются для DeepSeek V4.1 Flash и V4 Flash.</p></details>
+      <details><summary>Можно запустить два чата одновременно?</summary><p>Да, в одном приложении или в разных. Одновременно обрабатываются до двух запросов. Вместе с очередью мост принимает до четырёх. Счётчик «Очередь» показывает только ожидающие запросы, а не число приложений.</p></details>
+      <details><summary>Почему ответ приходит целиком?</summary><p>В задачах с инструментами ответ может появиться только в конце шага. В списке сессий нажмите <kbd>Ctrl + L</kbd>, чтобы проверить журнал Relay. Если это запрос на подтверждение, сначала прочитайте его в исходном приложении или виджете.</p></details>
+      <details><summary>Куда исчез виджет?</summary><p>Нажмите <kbd>Ctrl + Shift + M</kbd>. Если виджет скрыт в трее, откройте его значок возле часов. Для запуска из папки исходников в PowerShell используйте <code>.\install.cmd -Widget</code>.</p></details>
+      <details><summary>Как обновить или отключить Relay?</summary><p>Сохраните работу и закройте MultiTool, OpenCode и T3 Code, включая значки в трее. Для обновления откройте новый установщик и нажмите «Обновить». Если открыто «Обслуживание», сначала нажмите «Назад». В меню «Пуск» мастер называется <strong>MultiTool Relay Setup</strong>.</p><p>«Отключить» сохраняет данные Relay. «Отменить изменение» восстанавливает предыдущие настройки из резервной копии, если она есть. <strong>«Удалить полностью» необратимо удаляет локальную историю Relay, его настройки и резервную копию.</strong></p></details>
+    </div>
+  </section>
+</main>
+<footer class="wrapper foot"><span>MultiTool Relay · Windows x64</span><a href="#top">Наверх ↑</a></footer>
+<dialog aria-label="Снимок экрана" id="zoom"><button type="button" autofocus>Закрыть</button><img alt=""></dialog>
+<script>
+(() => {
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  const layout = matchMedia('(max-width:800px)');
+  const orient = () => document.querySelector('[role="tablist"]').setAttribute('aria-orientation', layout.matches ? 'horizontal' : 'vertical');
+  orient();
+  if (layout.addEventListener) layout.addEventListener('change', orient);
+  function select(index) {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute('aria-selected', String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = i !== index;
+    });
+  }
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => select(i));
+    tab.addEventListener('keydown', e => {
+      const next = {ArrowLeft: i - 1, ArrowRight: i + 1, ArrowUp:i - 1, ArrowDown:i + 1, Home: 0, End: tabs.length - 1}[e.key];
+      if (typeof next !== 'number') return;
+      e.preventDefault();
+      const n = (next + tabs.length) % tabs.length;
+      select(n);
+      tabs[n].focus();
+    });
+  });
+  const modal = document.getElementById('zoom'), picture = modal.querySelector('img');
+  document.querySelectorAll('.shot').forEach(shot => shot.addEventListener('click', () => {
+    const image = shot.querySelector('img');
+    picture.src = image.src;
+    picture.alt = image.alt;
+    modal.showModal();
+  }));
+  modal.querySelector('button').addEventListener('click', () => modal.close());
+  modal.addEventListener('click', e => { if (e.target === modal) modal.close(); });
+})();
+</script>
+</body>
+</html>

@@ -78,9 +78,18 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     run()
     a=read(oc)
     assert len(a['providers']['multitool-local']['models'])==4
+    good_profile=oc.read_bytes()
+    bad_ref=read(oc)
+    bad_ref['providers']['multitool-local']['settings']['apiKey']='{file:missing.key}'
+    write(oc,bad_ref)
+    assert 'key reference' in run('--doctor',ok=False)
+    oc.write_bytes(good_profile)
+    print('PASS doctor rejects a broken key reference before contacting the live bridge',flush=True)
     assert a['providers']['fake']['name']=='Other'
     assert len(read(multi)['plugin'])==2
-    assert (root/'enabled').is_file()
+    assert (root/'enabled').is_file() and (root/'widget.ps1').is_file()
+    for module in ('widget.ps1', 'widget-icons.json', 'relay_sessions.py'):
+        assert (root/module).read_bytes()==(src/module).read_bytes()
     print('PASS clean installation',flush=True)
     if len(sys.argv)>1:
         check_opencode_cli(Path(sys.argv[1]).resolve(strict=True),home,root,env)
@@ -93,13 +102,17 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     a['providers']['multitool-local']['models']['gigachat-4']['limit']={'context':180000,'input':171808,'output':8192}
     write(oc,a)
     (root/'bridge.py').write_text('# sample old module',encoding='utf8')
+    icons=root/'widget-icons.json'
+    icons.unlink()  # Previous versions did not include the icon bundle.
     old=oc.read_bytes()
     run()
     for m,n in [('deepseek-v4.1-flash',524288),('gigachat-4',180000)]:
         assert read(oc)['providers']['multitool-local']['models'][m]['limit']['context']==n
+    assert icons.read_bytes()==(src/'widget-icons.json').read_bytes()
     print('PASS upgrade keeps local context and other providers',flush=True)
     run('--rollback')
     assert oc.read_bytes()==old and (root/'bridge.py').read_text()=='# sample old module'
+    assert not icons.exists()
     print('PASS rollback restores both config and previous module byte-for-byte',flush=True)
     run()
     a=read(oc);a['unrelated_later']=1;write(oc,a)
@@ -290,6 +303,7 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     t3_environment={item['name']:item['value'] for item in t3_only['environment']}
     assert t3_environment['OPENCODE_CONFIG']==str(private)
     assert json.loads(t3_environment['OPENCODE_CONFIG_CONTENT'])=={'plugins':['-opencode.browser']}
+    assert t3_environment['OPENCODE_CLIENT']=='relay-t3'
     assert 'multitool-local' in read(private)['providers'] and oc.read_bytes()==open_before
     assert '-T3 -Doctor' in installer('-Doctor',ok=False)
     private_doc=read(private)
@@ -299,14 +313,39 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert read(root/'model-limits.json')['deepseek-v4.1-flash']['context']==262144
     installer('-Target','T3','-OpenCodeBinary',version_cli)
     assert read(private)['providers']['multitool-local']['models']['deepseek-v4.1-flash']['limit']['context']==262144
-    # Switching from T3-only to Both removes the stale private t3-opencode.json
+    # The active profile can be newer than model-limits.json from a previous uninstall.
+    model_id='deepseek-v4.1-flash'
+    migrated={'context':393216,'input':385024,'output':8192}
+    private_doc=read(private)
+    private_doc['providers']['multitool-local']['models'][model_id]['limit']=migrated
+    write(private,private_doc)
+    private_before=private.read_bytes()
     installer('-Target','Both','-OpenCodeBinary',version_cli)
     assert not private.exists() and 'multitool-local' in read(oc)['providers']
+    assert read(oc)['providers']['multitool-local']['models'][model_id]['limit']==migrated
+    run('--rollback')
+    assert private.read_bytes()==private_before and oc.read_bytes()==open_before
+    installer('-Target','Both','-OpenCodeBinary',version_cli)
+    active=read(oc)
+    current_limit={'context':524288,'input':516096,'output':8192}
+    active['providers']['multitool-local']['models'][model_id]['limit']=current_limit
+    write(oc,active)
+    global_before=oc.read_bytes()
+    installer('-Target','T3','-OpenCodeBinary',version_cli)
+    assert oc.read_bytes()==global_before
+    assert read(private)['providers']['multitool-local']['models'][model_id]['limit']==current_limit
+    write(private,private_doc)
+    installer('-Target','Both','-OpenCodeBinary',version_cli)
+    assert read(oc)['providers']['multitool-local']['models'][model_id]['limit']==current_limit
+    print('PASS T3 and Both migrate active limits, preserve destination overrides and undo migration',flush=True)
     installer('-Uninstall','-Purge')
     installer('-OpenCodeBinary',version_cli,selection='3\n')
     both=read(unified_settings)['providerInstances']['multitool-opencode']
     assert 'multitool-local' in read(oc)['providers'] and not private.exists()
-    assert [item['name'] for item in both['environment']]==['OPENCODE_CONFIG_CONTENT']
+    env_both={item['name']:item['value'] for item in both['environment']}
+    assert len(both['environment'])==2 and set(env_both)=={'OPENCODE_CONFIG_CONTENT','OPENCODE_CLIENT'}
+    assert json.loads(env_both['OPENCODE_CONFIG_CONTENT'])=={'plugins':['-opencode.browser']}
+    assert env_both['OPENCODE_CLIENT']=='relay-t3'
     installer('-Uninstall','-Purge')
     cmd_res=subprocess.run(['cmd.exe','/c',str(src/'install.cmd'),'-Target','Both','-OpenCodeBinary',str(version_cli)],
                            env=env,capture_output=True,text=True,timeout=100)
@@ -346,3 +385,27 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
         assert picked==new_cli.resolve(),picked
     print('PASS OpenCode Desktop AppData CLI fallback selects newest compatible version',flush=True)
 
+
+
+    # A compatible Desktop binary outranks a PATH shim. An explicit selection
+    # and working prior configuration both take precedence on upgrades.
+    managed_root=home/'private'
+    managed_cli=managed_root/'tools'/('opencode-'+opencode_cli.VERSION)/'opencode.exe'
+    managed_cli.parent.mkdir(parents=True)
+    managed_cli.write_bytes(b'demo managed')
+    path_cli=home/'opencode-fixture.exe'
+    path_cli.touch()
+    with patch.object(opencode_cli.shutil,'which',return_value=str(path_cli)), \
+            patch.object(opencode_cli,'is_opencode_2',side_effect=lambda p: p.is_file()), \
+            patch.object(opencode_cli,'CLI_SHA256',opencode_cli.sha256(managed_cli)), \
+            patch.object(opencode_cli,'desktop_cli_candidates',return_value=[new_cli]) as candidates:
+        resolve=opencode_cli.resolve_opencode_cli
+        assert resolve(managed_root,previous=old_cli,explicit=path_cli)==path_cli
+        assert resolve(managed_root,previous=old_cli)==old_cli
+        assert resolve(managed_root)==new_cli
+        candidates.return_value=[]
+        assert resolve(managed_root)==managed_cli
+        assert resolve(managed_root,allow_download=False)==path_cli
+        managed_cli.write_bytes(b'demo modified')
+        assert resolve(managed_root)==path_cli
+    print('PASS OpenCode priority: explicit, previous, Desktop, verified T3 runtime, PATH fallback',flush=True)

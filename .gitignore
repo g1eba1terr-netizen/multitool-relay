@@ -18,3 +18,4 @@ debug-events
 acp-runtime.json
 *.bak
 .t3/
+relay-monitor-history.dpapi*

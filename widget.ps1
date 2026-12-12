@@ -1,0 +1,3441 @@
+﻿<#
+The outline service glyphs are Tabler Icons v3.35.0: https://github.com/tabler/tabler-icons/tree/v3.35.0/icons/outline
+
+MIT License
+
+Copyright (c) 2020-2025 Paweł Kuna
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+#>
+
+param(
+  [switch]$Demo,
+  [switch]$Expanded,
+  [switch]$Settings,
+  [switch]$Toast,
+  [switch]$Stop,
+  [ValidateSet('ru','en')][string]$Lang,
+  [int]$Port = 37923,
+  [string]$Root = $(Join-Path $env:LOCALAPPDATA 'MultiToolOpenCodeBridgeGlobal'),
+  [string]$CapturePath
+)
+
+$ErrorActionPreference = 'Stop'
+
+if ($Stop) {
+  if ($Demo -or $CapturePath) { throw "Only the installed widget can be stopped." }
+  $signal = $null
+  try { $signal = [System.Threading.EventWaitHandle]::OpenExisting('Local\MultiToolRelayWidget.Stop') }
+  catch [System.Threading.WaitHandleCannotBeOpenedException] { exit 3 }
+  try { [void]$signal.Set() } finally { $signal.Dispose() }
+  exit 0
+}
+
+if ($PSVersionTable.PSEdition -eq 'Core' -or [System.Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+  $argsList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', $PSCommandPath, '-Port', "$Port", '-Root', $Root)
+  if ($Demo) { $argsList += '-Demo' }
+  if ($Expanded) { $argsList += '-Expanded' }
+  if ($Settings) { $argsList += '-Settings' }
+  if ($Toast) { $argsList += '-Toast' }
+  if ($Lang) { $argsList += @('-Lang', $Lang) }
+  if ($CapturePath) { $argsList += @('-CapturePath', $CapturePath) }
+  & powershell.exe @argsList
+  exit $LASTEXITCODE
+}
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Web.Extensions, System.Drawing, System.Windows.Forms
+
+$csharp = @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+using System.Windows.Documents;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+
+namespace MultiToolRelayWidget
+{
+    internal static class NativeMethods
+    {
+        public const int WM_HOTKEY = 0x0312;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint VK_M = 0x4D;
+
+        [DllImport("user32.dll")]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    }
+
+    internal sealed class StateButton : Button
+    {
+        internal int Role; // 1: selected section, 2: toggle.
+        internal bool Active;
+        protected override AutomationPeer OnCreateAutomationPeer(){return new StateButtonPeer(this);}
+        internal void UpdateActive(bool value)
+        {
+            bool old=Active; Active=value;
+            if(old==value)return;
+            var peer=UIElementAutomationPeer.FromElement(this);
+            if(peer==null)return;
+            if(Role==1)peer.RaisePropertyChangedEvent(SelectionItemPatternIdentifiers.IsSelectedProperty,old,value);
+            if(Role==2)peer.RaisePropertyChangedEvent(TogglePatternIdentifiers.ToggleStateProperty,
+                old?ToggleState.On:ToggleState.Off,value?ToggleState.On:ToggleState.Off);
+        }
+    }
+    internal sealed class StateButtonPeer : ButtonAutomationPeer, ISelectionItemProvider, IToggleProvider
+    {
+        private readonly StateButton button;
+        internal StateButtonPeer(StateButton button):base(button){this.button=button;}
+        public override object GetPattern(PatternInterface p)
+        {
+            if(p==PatternInterface.SelectionItem && button.Role==1 || p==PatternInterface.Toggle && button.Role==2)return this;
+            return base.GetPattern(p);
+        }
+        protected override AutomationControlType GetAutomationControlTypeCore()
+        {
+            return button.Role==1?AutomationControlType.TabItem:AutomationControlType.Button;
+        }
+        public bool IsSelected {get{return button.Active;}}
+        public IRawElementProviderSimple SelectionContainer {
+            get{
+                var parent=VisualTreeHelper.GetParent(button) as FrameworkElement;
+                if(parent==null)return null;
+                var peer=UIElementAutomationPeer.CreatePeerForElement(parent) ?? new FrameworkElementAutomationPeer(parent);
+                return ProviderFromPeer(peer);
+            }
+        }
+        public void AddToSelection(){Select();}
+        public void RemoveFromSelection(){if(button.Active)throw new InvalidOperationException("Select another tab.");}
+        public void Select(){if(!button.Active)((IInvokeProvider)this).Invoke();}
+        public ToggleState ToggleState {get{return button.Active?ToggleState.On:ToggleState.Off;}}
+        public void Toggle(){((IInvokeProvider)this).Invoke();}
+    }
+
+    public class WidgetApp
+    {
+        private readonly string _rootDir;
+        private readonly int _port;
+        private readonly bool _demoMode;
+        private readonly bool _startExpanded;
+        private readonly bool _startSettings;
+        private readonly bool _showToastPreview;
+        private readonly string _capturePath;
+        private string _apiKey = "";
+
+        private bool _isExpanded = false;
+        private bool _isPinned = true;
+        private bool _showSettings = false;
+        private volatile bool _closing = false;
+        private string _lang = "ru";
+        private string _dock = "top-right"; // "top-right", "top", "right"
+        private bool _notifyEnabled = true;
+        private bool _hasCustomPos = false;
+        private double _customX = 0;
+        private double _customY = 0;
+
+
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+
+        private Window _win;
+        public WidgetApp(string rootDir, int port, bool demoMode, bool startExpanded, bool startSettings, bool showToastPreview, string langOverride, string capturePath)
+        {
+            _rootDir = rootDir;
+            _port = port;
+            _demoMode = demoMode;
+            _startExpanded = startExpanded;
+            _startSettings = startSettings;
+            _showToastPreview = showToastPreview;
+            _showSettings = startSettings;
+            _capturePath = capturePath;
+            _json.MaxJsonLength = 8 * 1024 * 1024;
+            if (!_demoMode) LoadPrefs();
+            if (!string.IsNullOrEmpty(langOverride)) _lang = langOverride;
+        }
+
+        private string T(string ru, string en) { return _lang == "en" ? en : ru; }
+
+        private static SolidColorBrush BrushFromHex(string hex)
+        {
+            var c = (Color)ColorConverter.ConvertFromString(hex);
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+
+        private void LoadPrefs()
+        {
+            try
+            {
+                string pf = System.IO.Path.Combine(_rootDir, "widget-prefs.json");
+                if (File.Exists(pf))
+                {
+                    var d = _json.DeserializeObject(File.ReadAllText(pf, Encoding.UTF8)) as Dictionary<string, object>;
+                    if (d != null)
+                    {
+                        if (d.ContainsKey("pin")) _isPinned = true.Equals(d["pin"]);
+                        if(d.ContainsKey("animations") && d["animations"] is bool)motionPreference=(bool)d["animations"];
+                        companion=!d.ContainsKey("companion") || true.Equals(d["companion"]);
+                        var stamps=GetDict(d,"seen");
+                        if(stamps!=null)foreach(var key in stamps.Keys)seen[key]=Stamp(stamps,key);
+                        var baselines=GetDict(d,"result_baselines");
+                        if(baselines!=null)foreach(var key in baselines.Keys)resultBaselines[key]=Stamp(baselines,key);
+                        var muted=d.ContainsKey("hidden")?d["hidden"] as IList:null;
+                        if(muted!=null)foreach(var key in muted)if(key is string)hidden.Add((string)key);
+                        string l = GetStr(d, "lang", "");
+                        if (l == "ru" || l == "en") _lang = l;
+                        string dk = GetStr(d, "dock", "");
+                        if (dk == "top" || dk == "top-right" || dk == "right") _dock = dk;
+                        if (d.ContainsKey("notify") && d["notify"] is bool) _notifyEnabled = (bool)d["notify"];
+                        if (d.ContainsKey("custom_pos") && d["custom_pos"] is bool) _hasCustomPos = (bool)d["custom_pos"];
+                        if (!d.ContainsKey("pin")) _hasCustomPos=false; // The old layout saved the left edge.
+                        if (d.ContainsKey("pos_x")) { try { _customX = Convert.ToDouble(d["pos_x"], CultureInfo.InvariantCulture); } catch { } }
+                        if (d.ContainsKey("pos_y")) { try { _customY = Convert.ToDouble(d["pos_y"], CultureInfo.InvariantCulture); } catch { } }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SavePrefs()
+        {
+            if (_demoMode || !string.IsNullOrEmpty(_capturePath)) return;
+            try
+            {
+                Directory.CreateDirectory(_rootDir);
+                var d = new Dictionary<string, object>();
+                d["pin"] = _isPinned;
+                if(motionPreference.HasValue)d["animations"]=motionPreference.Value;
+                d["companion"]=companion;
+                d["seen"]=seen; d["hidden"]=new List<string>(hidden); d["result_baselines"]=resultBaselines;
+                d["lang"] = _lang;
+                d["dock"] = _dock;
+                d["notify"] = _notifyEnabled;
+                d["custom_pos"] = _hasCustomPos;
+                d["pos_x"] = Math.Round(_customX, 1);
+                d["pos_y"] = Math.Round(_customY, 1);
+                string prefs=System.IO.Path.Combine(_rootDir,"widget-prefs.json");
+                string temp=prefs+".relay-tmp";
+                File.WriteAllText(temp,_json.Serialize(d),Encoding.UTF8);
+                if(File.Exists(prefs))File.Replace(temp,prefs,null);else File.Move(temp,prefs);
+            }
+            catch { }
+        }
+
+        private void LoadApiKey()
+        {
+            try
+            {
+                string keyFile = System.IO.Path.Combine(_rootDir, "local.key");
+                if (File.Exists(keyFile)) _apiKey = File.ReadAllText(keyFile, Encoding.UTF8).Trim();
+            }
+            catch { }
+        }
+
+        private static readonly Brush Ink = BrushFromHex("#F0F0F0"), Soft = BrushFromHex("#A3A5A9"),
+            Lavender = BrushFromHex("#C6D4E4"), Mint = BrushFromHex("#8DD5B5"), Coral = BrushFromHex("#FF998F"),
+            Surface = BrushFromHex("#121316"), Layer = BrushFromHex("#242628"), Clear = Brushes.Transparent;
+        private Dictionary<string,object> snap;
+        private System.Windows.Forms.NotifyIcon _trayIcon;
+        private EventWaitHandle _stopSignal;
+        private Border shell;
+        private StackPanel body;
+        private TextBlock status, clock, model, metrics, extra, message, info;
+        private Button stop, tabLive, tabHistory, tabQueue;
+        private Button[] times;
+        private StackPanel feed;
+        private Button copy;
+        private static readonly Brush StopSurface = BrushFromHex("#39262F");
+        private Rectangle[] bars;
+        private bool busy, loading = true, sending, desktop;
+        private int tab, previousCount, elapsed;
+        private bool hasSample;
+        private string selected = "", armed = "", feedback = "";
+        private DateTime expires;
+        private readonly double[] samples = new double[48];
+        private readonly Stopwatch watch = Stopwatch.StartNew();
+        private long previousTime;
+        private bool? motionPreference;
+        private bool Motion {get{return motionPreference ?? (_demoMode || SystemParameters.ClientAreaAnimation);}}
+
+        private TextBlock Label(string text, double size, Brush color, bool bold = false)
+        {
+            return new TextBlock { Text = text, FontSize = size, Foreground = color,
+                FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal,
+                VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        }
+        private StackPanel Stack(bool horizontal, params UIElement[] items)
+        {
+            var panel = new StackPanel { Orientation = horizontal ? Orientation.Horizontal : Orientation.Vertical };
+            foreach (var item in items) panel.Children.Add(item);
+            return panel;
+        }
+        private StackPanel ButtonGroup(params Button[] buttons)
+        {
+            var group=Stack(true);
+            foreach(var b in buttons){
+                b.Margin=new Thickness(0,0,6,0);
+                group.Children.Add(b);
+            }
+            return group;
+        }
+        private DockPanel Line(FrameworkElement left, FrameworkElement right, double height)
+        {
+            var p = new DockPanel { Height = height };
+            DockPanel.SetDock(right, Dock.Right);
+            p.Children.Add(right); p.Children.Add(left);
+            return p;
+        }
+        private Button ActionButton(string caption, Action action, Brush color, string tip = null, int role = 0)
+        {
+            Button b=role==0?new Button():(Button)new StateButton{Role=role};
+            b.Content=caption;b.Background=Clear;b.Foreground=color;b.FontWeight=FontWeights.SemiBold;
+            b.FontSize=12;b.Height=30;b.Padding=new Thickness(9,0,9,0);b.Cursor=Cursors.Hand;
+            b.HorizontalContentAlignment=HorizontalAlignment.Center;b.VerticalAlignment=VerticalAlignment.Center;
+            AutomationProperties.SetName(b,tip??caption);
+            if(!String.IsNullOrEmpty(tip) && (String.IsNullOrEmpty(caption) || tip!=caption))b.ToolTip=tip;
+            b.Template=buttonStyle ?? (buttonStyle=CreateButtonTemplate());
+            b.Click += delegate { action(); };
+            b.RenderTransformOrigin=new Point(.5,.5);
+            b.PreviewMouseLeftButtonDown+=delegate {
+                if(!Motion)return;
+                var scale=new ScaleTransform();b.RenderTransform=scale;
+                var press=new DoubleAnimation(.965,1,TimeSpan.FromMilliseconds(170)){
+                    EasingFunction=new QuadraticEase{EasingMode=EasingMode.EaseOut}};
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty,press);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty,press);
+            };
+            return b;
+        }
+        private ControlTemplate buttonStyle,cardStyle;
+        private ControlTemplate CreateButtonTemplate(int radius=8)
+        {
+            var frame = new FrameworkElementFactory(typeof(Border));
+            frame.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
+            frame.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
+            frame.SetValue(Border.PaddingProperty,new TemplateBindingExtension(Control.PaddingProperty));
+            var host = new FrameworkElementFactory(typeof(ContentPresenter));
+            host.SetValue(FrameworkElement.HorizontalAlignmentProperty,new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
+            host.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+            frame.Name="frame"; frame.SetValue(Border.BorderThicknessProperty,new Thickness(1)); frame.AppendChild(host);
+            var template = new ControlTemplate(typeof(Button)) { VisualTree = frame };
+            var hover=new Trigger{Property=UIElement.IsMouseOverProperty,Value=true};
+
+            hover.Setters.Add(new Setter(Border.BorderBrushProperty,BrushFromHex("#48FFFFFF"),"frame"));
+            template.Triggers.Add(hover);
+
+            var focus=new Trigger{Property=UIElement.IsKeyboardFocusedProperty,Value=true};
+            focus.Setters.Add(new Setter(Border.BorderBrushProperty,Sky,"frame"));
+            template.Triggers.Add(focus);
+            var disabled=new Trigger{Property=UIElement.IsEnabledProperty,Value=false};
+            disabled.Setters.Add(new Setter(UIElement.OpacityProperty,.46));
+            template.Triggers.Add(disabled);
+            var down=new Trigger{Property=Button.IsPressedProperty,Value=true};
+            down.Setters.Add(new Setter(UIElement.OpacityProperty,.67));
+            template.Triggers.Add(down);
+            return template;
+        }
+        private Button originButton, streamHome, latest, reasoning, answer, prompt, back;
+        private DockPanel streamActions;
+        private string activeOrigin="", requestedOrigin="";
+        private Dictionary<string,object> originTarget;
+        private bool checkingOrigin;
+        private long originRetry;
+        private Border streamLogo;
+        private string streamBrand="";
+        private TextBlock caption;
+        private TextBox reader;
+        private ScrollViewer list;
+        private StackPanel modes;
+        private DockPanel readerTop;
+        private Dictionary<string,object> opened;
+        private bool held;
+        private string readKey="", lastText="", cachedRows="", liveKey="";
+        private bool follow=true, writing, chooseAnswer=true;
+        private int section=1;
+        private List<Dictionary<string,object>> history=new List<Dictionary<string,object>>();
+        private static readonly Brush Accent=BrushFromHex("#789CBF"), Paper=BrushFromHex("#0E0F10");
+
+        // The same 20-unit line icons are used in the panel and the compact bar.
+        private static readonly Brush Edge=BrushFromHex("#323439"), Quiet=BrushFromHex("#A2A4AA"),
+            Sky=BrushFromHex("#94C5FF");
+        private static readonly FontFamily Mono = new FontFamily("Cascadia Mono, Consolas");
+        // Official Tabler Icons v3.35.0 outline; 24x24 viewBox, MIT licensed.
+        // SVG paths are kept separate and unchanged (including relative commands).
+        private static readonly Dictionary<string,Geometry[]> icons=new Dictionary<string,Geometry[]>{
+            {"read",TablerPaths("M7 12l5 5l10 -10", "M2 12l5 5m5 -5l5 -5")}, // checks
+            {"hide",TablerPaths("M10.585 10.587a2 2 0 0 0 2.829 2.828", "M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87", "M3 3l18 18")}, // eye-off
+            {"restore",TablerPaths("M9 14l-4 -4l4 -4", "M5 10h11a4 4 0 1 1 0 8h-1")}, // arrow-back-up
+            {"search",TablerPaths("M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0", "M21 21l-6 -6")}, // search
+            {"options",TablerPaths("M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 6l8 0", "M16 6l4 0", "M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 12l2 0", "M10 12l10 0", "M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 18l11 0", "M19 18l1 0")}, // adjustments-horizontal
+            {"close",TablerPaths("M18 6l-12 12", "M6 6l12 12")}, // x
+            {"up",TablerPaths("M6 15l6 -6l6 6")}, // chevron-up
+            {"down",TablerPaths("M6 9l6 6l6 -6")}, // chevron-down
+            {"back",TablerPaths("M5 12l14 0", "M5 12l6 6", "M5 12l6 -6")}, // arrow-left
+            {"home",TablerPaths("M5 12l-2 0l9 -9l9 9l-2 0", "M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-7", "M9 21v-6a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v6")}, // home
+            {"next",TablerPaths("M9 6l6 6l-6 6")}, // chevron-right
+            {"jump",TablerPaths("M17 7l-10 10", "M8 7l9 0l0 9")}, // arrow-up-right
+            {"copy",TablerPaths("M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1")}, // copy
+            {"sync",TablerPaths("M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4", "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4")}, // refresh
+            {"ok",TablerPaths("M5 12l5 5l10 -10")}, // check
+            {"attention",TablerPaths("M12 19v.01", "M12 15v-10")}, // exclamation-mark
+            {"terminal",TablerPaths("M8 9l3 3l-3 3", "M13 15l3 0", "M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z")}, // terminal-2
+            {"info",TablerPaths("M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0", "M12 9h.01", "M11 12h1v4h1")}, // info-circle (Tabler v3.35.0)
+            {"queue",TablerPaths("M13 5h8", "M13 9h5", "M13 15h8", "M13 19h5", "M3 4m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z", "M3 14m0 1a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1z")}, // list-details (Tabler v3.35.0)
+            {"stream",TablerPaths("M21 12h-2c-.894 0 -1.662 -.857 -1.761 -2c-.296 -3.45 -.749 -6 -2.749 -6s-2.5 3.582 -2.5 8s-.5 8 -2.5 8s-2.452 -2.547 -2.749 -6c-.1 -1.147 -.867 -2 -1.763 -2h-2")}, // wave-sine
+        };
+        private static Geometry[] TablerPaths(params string[] source)
+        {
+            var result=new Geometry[source.Length];
+            for(int n=0;n<source.Length;n++){
+                result[n]=Geometry.Parse(source[n]);
+                result[n].Freeze();
+            }
+            return result;
+        }
+        private Canvas Glyph(string key,Brush color,double size=18)
+        {
+            var c=new Canvas{Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center};
+            foreach(var geometry in icons[key])
+                c.Children.Add(new System.Windows.Shapes.Path{Data=geometry,Stroke=color,
+                    StrokeThickness=2,StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,
+                    StrokeLineJoin=PenLineJoin.Round,RenderTransform=new ScaleTransform(size/24,size/24)});
+            return c;
+        }
+        private Button Icon(string key,string hint,Action action)
+        {
+            var b=ActionButton("",action,Soft,hint);
+            b.Content=Glyph(key,Soft); b.Width=31; b.Padding=new Thickness(0);
+            return b;
+        }
+        private FrameworkElement Prefix(FrameworkElement icon,FrameworkElement content,double gap=8)
+        {
+            var d=new DockPanel{LastChildFill=true};
+            icon.Margin=new Thickness(0,0,gap,0);
+            DockPanel.SetDock(icon,Dock.Left); d.Children.Add(icon); d.Children.Add(content);
+            return d;
+        }
+        private Border Rule()
+        {
+            return new Border{Height=1,Background=Edge,Margin=new Thickness(-14,0,-14,0)};
+        }
+        private Border Box(UIElement child,Brush bg,double radius,Thickness padding)
+        {
+            return new Border{Background=bg,CornerRadius=new CornerRadius(radius),Child=child,Padding=padding};
+        }
+        private TextBlock Paragraph(string text,double size,Brush color)
+        {
+            var t=Label(text,size,color); t.TextWrapping=TextWrapping.Wrap;t.LineHeight=Math.Ceiling(size*1.45);
+            return t;
+        }
+
+        // Brand resources are packaged once; no requests for artwork at runtime.
+        private readonly Dictionary<string,BitmapSource> logos=new Dictionary<string,BitmapSource>();
+        private BitmapSource multiToolFooterMark;
+        private static readonly Brush Black=BrushFromHex("#08090B"), Blue=BrushFromHex("#36C4FF"),
+            Green=BrushFromHex("#35E39B"), Amber=BrushFromHex("#FFBD3E"), Rose=BrushFromHex("#FF8582"),
+            Tile=BrushFromHex("#1D1E22"), Dim=BrushFromHex("#ADAFB7"), Violet=BrushFromHex("#C3A3FF");
+        private void LoadLogos()
+        {
+            try {
+                string file=System.IO.Path.Combine(System.IO.Path.GetDirectoryName(AdapterPath),"widget-icons.json");
+                var map=_json.Deserialize<Dictionary<string,string>>(File.ReadAllText(file));
+                foreach(var kv in map) {
+                    using(var stream=new MemoryStream(Convert.FromBase64String(kv.Value))) {
+                        var bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;
+                        bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();logos[kv.Key]=bitmap;
+                        if(kv.Key=="multitool" && bitmap.PixelWidth==96 && bitmap.PixelHeight==96){
+                            // Keep the original mark, but use a clean local plate instead of the clipped bitmap edges.
+                            var mark=new CroppedBitmap(bitmap,new Int32Rect(7,29,78,38));
+                            mark.Freeze();multiToolFooterMark=mark;
+                        }
+                    }
+                }
+            } catch { }
+        }
+        private FrameworkElement Logo(string raw,double size,bool plate=false)
+        {
+            var name=(raw??"").ToLowerInvariant();
+            if(name.StartsWith("deepseek"))name="deepseek";
+            if(name.StartsWith("gigachat"))name="gigachat";
+            BitmapSource src;
+            if(!logos.TryGetValue(name,out src))return Glyph("terminal",Dim,size);
+            var img=new Image{Source=src,Width=size,Height=size,Stretch=Stretch.Uniform,
+                SnapsToDevicePixels=true,VerticalAlignment=VerticalAlignment.Center};
+            RenderOptions.SetBitmapScalingMode(img,BitmapScalingMode.HighQuality);
+            System.Windows.Automation.AutomationProperties.SetName(img,name);
+            if(!plate)return img;
+            var bg=Box(img,Black,7,new Thickness(4));bg.VerticalAlignment=VerticalAlignment.Center;return bg;
+        }
+        private static DoubleAnimation Ease(double start,double end,int ms,int delay=0)
+        {
+            return new DoubleAnimation(start,end,TimeSpan.FromMilliseconds(ms)){
+                BeginTime=TimeSpan.FromMilliseconds(delay),EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut}};
+        }
+        private void Enter(FrameworkElement target,int delay,double x,double y)
+        {
+            if(!Motion || !_win.IsVisible)return;
+            var offset=new TranslateTransform(x,y);target.RenderTransform=offset;
+            target.Opacity=0;
+            target.BeginAnimation(UIElement.OpacityProperty,Ease(0,1,175,delay));
+            offset.BeginAnimation(TranslateTransform.XProperty,Ease(x,0,250,delay));
+            offset.BeginAnimation(TranslateTransform.YProperty,Ease(y,0,250,delay));
+        }
+        private Size collapsedSize=new Size(58,41);
+        private const double ShellRadius=7;
+        private FrameworkElement Orbit(double size,Brush tint)
+        {
+            var view=new Grid{Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center};
+            view.Children.Add(new Ellipse{Stroke=tint,Opacity=.2,StrokeThickness=3});
+            var arc=new Ellipse{Stroke=tint,StrokeThickness=3,StrokeDashArray=new DoubleCollection{size*.31,size*1.15},
+                StrokeDashCap=PenLineCap.Round,RenderTransformOrigin=new Point(.5,.5)};
+            view.Children.Add(arc);
+            var turn=new RotateTransform(-80);arc.RenderTransform=turn;
+            if(Motion)turn.BeginAnimation(RotateTransform.AngleProperty,new DoubleAnimation(-80,280,TimeSpan.FromMilliseconds(1450)){
+                RepeatBehavior=RepeatBehavior.Forever});
+            return view;
+        }
+        private FrameworkElement Seal(bool failed,Brush bg,Brush fg)
+        {
+            var grid=new Grid{Width=36,Height=36};
+            grid.Children.Add(new Ellipse{Fill=bg});
+            var mark=Glyph(failed?"close":"ok",fg,22);mark.HorizontalAlignment=HorizontalAlignment.Center;
+            grid.Children.Add(mark);
+            if(Motion && _win.IsVisible) {
+                var path=(System.Windows.Shapes.Path)mark.Children[0];
+                if(!failed) {
+                    path.StrokeDashArray=new DoubleCollection{13,14};
+                    path.BeginAnimation(System.Windows.Shapes.Shape.StrokeDashOffsetProperty,Ease(13,0,400,80));
+                }
+                var grow=new ScaleTransform();grid.RenderTransformOrigin=new Point(.5,.5);grid.RenderTransform=grow;
+                var pop=new DoubleAnimation(.45,1,TimeSpan.FromMilliseconds(360)){EasingFunction=new BackEase{Amplitude=.5,EasingMode=EasingMode.EaseOut}};
+                grow.BeginAnimation(ScaleTransform.ScaleXProperty,pop);grow.BeginAnimation(ScaleTransform.ScaleYProperty,pop);
+            }
+            return grid;
+        }
+        private FrameworkElement Beacon(bool enabled,bool attention)
+        {
+            var view=new Canvas{Width=30,Height=30,VerticalAlignment=VerticalAlignment.Center};
+            var graphite=BrushFromHex("#777F89");
+            var hue=!enabled?BrushFromHex("#383C43"):attention?BrushFromHex("#FF850A"):BrushFromHex("#16D891");
+            var stand=new Rectangle{Width=14,Height=3,RadiusX=1.5,RadiusY=1.5,Fill=enabled?Quiet:graphite};
+            view.Children.Add(stand);Canvas.SetLeft(stand,8);Canvas.SetTop(stand,24);
+            var face=new Canvas{Width=26,Height=20};
+            var frame=new Rectangle{Width=26,Height=20,RadiusX=6,RadiusY=6,Fill=graphite};
+            var glass=new Rectangle{Width=20,Height=14,RadiusX=4,RadiusY=4,Fill=Black};
+            face.Children.Add(frame);face.Children.Add(glass);Canvas.SetLeft(glass,3);Canvas.SetTop(glass,3);
+            var eyes=new Canvas{Width=13,Height=6,RenderTransformOrigin=new Point(.5,.5)};
+            for(int n=0;n<2;n++){
+                var eye=new Rectangle{Width=3,Height=6,RadiusX=1.5,RadiusY=1.5,Fill=hue};
+                if(enabled)eye.Effect=new System.Windows.Media.Effects.DropShadowEffect {
+                    Color=((SolidColorBrush)hue).Color,BlurRadius=4,ShadowDepth=0,Opacity=.64};
+                eyes.Children.Add(eye);Canvas.SetLeft(eye,1+n*8);
+            }
+            face.Children.Add(eyes);Canvas.SetLeft(eyes,(face.Width-eyes.Width)/2);Canvas.SetTop(eyes,(face.Height-eyes.Height)/2);
+            view.Children.Add(face);Canvas.SetTop(face,2);Canvas.SetLeft(face,2);
+            if(enabled && Motion) {
+                var motion=new TransformGroup();
+                var blink=new ScaleTransform();var gaze=new TranslateTransform();
+                motion.Children.Add(blink);motion.Children.Add(gaze);eyes.RenderTransform=motion;
+                view.Tag=gaze;
+                var frames=new DoubleAnimationUsingKeyFrames{Duration=TimeSpan.FromSeconds(11.7),RepeatBehavior=RepeatBehavior.Forever};
+                foreach(var p in new double[]{0,9.9,10.00,10.13,11.7})
+                    frames.KeyFrames.Add(new LinearDoubleKeyFrame(p==10.00?.12:1,KeyTime.FromTimeSpan(TimeSpan.FromSeconds(p))));
+                blink.BeginAnimation(ScaleTransform.ScaleYProperty,frames);
+            }
+            return view;
+        }
+        private static Vector GazeOffset(Vector delta)
+        {
+            var divisor=Math.Max(48,delta.Length);
+            return new Vector(delta.X/divisor*2.35,delta.Y/divisor*1.65);
+        }
+        private readonly Random gazeRandom=new Random();
+        private TranslateTransform lastGaze;
+        private long glanceAt,glanceUntil;
+        private System.Windows.Vector glanceOffset;
+        private Vector EyeTarget(Vector cursor,long now)
+        {
+            if(glanceAt==0)glanceAt=now+gazeRandom.Next(15000,24001);
+            if(now>=glanceAt) {
+                glanceUntil=now+gazeRandom.Next(420,721);
+                glanceAt=glanceUntil+gazeRandom.Next(15000,24001);
+                glanceOffset=new Vector((gazeRandom.Next(2)==0?-1:1)*1.2,.20);
+            }
+            return now<glanceUntil?glanceOffset:GazeOffset(cursor);
+        }
+        private void FollowPointer()
+        {
+            var avatar=_isExpanded?headerAvatar:miniAvatar;
+            if(avatar==null || !avatar.IsVisible || !_win.IsVisible)return;
+            var view=avatar.Content as Canvas;
+            var gaze=view==null?null:view.Tag as TranslateTransform;
+            if(gaze==null || !view.IsLoaded || PresentationSource.FromVisual(view)==null)return;
+            if(gaze!=lastGaze){lastGaze=gaze;glanceAt=glanceUntil=0;}
+            var target=EyeTarget(CursorPixels()-view.PointToScreen(new Point(15,12)),watch.ElapsedMilliseconds);
+            gaze.X+=(target.X-gaze.X)*.24;gaze.Y+=(target.Y-gaze.Y)*.24;
+        }
+        private void Glow(bool attention)
+        {
+            if(!attention) {shell.BorderBrush=Edge;return;}
+            var border=new SolidColorBrush(Color.FromRgb(255,185,53));shell.BorderBrush=border;
+            if(Motion)border.BeginAnimation(SolidColorBrush.ColorProperty,new ColorAnimation(
+                Color.FromRgb(128,79,12),Color.FromRgb(255,191,56),TimeSpan.FromMilliseconds(920)){
+                EasingFunction=new SineEase{EasingMode=EasingMode.EaseInOut},AutoReverse=true,RepeatBehavior=RepeatBehavior.Forever});
+        }
+
+
+
+        private bool searching, syncFailed, companion=true;
+        private int page=1; // 0 history, 1 new and active, 2 hidden
+        private double savedOffset;
+        private string cardKey="",miniKey="";
+        private readonly Dictionary<string,TextBlock> livePreviews=new Dictionary<string,TextBlock>();
+        private readonly Dictionary<string,Grid> cachedTiles=new Dictionary<string,Grid>();
+        private readonly Dictionary<string,string> tileVersions=new Dictionary<string,string>();
+        private TextBlock sessionState, queueCount;
+        private FrameworkElement queueBadge;
+        private Button miniAvatar,headerAvatar;
+        private bool openToRight, positionQueued;
+        private Point? expandedAnchor;
+        private string headerAvatarKey="";
+        private Button allTab, newsTab, hiddenTab, clearButton;
+        private StackPanel mini, meterLogo;
+        private TextBox search,detail;
+        private readonly Dictionary<string,long> seen=new Dictionary<string,long>();
+        private readonly HashSet<string> hidden=new HashSet<string>();
+        private readonly Dictionary<TextBlock,long> timers=new Dictionary<TextBlock,long>();
+        private string Identity(Dictionary<string,object> s) {return GetStr(s,"client","")+"/"+GetStr(s,"id","");}
+        private long Stamp(Dictionary<string,object> s,string key="updated")
+        {
+            long n;long.TryParse(GetStr(s,key,"0"),out n);return n;
+        }
+        private static long NowMs {get{return (long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalMilliseconds;}}
+        private bool IsHome {get{return _isExpanded && !_showSettings && !streamView && focused==null;}}
+        private bool narrowDisplay, opensUp;
+        private DockPanel headerRow, windowLayout;
+        private ScrollViewer panelScroll;
+        private const double PreferredWidth=404;
+        private static bool OpensUp(Rect area,Point anchor) {return anchor.Y>area.Top+area.Height*.52;}
+        private static double VerticalRoom(Rect safe,Point anchor,bool up)
+        {
+            double y=Math.Max(safe.Top,Math.Min(safe.Bottom,anchor.Y));
+            return Math.Min(safe.Height,Math.Max(70,(up?y-safe.Top:safe.Bottom-y)+22));
+        }
+        private double Fit(double target,double reserve) {return Math.Max(84,Math.Min(target,_win.MaxHeight-reserve));}
+        private string TitleOf(Dictionary<string,object> s)
+        {
+            string title=GetStr(s,"title","").Trim().Replace("\n"," ").Replace("\r"," ");
+            return title==""?T("Без названия","Untitled"):title;
+        }
+        private string Project(Dictionary<string,object> s)
+        {
+            var folder=Folder(GetStr(s,"path",""));
+            return folder==""?GetStr(s,"client",""):folder;
+        }
+        private readonly Dictionary<string,long> resultBaselines=new Dictionary<string,long>(StringComparer.Ordinal);
+        private string openingResultId="";
+        private long openingResultStamp;
+        private bool IsResult(Dictionary<string,object> item)
+        {
+            var state=GetStr(item,"state","");
+            return state=="done" || state=="failed";
+        }
+        private long ResultStamp(Dictionary<string,object> item)
+        {
+            long end=Stamp(item,"ended");return end>0?end:Stamp(item);
+        }
+        private bool Unread(Dictionary<string,object> s)
+        {
+            var state=GetStr(s,"state","");
+            if(state=="ask")return true;
+            if(!IsResult(s))return false;
+            long prior;seen.TryGetValue(Identity(s),out prior);
+            long stamp=ResultStamp(s);
+            return stamp>prior && Stamp(s,"viewed")<=stamp;
+        }
+        private void AcceptSnapshot(Dictionary<string,object> data)
+        {
+            bool changed=false;
+            var projects=GetDict(data,"projects");
+            var items=GetList(data,"sessions");
+            foreach(var client in CompactClients) {
+                if(!resultBaselines.ContainsKey(client) &&
+                    ((projects!=null && projects.ContainsKey(client)) || items.Exists(i=>GetStr(i,"client","")==client))){
+                    resultBaselines[client]=NowMs;
+                    changed=true;
+                }
+            }
+            foreach(var item in items) {
+                string id=Identity(item),state=GetStr(item,"state","");
+                if(state=="ask" && hidden.Remove(id))changed=true;
+                if(!seen.ContainsKey(id)){
+                    long baseline;
+                    resultBaselines.TryGetValue(GetStr(item,"client",""),out baseline);
+                    long stamp=ResultStamp(item);
+                    // One baseline per app: don't flood the first run, but preserve results received while closed.
+                    seen[id]=IsResult(item) && stamp<=baseline?stamp:0;
+                    changed=true;
+                }
+            }
+            board=data;
+            if(changed)SavePrefs();
+        }
+        private void ReadOne(Dictionary<string,object> item)
+        {
+            if(!IsResult(item))return;
+            string id=Identity(item);
+            long prior;seen.TryGetValue(id,out prior);
+            seen[id]=Math.Max(prior,ResultStamp(item));
+        }
+        private bool AcknowledgeOpenedResult(Dictionary<string,object> displayed,Dictionary<string,object> payload)
+        {
+            if(!AtDetail || payload==null || payload.ContainsKey("error") || !payload.ContainsKey("messages") ||
+                openingResultId=="" || !IsResult(displayed) || Identity(displayed)!=openingResultId ||
+                Identity(focused)!=openingResultId || ResultStamp(displayed)!=openingResultStamp ||
+                ResultStamp(focused)!=openingResultStamp)return false;
+            if(GetStr(displayed,"state","")=="done"){
+                var messages=GetList(payload,"messages");
+                int latestUser=messages.FindLastIndex(x=>GetStr(x,"role","")=="user");
+                if(messages.FindLastIndex(x=>GetStr(x,"role","")=="assistant" && GetStr(x,"text","").Trim()!="")<=latestUser)
+                    return false;
+            }
+            ReadOne(displayed);
+            openingResultId="";
+            SavePrefs();
+            return true;
+        }
+        private void Acknowledge()
+        {
+            if(!IsHome || page!=1 || filter.Trim()!="")return;
+            foreach(var s in GetList(board,"sessions"))if(!hidden.Contains(Identity(s)))ReadOne(s);
+            SavePrefs();DrawCards(true);
+        }
+        private void HideRow(Dictionary<string,object> item)
+        {
+            var id=Identity(item);
+            if(hidden.Contains(id))hidden.Remove(id);else if(GetStr(item,"state","")!="ask")hidden.Add(id);
+            SavePrefs();if(page==2 && hidden.Count==0)page=1; DrawCards(true);
+        }
+        private void Inspect(Dictionary<string,object> item)
+        {
+            focused=item;
+            foreach(var current in GetList(board,"sessions"))if(Identity(item)==Identity(current)){focused=current;break;}
+            openingResultId=IsResult(focused)?Identity(focused):"";
+            openingResultStamp=IsResult(focused)?ResultStamp(focused):0;
+            Build();
+        }
+        private void Home()
+        {
+            openingResultId=""; focused=null;streamView=_showSettings=false;feedback="";Build();
+        }
+        private void SearchMode()
+        {
+            if(!IsHome)return;
+            searching=!searching;filter="";savedOffset=0;Build();
+            if(search!=null)search.Focus();
+        }
+        private void GoBack()
+        {
+            if(armed!=""){armed=feedback="";Refresh();return;}
+            if(streamView && _showSettings){_showSettings=false;Build();return;}
+            if(streamView && opened!=null){opened=null;Refresh();return;}
+            if(_showSettings || focused!=null){Home();return;}
+            if(streamView){
+                if(journalFromSettings){journalFromSettings=false;streamView=false;_showSettings=true;Build();return;}
+                ShowMainScreen();return;
+            }
+            if(sourceReturn && IsHome){ReturnToStream();return;}
+            if(searching){SearchMode();return;}
+            SetExpanded(false);
+        }
+        private void ShowMainScreen()
+        {
+            sourceReturn=false;opened=null;page=1;filter="";searching=false;savedOffset=0;
+            Home();
+        }
+        private void ReturnToStream()
+        {
+            sourceReturn=false;focused=null;streamView=true;_showSettings=false;searching=false;filter="";
+            Build();
+        }
+        private Button TabButton(int index)
+        {
+            var b=ActionButton("",delegate{page=index; savedOffset=0;DrawCards(true);sessionScroll.ScrollToTop();},Soft,null,1);
+            b.Padding=new Thickness(10,0,10,0);
+            return b;
+        }
+        private void Header()
+        {
+            var controls=Stack(true);
+            FrameworkElement heading;
+            if(IsHome){
+                allTab=TabButton(0);newsTab=TabButton(1);hiddenTab=TabButton(2);
+                clearButton=Icon("read",T("Отметить просмотренными","Mark all read"),Acknowledge);
+                var tabs=ButtonGroup(newsTab,allTab,hiddenTab,clearButton);
+                heading=sourceReturn?Prefix(Icon("back",T("Назад к потоку Relay","Back to Relay stream"),ReturnToStream),tabs,2):(FrameworkElement)tabs;
+                controls.Children.Add(Icon("search",T("Поиск  Ctrl+F","Search  Ctrl+F"),SearchMode));
+                controls.Children.Add(Icon("options",T("Настройки","Settings"),delegate{_showSettings=true;Build();}));
+            } else if(streamView && !_showSettings) {
+                streamHome=Icon("home",T("На главный экран","Home screen"),ShowMainScreen);
+                heading=Prefix(streamHome,Label(T("Журнал Relay","Relay log"),15,Ink,true),6);
+                controls.Children.Add(Icon("options",T("Настройки","Settings"),delegate{_showSettings=true;Build();}));
+            } else {
+                string title=_showSettings?T("Настройки","Settings"):streamView?T("Поток Relay","Relay stream"):GetStr(focused,"client","");
+                var titleText=Label(AtDetail?T("К сессиям","Sessions"):title,15,Ink,true);
+                var previous=ActionButton("",GoBack,Ink,_showSettings && streamView?T("Назад к потоку Relay","Back to Relay stream"):T("К сессиям","Sessions"));
+                previous.Padding=new Thickness(4,0,8,0);
+                previous.Content=Prefix(Glyph("back",Soft,17),AtDetail?(FrameworkElement)Prefix(Logo(title,21),titleText,8):titleText,8);
+                previous.HorizontalAlignment=HorizontalAlignment.Left;
+                heading=previous;
+                if(AtDetail && (GetStr(focused,"state","")!="ask" || GetDict(focused,"request")!=null))controls.Children.Add(LinkButton(focused,Layer,Ink));
+            }
+            headerAvatar=AvatarButton(true);
+            if(openToRight)heading=Prefix(headerAvatar,heading,6);else controls.Children.Add(headerAvatar);
+            headerRow=Line(heading,controls,45);
+            DockPanel.SetDock(headerRow,opensUp?Dock.Bottom:Dock.Top);
+            windowLayout.Children.Add(headerRow);
+        }
+        private Button LinkButton(Dictionary<string,object> item,Brush bg,Brush fg)
+        {
+            var app=GetStr(item,"client","");
+            var b=ActionButton("",delegate{JumpSession(item);},fg,T("Перейти в ","Switch to ")+app);
+            b.Background=bg;b.Content=Prefix(Glyph("jump",fg,14),Label(T("В ","Go to ")+app,12,fg,true),4);
+            b.Height=27;return b;
+        }
+        private void Build()
+        {
+            generation++;if(armed!="")feedback="";
+            if(thoughtPopup!=null)thoughtPopup.IsOpen=false;
+            thoughtPopup=null;thoughtInfo=null; relayFolds.Clear();
+            relayAnchors.Clear(); answerHeaders.Clear(); chatOrigins.Clear(); transcriptHasReply=transcriptHasThoughts=false;
+            armed="";held=false;bars=null;detail=null;search=null;miniKey="";shell.Clip=null;timers.Clear();cachedTiles.Clear();tileVersions.Clear();livePreviews.Clear();
+            var work=WorkArea();
+            var available=PanelWorkArea(work);
+            var anchor=EffectiveAnchor(work);
+            openToRight=_isExpanded && OpensToRight(available,anchor,PreferredWidth);
+            opensUp=_isExpanded && OpensUp(available,anchor);
+            narrowDisplay=available.Width<370;
+            body=Stack(false);headerRow=null;panelScroll=null;windowLayout=null;
+            if(_isExpanded) {
+                windowLayout=new DockPanel();
+                panelScroll=new ScrollViewer {Content=body, VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled, Focusable=false};
+                panelScroll.Resources.Add(typeof(ScrollBar),ScrollStyle()); shell.Child=windowLayout;
+            } else shell.Child=body;
+            ApplyWindowBounds(WorkArea());
+            if(quotaTip!=null)quotaTip.IsOpen=false;
+            if(!IsHome){cards=null;sessionScroll=null;meterLogo=null;queueBadge=null;queueCount=null;quotaBadge=null;quotaTip=null;quotaRows=null;}
+            if(_isExpanded){mini=null;miniAvatar=null;}
+            headerAvatar=null;headerAvatarKey="";
+            if(!AtDetail){chat=null;allowDecision=denyDecision=null;}
+            shell.Padding=IsHome?new Thickness(11,1,11,opensUp?0:10):_isExpanded?new Thickness(14,2,14,opensUp?0:10):new Thickness(10,0,6,0);
+            shell.Width=Math.Min(_win.MaxWidth,_isExpanded?PreferredWidth:240);
+            shell.CornerRadius=new CornerRadius(ShellRadius);
+            shell.Background=IsHome || !_isExpanded?Black:Surface;Glow(false);
+            if(!_isExpanded)Compact();
+            else {
+                Header();
+                if(_showSettings) SettingsPanel();
+                else if(streamView)Dashboard();
+                else if(focused!=null)SessionDetail();
+                else SessionPanel();
+                windowLayout.Children.Add(panelScroll);
+            }
+            message=Label("",12,Mint,true);message.Height=21;
+            if(_isExpanded)body.Children.Add(message);
+            Refresh();
+        }
+        private void Compact()
+        {
+            mini=Stack(true);mini.Height=39;mini.Cursor=Cursors.Hand;
+            body.Children.Add(mini);
+        }
+        private static readonly string[] CompactClients={"OpenCode","T3"};
+        private Dictionary<string,int> ClientSignals(List<Dictionary<string,object>> sessions)
+        {
+            var signals=new Dictionary<string,int>();
+            foreach(var item in sessions) {
+                string client=GetStr(item,"client",""), state=GetStr(item,"state","");
+                if(Array.IndexOf(CompactClients,client)<0 || (state!="ask" && hidden.Contains(Identity(item))))continue;
+                int level=state=="ask"?3:state=="running"?2:Unread(item)?1:0;
+                int pre;signals.TryGetValue(client,out pre);
+                if(level>pre)signals[client]=level;
+            }
+            return signals;
+        }
+        private int AvatarSignal(Dictionary<string,int> signals,bool unavailable)
+        {
+            int high=0;foreach(int level in signals.Values)high=Math.Max(high,level);
+            if(busy)high=Math.Max(high,2);
+            return high==3 || high==1?high:unavailable?-1:high;
+        }
+        private Brush SignalColor(int value)
+        {
+            return value==3?Amber:value==2?Blue:value==1?Green:value<0?Coral:Soft;
+        }
+        private string SignalText(int value)
+        {
+            return value==3?T("Нужно решение","Needs input"):value==2?T("В работе","Working"):
+                value==1?T("Есть непрочитанное","Unread activity"):value<0?T("Нет связи с MultiTool","MultiTool unavailable"):T("В ожидании","Idle");
+        }
+        private Button AvatarButton(bool expanded)
+        {
+            var button=ActionButton("",ToggleWidget,Soft);
+            button.Tag=expanded?"avatar/collapse":"avatar/expand";
+            button.Width=38;button.Height=37;button.Padding=new Thickness(0);
+            button.FocusVisualStyle=null;
+            button.Template=avatarTemplate??(avatarTemplate=CreateAvatarTemplate());
+            System.Windows.Automation.AutomationProperties.SetAutomationId(button,expanded?"relay-collapse":"relay-expand");
+            return button;
+        }
+        private ControlTemplate avatarTemplate;
+        private ControlTemplate CreateAvatarTemplate()
+        {
+            var surface=new FrameworkElementFactory(typeof(Border));
+            surface.Name="avatarSurface";surface.SetValue(Border.CornerRadiusProperty,new CornerRadius(10));
+            surface.SetValue(Border.BackgroundProperty,Clear);
+            var child=new FrameworkElementFactory(typeof(ContentPresenter));
+            child.SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Center);
+            child.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+            surface.AppendChild(child);
+            var template=new ControlTemplate(typeof(Button)){VisualTree=surface};
+            var hot=new Trigger{Property=UIElement.IsMouseOverProperty,Value=true};
+            hot.Setters.Add(new Setter(Border.BackgroundProperty,BrushFromHex("#15FFFFFF"),"avatarSurface"));
+            template.Triggers.Add(hot);
+            var focus=new Trigger{Property=UIElement.IsKeyboardFocusedProperty,Value=true};
+            focus.Setters.Add(new Setter(Border.BackgroundProperty,BrushFromHex("#27FFFFFF"),"avatarSurface"));
+            template.Triggers.Add(focus);
+            return template;
+        }
+        private FrameworkElement sharedAvatar;
+        private Button avatarOwner;
+        private string avatarLook="";
+        private void PaintAvatar(Button button,int value,bool expanded)
+        {
+            bool enabled=value>=0,attention=value==1 || value==3;
+            var tint=!enabled?Dim:attention?Amber:Green;
+            var title=(expanded?T("Свернуть · ","Collapse · "):T("Развернуть · ","Expand · "))+SignalText(value);
+            button.ToolTip=title+"\n"+T("Потяни, чтобы передвинуть виджет","Drag to move the widget");
+            System.Windows.Automation.AutomationProperties.SetName(button,title);
+            var look=companion+"|"+enabled+"|"+attention+"|"+Motion;
+            if(avatarLook!=look || sharedAvatar==null){
+                avatarLook=look;
+                sharedAvatar=companion?Beacon(enabled,attention):
+                    (FrameworkElement)new Ellipse{Width=12,Height=12,Fill=tint};
+            }
+            if(avatarOwner!=button && avatarOwner!=null)avatarOwner.Content=null;
+            avatarOwner=button;
+            if(!ReferenceEquals(button.Content,sharedAvatar))button.Content=sharedAvatar;
+        }
+        private void FadePanelIn()
+        {
+            if(!Motion || !_win.IsVisible || !_isExpanded)return;
+            // Animate content only: the mascot and its input target never scale or fade.
+            for(int k=0;k<body.Children.Count;k++){
+                body.Children[k].BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(.70,1,TimeSpan.FromMilliseconds(145)){
+                    EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut},FillBehavior=FillBehavior.Stop});
+            }
+        }
+        private void ResetStreamView()
+        {
+            focused=null; streamView=true; searching=false; sourceReturn=false;
+            page=1;filter="";savedOffset=0;
+            opened=null;tab=0;section=1;chooseAnswer=follow=true;
+            liveKey=readKey="";
+        }
+        private void ResetHomeView()
+        {
+            ResetStreamView();streamView=false;journalFromSettings=false;
+        }
+        private void OpenRelayJournal(bool fromSettings)
+        {
+            ResetStreamView();journalFromSettings=fromSettings;_showSettings=false;Build();
+        }
+        private void OpenCompact()
+        {
+            if(!_demoMode)nextSync=0;
+            ResetHomeView();
+            expandedAnchor=CaptureCompactAnchor();
+            _isExpanded=true;Build();FadePanelIn();
+        }
+        private void CompactStatus(Dictionary<string,int> signals,int value)
+        {
+            var key=value+"|"+companion;
+            foreach(var client in CompactClients){int level;if(signals.TryGetValue(client,out level))key+="|"+client+":"+level;}
+            if(key!=miniKey){
+                miniKey=key;mini.Children.Clear();
+                shell.BorderBrush=signals.Count==0?Clear:Edge;
+                shell.Background=signals.Count==0?Clear:Black;
+                foreach(var client in CompactClients){
+                    int level;if(!signals.TryGetValue(client,out level))continue;
+                    var badge=new Grid {Width=29,Height=29,Margin=new Thickness(0,0,2,0),VerticalAlignment=VerticalAlignment.Center,
+                        Tag="source/"+client,ToolTip=client+" · "+SignalText(level)};
+                    System.Windows.Automation.AutomationProperties.SetName(badge,client+" · "+SignalText(level));
+                    var image=Logo(client,22);image.HorizontalAlignment=HorizontalAlignment.Center;badge.Children.Add(image);
+                    var mark=new Ellipse{Width=9,Height=9,Stroke=Black,StrokeThickness=1.4,Fill=SignalColor(level),
+                        HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,1,1)};
+                    badge.Children.Add(mark);mini.Children.Add(badge);
+                }
+                miniAvatar=AvatarButton(false);PaintAvatar(miniAvatar,value,false);mini.Children.Add(miniAvatar);
+            }
+            mini.Measure(new Size(double.PositiveInfinity,mini.Height));
+            shell.Width=Math.Min(_win.MaxWidth,Math.Ceiling(mini.DesiredSize.Width)+20);
+            collapsedSize=new Size(shell.Width,mini.Height+2);
+        }
+        private const double SessionRail=8, SessionInset=4;
+        private ControlTemplate sessionViewportTemplate;
+        private ControlTemplate SessionViewportTemplate()
+        {
+            if(sessionViewportTemplate!=null)return sessionViewportTemplate;
+            var layout=new FrameworkElementFactory(typeof(DockPanel));
+            var scrollbar=new FrameworkElementFactory(typeof(ScrollBar),"PART_VerticalScrollBar");
+            scrollbar.SetValue(DockPanel.DockProperty,Dock.Right);
+            scrollbar.SetValue(FrameworkElement.WidthProperty,SessionRail);
+            scrollbar.SetValue(FrameworkElement.MinWidthProperty,0.0);
+            scrollbar.SetValue(FrameworkElement.MaxWidthProperty,SessionRail);
+            scrollbar.SetValue(ScrollBar.OrientationProperty,Orientation.Vertical);
+            scrollbar.SetValue(FrameworkElement.StyleProperty,ScrollStyle());
+            scrollbar.SetValue(ScrollBar.MaximumProperty,new TemplateBindingExtension(ScrollViewer.ScrollableHeightProperty));
+            scrollbar.SetValue(ScrollBar.ViewportSizeProperty,new TemplateBindingExtension(ScrollViewer.ViewportHeightProperty));
+            scrollbar.SetValue(ScrollBar.ValueProperty,new TemplateBindingExtension(ScrollViewer.VerticalOffsetProperty));
+            var view=new FrameworkElementFactory(typeof(ScrollContentPresenter),"PART_ScrollContentPresenter");
+            view.SetValue(ContentPresenter.ContentProperty,new TemplateBindingExtension(ContentControl.ContentProperty));
+            view.SetValue(ScrollContentPresenter.CanContentScrollProperty,false);
+            view.SetValue(UIElement.ClipToBoundsProperty,true);
+            layout.AppendChild(scrollbar);layout.AppendChild(view);
+            return sessionViewportTemplate=new ControlTemplate(typeof(ScrollViewer)){VisualTree=layout};
+        }
+        private void SessionPanel()
+        {
+            if(searching) {
+                search=Field(34);search.TextWrapping=TextWrapping.NoWrap;search.Text=filter;
+                System.Windows.Automation.AutomationProperties.SetName(search,T("Поиск по задаче, проекту или модели","Search tasks, projects or models"));
+                search.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;
+                var hint=Label(T("Поиск по задаче, проекту или модели","Search tasks, projects or models"),13,Quiet);
+                hint.Margin=new Thickness(9,0,0,0);hint.IsHitTestVisible=false;hint.Visibility=Visible(filter=="");
+                var input=new Grid();input.Children.Add(search);input.Children.Add(hint);
+                search.TextChanged+=delegate{filter=search.Text;hint.Visibility=Visible(filter=="");savedOffset=0;DrawCards(true);sessionScroll.ScrollToTop();};
+                search.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Enter && firstHit!=null){e.Handled=true;Inspect(firstHit);}};
+                body.Children.Add(Line(input,Icon("close",T("Закрыть поиск","Close search"),SearchMode),42));
+            }
+            cards=Stack(false);
+            // Keep card strokes inside the actual scroll viewport, including fractional DPI pixels.
+            cards.Margin=new Thickness(SessionInset,2,SessionInset,2);
+            sessionScroll=new ScrollViewer{Content=cards,MaxHeight=Fit(449,172),VerticalScrollBarVisibility=ScrollBarVisibility.Visible,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Margin=new Thickness(0,0,-SessionRail,7),
+                Template=SessionViewportTemplate()};
+            body.Children.Add(sessionScroll);
+            sessionState=Label("",12,Ink,true);
+            meterLogo=Stack(true);
+            quotaBadge=QuotaBadge();
+            queueCount=Label("",12,Dim,true);queueCount.MinWidth=10;
+            var queueIcon=Glyph("queue",Dim,16);
+            var queueTitle=Label(T("Очередь","Queue"),11,Dim);
+            queueTitle.Margin=new Thickness(4,0,4,0);
+            queueTitle.Visibility=Visible(!narrowDisplay);
+            queueBadge=Stack(true,queueIcon,queueTitle,queueCount);
+            queueBadge.VerticalAlignment=VerticalAlignment.Center;
+            queueBadge.Margin=new Thickness(0,0,9,0);
+            var line=Line(Prefix(meterLogo,sessionState,8),Stack(true,queueBadge,quotaBadge),35);
+            var foot=Box(line,BrushFromHex("#151619"),12,new Thickness(10,4,9,4));
+            foot.Margin=new Thickness(SessionInset,0,SessionInset,0);body.Children.Add(foot);
+            cardKey="";footKey="";DrawCards();
+            var scroll=sessionScroll;scroll.ScrollToVerticalOffset(savedOffset);
+            scroll.ScrollChanged+=delegate{if(scroll==sessionScroll && IsHome && scroll.IsLoaded)savedOffset=scroll.VerticalOffset;};
+            if(watch.ElapsedMilliseconds>=nextSync)Sync();
+        }
+        private string footKey="";
+        private Button quotaBadge;
+        private ToolTip quotaTip;
+        private StackPanel quotaRows;
+        private string quotaKey="";
+        private Dictionary<string,object> windowQuotas;
+        private bool quotaReading;
+        private long nextQuotaRead;
+        private static readonly string PrimaryQuota="deepseek-v4.1-flash";
+        private FrameworkElement MultiToolFooterLogo()
+        {
+            if(multiToolFooterMark==null)return Logo("multitool",25);
+            var icon=new Image{Source=multiToolFooterMark,Width=21,Height=12,Stretch=Stretch.Uniform,
+                HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,SnapsToDevicePixels=true};
+            RenderOptions.SetBitmapScalingMode(icon,BitmapScalingMode.HighQuality);
+            var plate=Box(icon,Black,7,new Thickness(0));plate.Width=25;plate.Height=25;
+            plate.VerticalAlignment=VerticalAlignment.Center;
+            AutomationProperties.SetName(plate,"MultiTool");
+            return plate;
+        }
+        private static double? QuotaValue(object raw)
+        {
+            // RangeValue is numeric; ValuePattern may use a localized decimal separator.
+            if(raw==null)return null;
+            string text=Convert.ToString(raw,CultureInfo.InvariantCulture);
+            double value;
+            return double.TryParse(text.Replace(',', '.'),NumberStyles.Float,CultureInfo.InvariantCulture,out value)
+                && !Double.IsNaN(value) && !Double.IsInfinity(value) && value>=0 && value<=100?(double?)value:null;
+        }
+        private static double? Percent(Dictionary<string,object> row)
+        {
+            object raw;
+            return row!=null && row.TryGetValue("remaining_pct",out raw)?QuotaValue(raw):null;
+        }
+        private static string QuotaModel(string id)
+        {
+            switch(id){
+             case "deepseek-v4.1-flash":return "DeepSeek V4.1 Flash";
+             case "deepseek-v4-flash":return "DeepSeek V4 Flash";
+             default:return id;
+            }
+        }
+        private Brush QuotaColor(double? pct)
+        {
+            return !pct.HasValue?Dim:pct.Value<=10?Rose:pct.Value<=25?Amber:Mint;
+        }
+        private string QuotaText(double? pct)
+        {
+            return pct.HasValue?Math.Round(pct.Value,MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)+"%":"—";
+        }
+        private FrameworkElement QuotaRing(double? pct,double size)
+        {
+            const double line=2;double r=size/2-2.5, center=size/2;
+            var canvas=new Canvas{Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false};
+            var circle=new Ellipse{Width=2*r,Height=2*r,Stroke=Edge,StrokeThickness=line};
+            Canvas.SetLeft(circle,center-r);Canvas.SetTop(circle,center-r);
+            canvas.Children.Add(circle);
+            if(!pct.HasValue || pct.Value<=0)return canvas;
+            Brush tint=QuotaColor(pct);
+            if(pct.Value>=100){circle.Stroke=tint;return canvas;}
+            var path=new PathFigure{StartPoint=new Point(center,center-r)};
+            double angle=pct.Value*Math.PI*2/100;
+            path.Segments.Add(new ArcSegment(new Point(center+r*Math.Sin(angle),center-r*Math.Cos(angle)),
+                new Size(r,r),0,pct.Value>50,SweepDirection.Clockwise,true));
+            var data=new PathGeometry();data.Figures.Add(path);
+            canvas.Children.Add(new System.Windows.Shapes.Path{Data=data,Stroke=tint,StrokeThickness=line,
+                StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round});
+            return canvas;
+        }
+        private Button QuotaBadge()
+        {
+            quotaRows=Stack(false);
+            quotaTip=new ToolTip{Content=quotaRows,Placement=PlacementMode.Top,Padding=new Thickness(11,8,11,9),
+                Background=Paper,Foreground=Ink,BorderBrush=Edge,BorderThickness=new Thickness(1),StaysOpen=true};
+            var b=ActionButton("",delegate {
+                if(quotaTip!=null){quotaTip.PlacementTarget=quotaBadge;quotaTip.IsOpen=!quotaTip.IsOpen;}
+            },Soft);
+            b.ToolTip=quotaTip; b.Padding=new Thickness(5,0,4,0);
+            ToolTipService.SetInitialShowDelay(b,200);
+            ToolTipService.SetShowDuration(b,15000);
+            quotaKey="";
+            return b;
+        }
+        private static string NativeQuotaId(string name)
+        {
+            switch((name??"").Trim().ToLowerInvariant()){
+             case "deepseek flash 4.1":case "deepseek v4.1 flash":return "deepseek-v4.1-flash";
+             case "deepseek flash 4":case "deepseek v4 flash":return "deepseek-v4-flash";
+             default:return "";
+            }
+        }
+        private static Dictionary<string,object> ReadWindowQuotas()
+        {
+            var rows=new List<Dictionary<string,object>>();
+            // Use the Windows accessibility values of the app's visible quota dialog only.
+            // No keys, chat content, network requests, or automatic interaction with the app.
+            foreach(var process in Process.GetProcessesByName("MultiTool")){
+                using(process){
+                    try{
+                        if(process.MainWindowHandle==IntPtr.Zero)continue;
+                        var app=AutomationElement.FromHandle(process.MainWindowHandle);
+                        if(app==null || app.Current.IsOffscreen)continue;
+                        var scope=new OrCondition(
+                            new PropertyCondition(AutomationElement.NameProperty,"Дневные лимиты"),
+                            new PropertyCondition(AutomationElement.NameProperty,"Daily limits"));
+                        var dialogs=app.FindAll(TreeScope.Descendants,new AndCondition(scope,
+                            new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Window)));
+                        foreach(AutomationElement dialog in dialogs){
+                            if(dialog.Current.IsOffscreen)continue;
+                            var bars=dialog.FindAll(TreeScope.Descendants,
+                                new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ProgressBar));
+                            foreach(AutomationElement bar in bars){
+                                if(bar.Current.IsOffscreen)continue;
+                                var id=NativeQuotaId(bar.Current.Name);
+                                if(id=="" || rows.Exists(x=>GetStr(x,"id","")==id))continue;
+                                object raw;double pct;
+                                if(bar.TryGetCurrentPattern(RangeValuePattern.Pattern,out raw)){
+                                    var range=((RangeValuePattern)raw).Current;
+                                    if(range.Maximum!=100 || range.Minimum!=0)continue;
+                                    pct=range.Value;
+                                } else if(bar.TryGetCurrentPattern(ValuePattern.Pattern,out raw)){
+                                    var parsed=QuotaValue(((ValuePattern)raw).Current.Value);
+                                    if(!parsed.HasValue)continue;
+                                    pct=parsed.Value;
+                                } else continue;
+                                if(Double.IsNaN(pct) || Double.IsInfinity(pct) || pct<0 || pct>100)continue;
+                                rows.Add(new Dictionary<string,object>{{"id",id},{"remaining_pct",pct}});
+                            }
+                        }
+                    }catch(ElementNotAvailableException){}catch(InvalidOperationException){}catch(System.Runtime.InteropServices.COMException){}
+                }
+            }
+            return rows.Count==0?null:new Dictionary<string,object>{{"observed_ms",NowMs},{"items",rows.ToArray()}};
+        }
+        private void ReadQuotasIfDue()
+        {
+            if(_demoMode || !_win.IsVisible || !IsHome || quotaReading || watch.ElapsedMilliseconds<nextQuotaRead)return;
+            quotaReading=true;
+            ThreadPool.QueueUserWorkItem(delegate{
+                Dictionary<string,object> data=null;
+                try{data=ReadWindowQuotas();}catch{}
+                if(_closing)return;
+                _win.Dispatcher.BeginInvoke(new Action(delegate{
+                    quotaReading=false;nextQuotaRead=watch.ElapsedMilliseconds+1000;
+                    windowQuotas=data;
+                    if(IsHome)DrawQuotas(snap);
+                }));
+            });
+        }
+        private void DrawQuotas(Dictionary<string,object> snapshot)
+        {
+            if(quotaBadge==null || quotaRows==null)return;
+            var data=windowQuotas;
+            long ms=0;
+            long.TryParse(GetStr(data,"observed_ms","0"),out ms);
+            long age=NowMs-ms;
+            bool expired=ms<=0 || age>4000 || age< -1000;
+            var rows=GetList(data,"items").FindAll(x=>{
+                var id=GetStr(x,"id","");
+                return id==PrimaryQuota || id=="deepseek-v4-flash";
+            });
+            // Stable order: the 4.1 ring first, the 4.0 allowance second.
+            rows.Sort((left,right)=>String.CompareOrdinal(GetStr(right,"id",""),GetStr(left,"id","")));
+            var selectedQuota=rows.Find(x=>GetStr(x,"id","")==PrimaryQuota);
+            double? pct=expired?null:Percent(selectedQuota);
+            var key=new StringBuilder(expired?"missing":"live");
+            foreach(var item in rows)
+                key.Append('|').Append(GetStr(item,"id","")).Append(':').Append(QuotaText(Percent(item)));
+            if(quotaKey==key.ToString())return;
+            quotaKey=key.ToString();
+            var text=Label("4.1  "+QuotaText(pct),12,QuotaColor(pct),true);text.Margin=new Thickness(0,0,4,0);
+            quotaBadge.Content=Stack(true,text,QuotaRing(pct,23));
+            AutomationProperties.SetName(quotaBadge,"DeepSeek V4.1 Flash · "+QuotaText(pct)+" · "+T("Лимиты MultiTool","MultiTool limits"));
+            quotaRows.Children.Clear();
+            var title=Label(T("Остаток лимита MultiTool","MultiTool quota remaining"),13,Ink,true);
+            title.Margin=new Thickness(0,0,0,5);quotaRows.Children.Add(title);
+            if(expired || rows.Count==0){
+                quotaRows.Children.Add(Paragraph(T("Откройте «Лимиты и рефералка» в MultiTool, чтобы обновить значения.",
+                    "Open Limits in MultiTool to refresh the values."),12,Soft));quotaRows.MaxWidth=245;
+                return;
+            }
+            foreach(var item in rows){
+                var n=GetStr(item,"id","");if(n=="")continue;
+                var value=Percent(item);
+                var nameText=Label(QuotaModel(n),12,n==PrimaryQuota?Ink:Soft,n==PrimaryQuota);
+                nameText.Margin=new Thickness(0,0,13,0);
+                var percent=Label(QuotaText(value),12,QuotaColor(value),true);
+                percent.Margin=new Thickness(0,0,5,0);
+                quotaRows.Children.Add(Line(nameText,Stack(true,percent,QuotaRing(value,17)),24));
+            }
+            quotaRows.MinWidth=215;quotaRows.MaxWidth=245;
+        }
+        private void Footer(string state,Brush tint,string name,string timer,int queued)
+        {
+            if(footKey!="multitool") {
+                footKey="multitool";meterLogo.Children.Clear();meterLogo.Children.Add(MultiToolFooterLogo());
+            }
+            if(sessionState.Text!="MultiTool   ·   "+state || sessionState.Inlines.Count!=2 ||
+                !Object.ReferenceEquals(sessionState.Inlines.LastInline.Foreground,tint)){
+                sessionState.Inlines.Clear();
+                sessionState.Inlines.Add(new Run("MultiTool"){Foreground=Brushes.White});
+                sessionState.Inlines.Add(new Run("   ·   "+state){Foreground=tint});
+            }
+            DrawQuotas(snap);ReadQuotasIfDue();
+            bool unknown=connectionLost || snap==null;
+            queueCount.Text=unknown?"—":queued.ToString(CultureInfo.InvariantCulture);
+            queueCount.Foreground=!unknown && queued>0?Amber:Dim;
+            string hint=unknown?T("Очередь недоступна","Queue unavailable"):T("В очереди: ","Queued: ")+queueCount.Text;
+            queueBadge.ToolTip=hint;
+            AutomationProperties.SetName(queueCount,hint);
+        }
+
+
+
+        private readonly HashSet<string> previousRequests=new HashSet<string>();
+        private Dictionary<string,object> firstHit;
+        private string ModelName(Dictionary<string,object> item)
+        {
+            string variant=GetStr(item,"variant","");
+            string title=ShortModel(GetStr(item,"model",""));
+            return (title=="Model"?T("Модель не указана","Unknown model"):title)+(variant==""?"":" · "+variant);
+        }
+        private string Duration(long ms)
+        {
+            long sec=Math.Max(0,ms/1000);
+            return sec>=3600?(sec/3600)+":"+(sec%3600/60).ToString("00")+":"+(sec%60).ToString("00"):
+                (sec/60)+":"+(sec%60).ToString("00");
+        }
+        private void UpdateTimers()
+        {
+            foreach(var pair in timers)pair.Key.Text=Duration(NowMs-pair.Value);
+        }
+        private void SetTab(Button b,int index,string label,int count)
+        {
+            string key=label+" "+count+" "+page;
+            if(key.Equals(b.Tag))return;
+            b.Tag=key;
+            ((StateButton)b).UpdateActive(page==index);
+            b.Background=page==index?BrushFromHex("#292A2F"):Clear;
+            b.Foreground=page==index?Ink:Dim;
+            b.Content=Stack(true,Label(label,12,b.Foreground,true),Label("  "+count,12,index==1 && count>0?Amber:b.Foreground,true));
+            if(index==2)b.Content=Prefix(Glyph("hide",page==2?Ink:Dim,15),Label(count.ToString(),12,Dim,true),4);
+            b.Padding=new Thickness(5,0,5,0);
+            System.Windows.Automation.AutomationProperties.SetName(b,label+" "+count);
+        }
+        private Button ControlOn(string symbol,string name,Brush tint,Action click)
+        {
+            var b=Icon(symbol,name,click);b.Content=Glyph(symbol,tint,16);b.Width=25;b.Height=24;return b;
+        }
+        private Grid Clickable(Dictionary<string,object> item,FrameworkElement content,Brush color,string label)
+        {
+            var button=ActionButton("",delegate{Inspect(item);},Ink,label+" "+TitleOf(item));
+            button.Template=cardStyle ?? (cardStyle=CreateButtonTemplate(16));
+            button.Height=double.NaN;button.Padding=new Thickness(0);button.Tag=Identity(item);
+            button.VerticalAlignment=VerticalAlignment.Stretch;
+            var card=Box(content,color,16,new Thickness(14,11,14,11));
+            card.BorderThickness=new Thickness(1);card.BorderBrush=color==Tile?Edge:Clear;
+            card.IsHitTestVisible=false;
+            var g=new Grid{Cursor=Cursors.Hand};g.Children.Add(card);g.Children.Add(button);
+            return g;
+        }
+        private void FloatAction(Grid g,Button b,int right,int top)
+        {
+            b.HorizontalAlignment=HorizontalAlignment.Right;b.VerticalAlignment=VerticalAlignment.Top;
+            b.Margin=new Thickness(0,top,right,0);g.Children.Add(b);
+        }
+        private Grid ReviewCard(Dictionary<string,object> item)
+        {
+            string source=GetStr(item,"client",""),kind=GetStr(item,"kind","");
+            bool question=kind=="question"||kind=="user-input";
+            Brush bg=question?Violet:Amber;
+            var req=GetDict(item,"request");
+            var res=req!=null && req.ContainsKey("resources")?req["resources"] as IList:null;
+            var label=Label(TitleOf(item),16,Black,true);
+            var info=Label(Project(item)+"   /   "+ModelName(item),12,BrushFromHex("#30200F"),true);
+            var cap=Box(Label(T("Нужен ответ","Needs input"),12,Black,true),BrushFromHex("#18000000"),14,new Thickness(10,4,10,4));
+            cap.VerticalAlignment=VerticalAlignment.Center;cap.Margin=new Thickness(6,0,0,0);
+            var head=Line(Prefix(Logo(source,24),Stack(false,label,info),9),cap,40);
+            var panel=Stack(false,head);
+            if(res!=null && res.Count>0) {
+                var cmd=Label(Convert.ToString(res[0]).Replace("\r"," ").Replace("\n"," ")+(res.Count>1?"  +"+(res.Count-1):""),13,Ink);
+                cmd.FontFamily=Mono;
+                var strip=Box(Prefix(Glyph("terminal",bg,16),cmd,8),BrushFromHex("#251E14"),9,new Thickness(10,7,10,7));
+                strip.Margin=new Thickness(0,8,0,6);panel.Children.Add(strip);
+            } else {
+                var hint=Label(ActionName(item)+"  ·  "+(req==null?T("Ответьте в ","Respond in ")+source:T("Откройте подробности","View details")),13,Black,true);
+                hint.Height=41;panel.Children.Add(hint);
+            }
+            var bar=Line(Label("",12,Black),Label(Age(Stamp(item)),12,Black),31);
+            panel.Children.Add(bar);
+            var root=Clickable(item,panel,bg,ActionName(item));
+            var inspect=Primary(T("Проверить","Review"),delegate{Inspect(item);});
+            inspect.Content=Prefix(Glyph("next",Ink,14),Label(T("Проверить","Review"),12,Ink,true),5);
+            inspect.Background=Black;inspect.Height=27;
+            var link=LinkButton(item,BrushFromHex("#18000000"),Black);
+            link.Margin=new Thickness(7,0,0,0);
+            var buttons=Stack(true,inspect,link);
+            if(req==null) {
+                buttons.Children.Remove(inspect);link.Margin=new Thickness(0);
+                link.Content=Prefix(Glyph("jump",Ink,14),Label(T("Открыть ","Go to ")+source,12,Ink,true),5);
+                link.Background=Black;
+            }
+            buttons.HorizontalAlignment=HorizontalAlignment.Left;buttons.VerticalAlignment=VerticalAlignment.Bottom;
+            buttons.Margin=new Thickness(14,0,0,14);root.Children.Add(buttons);
+            return root;
+        }
+        private Grid TileFor(Dictionary<string,object> item,HashSet<string> used)
+        {
+            string id=Identity(item), state=GetStr(item,"state","");
+            used.Add(id);
+            string version=state+"|"+TitleOf(item)+"|"+Unread(item)+"|"+Project(item)+"|"+ModelName(item)+"|"+
+                (state=="running"?Stamp(item,"started"):Stamp(item))+"|"+Age(Stamp(item))+"|"+GetStr(item,"files","");
+            Grid tile;
+            if(cachedTiles.TryGetValue(id,out tile) && tileVersions[id]==version) {
+                var parent=tile.Parent as Panel;
+                if(parent!=null)parent.Children.Remove(tile);
+                var frame=tile.Parent as Border;
+                if(frame!=null)frame.Child=null;
+                return tile;
+            }
+            livePreviews.Remove(id);
+            tileVersions[id]=version;
+            tile=StatusCard(item);cachedTiles[id]=tile;
+            return tile;
+        }
+        private string Preview(Dictionary<string,object> item)
+        {
+            string text=GetStr(item,"preview",""),state=GetStr(item,"state","");
+            if(text=="")text=GetStr(item,"branch","");
+            if(text!="")return text;
+            return state=="running"?T("Обработка запроса…","Processing request…"):state=="failed"?
+                T("Открыть подробности","View details"):T("Открыть результат","View result");
+        }
+        private Grid StatusCard(Dictionary<string,object> item)
+        {
+            string state=GetStr(item,"state",""),source=GetStr(item,"client",""),modelId=GetStr(item,"model","");
+            bool run=state=="running",fail=state=="failed",highlight=Unread(item) && !run;
+            Brush fg=highlight?Black:Ink, bg=highlight?(fail?Rose:Green):Tile;
+            Brush muted=highlight?BrushFromHex("#13352E"):Dim, accent=highlight?Black:run?Blue:fail?Rose:Green;
+            string label=run?T("В работе","Working"):fail?T("Ошибка","Failed"):T("Готово","Done");
+            var projectLabel=Label(Project(item),12,muted,true);projectLabel.MaxWidth=130;
+            projectLabel.Margin=new Thickness(3,0,24,0);
+            var heading=Line(Prefix(Logo(source,20),Label(label,13,accent,true),7),projectLabel,24);
+            FrameworkElement mark;
+            TextBlock aux;
+            if(run) {
+                long start=Stamp(item,"started");
+                var elapsedText=Label(start>0?Duration(NowMs-start):"•••",27,Ink,true);
+                if(start>0)timers[elapsedText]=start;
+                mark=Line(elapsedText,Orbit(33,Blue),48);
+            } else {
+                string detail=Age(Stamp(item));
+                if(GetInt(item,"files",0)>0) {
+                    detail=T("Файлов ","Files ")+GetInt(item,"files",0);
+                    if(item.ContainsKey("additions") && item.ContainsKey("deletions"))
+                        detail="+"+GetInt(item,"additions",0)+"   −"+GetInt(item,"deletions",0)+"     "+detail;
+                } else if(Stamp(item,"started")>0 && Stamp(item,"ended")>Stamp(item,"started"))
+                    detail=Duration(Stamp(item,"ended")-Stamp(item,"started"))+"   ·   "+detail;
+                aux=Label(detail,12,muted,true);aux.TextAlignment=TextAlignment.Right;
+                mark=Line(Prefix(Seal(fail,highlight?Black:accent,highlight?bg:Black),aux,8),Label("",11,muted),48);
+            }
+            var title=Label(TitleOf(item),15,fg,true);title.Height=24;
+            var desc=Paragraph(Preview(item),13,run?Blue:highlight?Black:Dim);desc.Height=38;desc.LineHeight=18;
+            livePreviews[Identity(item)]=desc;
+            desc.VerticalAlignment=VerticalAlignment.Top;
+            var modelLine=Prefix(Logo(modelId,15,true),Label(ModelName(item),12,muted,true),6);
+            var detailLine=Line(modelLine,Label("",12,fg),27);detailLine.Margin=new Thickness(0,4,highlight?52:26,0);
+            var root=Clickable(item,Stack(false,heading,mark,title,desc,detailLine),bg,label);
+            var hide=ControlOn("hide",T("Скрыть сессию","Hide session"),muted,delegate{HideRow(item);});
+            FloatAction(root,hide,6,11);
+            var action=highlight?ControlOn("read",T("Отметить просмотренной","Mark read"),fg,delegate{ReadOne(item);SavePrefs();DrawCards(true);}):
+                ControlOn("jump",T("Перейти в ","Jump to ")+source,muted,delegate{JumpSession(item);});
+            FloatAction(root,action,9,152);
+            if(highlight)FloatAction(root,ControlOn("jump",T("Открыть диалог","Open session"),fg,delegate{JumpSession(item);}),36,152);
+            return root;
+        }
+        private Button SessionShortcut(Dictionary<string,object> item)
+        {
+            var button=ControlOn("jump",T("Открыть диалог в ","Open session in ")+GetStr(item,"client","")+" · "+TitleOf(item),
+                Dim,delegate{JumpSession(item);});
+            button.Tag="jump/"+Identity(item);
+            return button;
+        }
+        private FrameworkElement ResultNotice(Dictionary<string,object> item)
+        {
+            string source=GetStr(item,"client","");
+            bool failed=GetStr(item,"state","")=="failed";
+            string state=failed?T("Ошибка","Failed"):T("Готово","Done");
+            var green=BrushFromHex("#00D972");
+            var background=failed?BrushFromHex("#321E25"):green;
+            var primary=failed?Ink:BrushFromHex("#031B11");
+            var secondary=failed?Soft:BrushFromHex("#104330");
+            var indicator=failed?Rose:green;
+            var disc=failed?BrushFromHex("#542A36"):BrushFromHex("#062B1B");
+
+            var provider=Prefix(Logo(source,15),Label(state,12,failed?Rose:primary,true),6);
+            var age=Label(Age(ResultStamp(item)),11,secondary,true);
+            var top=Line(provider,age,22);
+
+            int files=GetInt(item,"files",0), added=GetInt(item,"additions",0), removed=GetInt(item,"deletions",0);
+            var numbers=Label(files>0?
+                "+"+added+"  −"+removed+"  ·  "+files+T(" файл."," files"):"",11,secondary,true);
+            var badge=Box(Glyph(failed?"attention":"ok",indicator,20),disc,19,new Thickness(8));
+            badge.Width=36;badge.Height=36;badge.HorizontalAlignment=HorizontalAlignment.Left;
+            var summary=Line(badge,numbers,43);
+
+            var title=Label(TitleOf(item),14,primary,true);title.MinHeight=21;
+            var intro=GetStr(item,"preview","").Trim();
+            var bodyText=Stack(false,title);
+            if(intro!=""){
+                var preview=Paragraph(intro,12,secondary);
+                preview.LineHeight=15;
+                preview.MaxHeight=31;preview.ClipToBounds=true;
+                preview.Margin=new Thickness(0,2,0,0);
+                bodyText.Children.Add(preview);
+            }
+            var inspect=ActionButton("",delegate{Inspect(item);},primary,state+" · "+TitleOf(item));
+            inspect.FontSize=13;inspect.Height=Double.NaN;inspect.Padding=new Thickness(0,2,0,2);
+            inspect.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            inspect.Content=bodyText;
+
+            string project=Project(item),model=GetStr(item,"model","")==""?"":ModelName(item);
+            var meta=Label(project+(model==""?"":" · "+model),11,secondary);
+            meta.ToolTip=meta.Text;
+            var open=ControlOn("jump",T("Открыть в ","Open in ")+source,primary,delegate{JumpSession(item);});
+            var mark=ActionButton("",delegate{ReadOne(item);SavePrefs();DrawCards(true);},primary,T("Отметить прочитанным","Mark as read"));
+            mark.Content=Prefix(Glyph("ok",primary,13),Label(T("Прочитано","Mark read"),11,primary,true),4);
+            mark.Tag="result-read/"+Identity(item);
+            mark.Padding=new Thickness(5,0,4,0);mark.Height=25;
+            var footer=Line(meta,Stack(true,open,mark),29);
+            footer.Margin=new Thickness(0,5,0,0);
+
+            var hide=new MenuItem{Header=T("Скрыть сессию","Hide session")};
+            hide.Click+=delegate{HideRow(item);};
+            var context=new ContextMenu{Background=Layer,Foreground=Ink};
+            context.Items.Add(hide);
+            var layout=Stack(false,top,summary,inspect,footer);
+
+            var panel=Box(layout,background,13,new Thickness(10,7,10,6));
+            panel.ContextMenu=context;
+            panel.Margin=new Thickness(1,6,1,0);
+            panel.Tag=failed?"relay-result/failed":"relay-result/done";
+            return panel;
+        }
+        private FrameworkElement HistoryRow(Dictionary<string,object> item)
+        {
+            if(page==1 && IsResult(item) && Unread(item) && !hidden.Contains(Identity(item)))return ResultNotice(item);
+            string source=GetStr(item,"client",""),state=GetStr(item,"state","");
+            bool restore=hidden.Contains(Identity(item));
+            var row=ActionButton(TitleOf(item),delegate{Inspect(item);},Ink);
+            row.Padding=new Thickness(8,0,6,0);row.Height=46;row.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            var title=Label(TitleOf(item),13,Ink,true);
+            var secondary=Label(Project(item),12,Dim);
+            var statusText=Label(state=="failed"?T("Ошибка","Failed"):Age(Stamp(item)),12,state=="failed"?Rose:Dim);
+            statusText.Margin=new Thickness(8,0,0,0);
+            row.Content=Line(Prefix(Logo(source,20),Stack(false,title,secondary),10),statusText,41);
+            var toggle=ControlOn(restore?"restore":"hide",restore?T("Вернуть","Restore"):T("Скрыть","Hide"),Dim,delegate{HideRow(item);});
+            if(state=="ask" && !restore)toggle.Visibility=Visibility.Collapsed;
+            return Line(row,Stack(true,SessionShortcut(item),toggle),47);
+        }
+        private void AddRow(FrameworkElement content,bool animate)
+        {
+            var wrap=Box(content,Clear,0,new Thickness(0));wrap.Margin=new Thickness(0,0,0,8);
+            cards.Children.Add(wrap);
+            if(animate && cards.Children.Count<=5)Enter(wrap,18*(cards.Children.Count-1),0,0);
+        }
+        private bool homeBusy,homeOffline;
+        private void DrawCards(bool animate=false)
+        {
+            homeBusy=busy;homeOffline=connectionLost;
+            var items=GetList(board,"sessions");
+            var key=new StringBuilder(filter+"|"+page+":"+syncFailed+":"+(board==null)+":"+DateTime.Now.Minute+":"+busy+":"+connectionLost);
+            var issues=board!=null && board.ContainsKey("issues")?board["issues"] as IList:null;
+            var warnings=board!=null && board.ContainsKey("warnings")?board["warnings"] as IList:null;
+            if(issues!=null)foreach(var x in issues)key.Append(x);
+            if(warnings!=null)foreach(var x in warnings)key.Append(x);
+            var asks=new List<Dictionary<string,object>>();
+            var tiles=new List<Dictionary<string,object>>();
+            var past=new List<Dictionary<string,object>>();
+            int total=0,news=0,mutedCount=0,canRead=0;
+            firstHit=null;
+            foreach(var item in items) {
+                bool muted=hidden.Contains(Identity(item)),unread=Unread(item);
+                string state=GetStr(item,"state","");
+                bool active=state=="running" || state=="ask";
+                bool inNews=active || unread;
+                if(muted)mutedCount++;
+                else {
+                    if(!active)total++;
+                    if(inNews)news++;
+                    if(unread && state!="ask")canRead++;
+                }
+                bool searchAll=searching && filter.Trim()!="";
+                if(page==2?!muted:muted || !searchAll && (page==1?!inNews:active))continue;
+                if(filter=="@OpenCode" || filter=="@T3"){
+                    if(filter!="@"+GetStr(item,"client",""))continue;
+                } else if((TitleOf(item)+" "+GetStr(item,"path","")+" "+GetStr(item,"client","")+" "+GetStr(item,"model","")).IndexOf(filter.Trim(),StringComparison.OrdinalIgnoreCase)<0)continue;
+                TextBlock desc;
+                if(livePreviews.TryGetValue(Identity(item),out desc) && desc.Text!=Preview(item))desc.Text=Preview(item);
+                key.Append(Identity(item)+(state=="running"?Stamp(item,"started"):Stamp(item))+state+unread+TitleOf(item)+
+                    Project(item)+ModelName(item)+GetStr(item,"files","")+GetStr(GetDict(item,"request"),"id",""));
+                // A finished notification may receive its preview or diff after the final timestamp.
+                if(page==1 && unread && IsResult(item)){
+                    var intro=GetStr(item,"preview","").Trim();
+                    key.Append('|').Append(ResultStamp(item)).Append('|').Append(intro.Length).Append(':').Append(intro);
+                    if(GetInt(item,"files",0)>0)key.Append('|').Append(GetInt(item,"additions",0)).Append('|').Append(GetInt(item,"deletions",0));
+                }
+                if(page==1 && !muted && state=="ask")asks.Add(item);
+                else if(page==1 && !muted && state=="running")tiles.Add(item);
+                else past.Add(item);
+            }
+            past.Sort(delegate(Dictionary<string,object> left,Dictionary<string,object> right){
+                int byTime=Stamp(right).CompareTo(Stamp(left));
+                return byTime==0?String.CompareOrdinal(Identity(left),Identity(right)):byTime;
+            });
+            // Enter follows the visual order, not the incoming order of the session snapshot.
+            firstHit=asks.Count>0?asks[0]:tiles.Count>0?tiles[0]:past.Count>0?past[0]:null;
+            SetTab(allTab,0,T("История","History"),total);SetTab(newsTab,1,T("Новые","New"),news);
+            SetTab(hiddenTab,2,T("Скрытые","Hidden"),mutedCount);
+            hiddenTab.Visibility=Visible(mutedCount>0 || page==2);
+            clearButton.Visibility=Visible(canRead>0 && page==1 && filter.Trim()=="" && (!narrowDisplay || mutedCount==0));
+            if(cardKey==key.ToString() && !animate)return;
+            bool first=cardKey=="";
+            bool atTop=sessionScroll.VerticalOffset<2;
+            var used=new HashSet<string>();
+            cardKey=key.ToString();cards.Children.Clear();
+            if(syncFailed || (issues!=null && issues.Count>0) || (warnings!=null && warnings.Count>0)) {
+                string text=syncFailed?T("Не удалось обновить список","Update failed"):
+                    issues!=null && issues.Count>0?T("Недоступно · ","Unavailable · ")+String.Join(", ",Array.ConvertAll((object[])board["issues"],x=>x.ToString())):
+                    T("Часть статусов недоступна","Some statuses unavailable");
+                cards.Children.Add(Line(Label(text,12,Amber),Icon("sync",T("Повторить","Retry"),Sync),32));
+            }
+            bool motion=animate || first;
+            foreach(var item in asks)AddRow(ReviewCard(item),motion || atTop && !previousRequests.Contains(Identity(item)));
+            previousRequests.Clear();
+            foreach(var item in asks)previousRequests.Add(Identity(item));
+            foreach(var tile in tiles)AddRow(TileFor(tile,used),motion);
+            foreach(string id in new List<string>(cachedTiles.Keys))if(!used.Contains(id)){
+                cachedTiles.Remove(id);tileVersions.Remove(id);livePreviews.Remove(id);
+            }
+            foreach(var clockText in new List<TextBlock>(timers.Keys))
+                if(!cards.IsAncestorOf(clockText))timers.Remove(clockText);
+            if(past.Count>0) {
+                var older=Stack(false);
+                if(page!=0 || searching){
+                    var sectionTitle=Label(page==2?T("Скрытые сессии","Hidden sessions"):
+                        searching?T("Результаты поиска","Search results"):T("Новые результаты","New results"),12,Dim,true);
+                    sectionTitle.Margin=new Thickness(9,3,0,3);older.Children.Add(sectionTitle);
+                }
+                foreach(var item in past)older.Children.Add(HistoryRow(item));
+                if(page==1 && !searching)older.Margin=new Thickness(0,0,0,2);
+                AddRow(page==1 && !searching?(FrameworkElement)older:
+                    Box(older,BrushFromHex("#141518"),13,new Thickness(4,6,6,6)),motion);
+            }
+            if(firstHit==null){
+                bool noData=board==null || syncFailed || issues!=null && issues.Count>0 || warnings!=null && warnings.Count>0;
+                if(page==1 && filter.Trim()=="" && !noData && !busy && !connectionLost){
+                    var emptyIcon=new Viewbox{Width=47,Height=47,Child=Beacon(false,false),Opacity=.56,
+                        HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,0,0,9),IsHitTestVisible=false};
+                    var quiet=Paragraph(T("Нет активных задач и новых уведомлений","No active tasks or new notifications"),13,Dim);quiet.FontWeight=FontWeights.SemiBold;
+                    quiet.TextAlignment=TextAlignment.Center;quiet.HorizontalAlignment=HorizontalAlignment.Center;
+                    var empty=Stack(false,emptyIcon,quiet);
+                    empty.Tag="relay-empty-new";empty.Margin=new Thickness(12,14,12,15);
+                    cards.Children.Add(empty);
+                } else {
+                    string label=noData?(board==null && !syncFailed?T("Подключаюсь…","Connecting…"):T("Не удалось проверить сессии","Could not verify sessions")):
+                        filter.Trim()!=""?T("Совпадений нет","No matches"):page==1 && connectionLost?T("Нет связи с Relay","Relay is offline"):
+                        page==1 && busy?T("Relay обрабатывает запрос без открытой сессии","Relay is processing a request without a listed session"):
+                        T("Пока нет сессий","No sessions yet");
+                    var center=Paragraph(label,14,Dim);
+                    center.FontWeight=FontWeights.SemiBold;center.TextAlignment=TextAlignment.Center;center.HorizontalAlignment=HorizontalAlignment.Center;
+                    center.Margin=new Thickness(0,27,0,25);cards.Children.Add(center);
+                }
+            }
+        }
+
+
+        private void SettingsPanel()
+        {
+            body.Children.Add(Line(Label(T("Поверх других окон","Always on top"),14,Ink),Switch(_isPinned,TogglePin,T("Поверх других окон","Always on top")),48));
+            body.Children.Add(Line(Label(T("Уведомлять о задачах дольше 20 с","Notify for requests over 20s"),14,Ink),
+                Switch(_notifyEnabled,delegate{_notifyEnabled=!_notifyEnabled;SavePrefs();Build();},T("Уведомления о длинных задачах","Long request notifications")),40));
+            body.Children.Add(Line(Label(T("Анимации виджета","Widget animations"),14,Ink),
+                Switch(Motion,delegate{motionPreference=!Motion;SavePrefs();Build();},T("Анимации виджета","Widget animations")),40));
+            body.Children.Add(Line(Label(T("Персонаж на панели","Show companion"),14,Ink),
+                Switch(companion,delegate{companion=!companion;SavePrefs();Build();},T("Персонаж на панели","Show companion")),40));
+            body.Children.Add(Line(Label(T("Язык интерфейса","Language"),14,Ink),ActionButton(_lang=="ru"?"Русский  /  EN":"English  /  RU",delegate{
+                _lang=_lang=="ru"?"en":"ru";SavePrefs();
+                if(_trayIcon!=null){DisposeTray();SetupTray();UpdateTrayVisibility();}Build();
+            },Ink),44));
+            var dock=Stack(true);
+            foreach(string value in new string[]{"top","top-right","right"}) {
+                string pos=value;
+                var b=ActionButton(pos=="top"?T("Сверху","Top"):pos=="right"?T("Справа","Right"):T("В углу","Corner"),delegate{
+                    _dock=pos;_hasCustomPos=false;expandedAnchor=null;SavePrefs();Build();},Soft);
+                if(!_hasCustomPos && pos==_dock){b.Background=Layer;b.Foreground=Ink;}
+                dock.Children.Add(b);
+            }
+            body.Children.Add(Line(Label(T("Положение","Position"),14,Ink),dock,43));
+            body.Children.Add(Rule());
+            body.Children.Add(Line(Label(T("Тайм-аут без активности","Idle timeout"),14,Ink,true),Label("",12,Soft),38));
+            times=new Button[4];int k=0;var opts=new WrapPanel();
+            foreach(int n in new int[]{60,180,300,600}) {
+                int sec=n;var b=ActionButton(n/60+T(" мин"," min"),delegate{Post("/config","idle_timeout",sec);},Soft);
+                b.Width=narrowDisplay?62:87;times[k++]=b;opts.Children.Add(b);
+            }
+            body.Children.Add(opts);
+            info=Paragraph("",12,Soft);info.Height=62;body.Children.Add(info);
+            body.Children.Add(Rule());
+            var journal=ActionButton(T("Журнал Relay","Relay log"),delegate{OpenRelayJournal(true);},Ink);
+            journal.Content=Prefix(Glyph("stream",Soft,16),Label(T("Журнал Relay","Relay log"),13,Ink,true),6);
+            body.Children.Add(Line(journal,Label("Ctrl + L",12,Soft),40));
+            body.Children.Add(Line(Label("Ctrl + Shift + M",13,Soft),ActionButton(T("Скрыть в трей","Hide in tray"),delegate{_win.Hide();},Ink),43));
+        }
+        private Button Switch(bool on,Action click,string name)
+        {
+            var b=(StateButton)ActionButton("",click,Ink,name,2); b.UpdateActive(on);
+            b.Padding=new Thickness(0);b.Width=43;
+            var thumb=new Ellipse{Width=14,Height=14,Fill=on?Paper:Ink,HorizontalAlignment=on?HorizontalAlignment.Right:HorizontalAlignment.Left};
+            var track=Box(thumb,on?Mint:Edge,11,new Thickness(3));track.Width=35;
+            b.Content=track;return b;
+        }
+
+        [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
+        private System.Drawing.Icon TrayMark()
+        {
+            var logo=Logo("multitool",30);logo.Measure(new Size(30,30));logo.Arrange(new Rect(0,0,30,30));
+            var bitmap=new RenderTargetBitmap(60,60,192,192,PixelFormats.Pbgra32);
+            bitmap.Render(logo);
+            var enc=new PngBitmapEncoder(); enc.Frames.Add(BitmapFrame.Create(bitmap));
+            using(var stream=new MemoryStream()) {
+                enc.Save(stream); stream.Position=0;
+                using(var img=new System.Drawing.Bitmap(stream)) {
+                    var h=img.GetHicon();
+                    try { using(var temp=System.Drawing.Icon.FromHandle(h)) return (System.Drawing.Icon)temp.Clone(); }
+                    finally { DestroyIcon(h); }
+                }
+            }
+        }
+        private StackPanel Graph(int count,double height)
+        {
+            var chart=Stack(true); chart.Height=height;
+            bars=new Rectangle[count];
+            for(int i=0;i<count;i++) {
+                var bar=new Rectangle {Width=3,Height=3,RadiusX=1.5,RadiusY=1.5,Margin=new Thickness(1,0,1,0),
+                    VerticalAlignment=VerticalAlignment.Center,Fill=i<count*2/3?Lavender:Mint,Opacity=.52+.48*i/count};
+                chart.Children.Add(bar); bars[i]=bar;
+            }
+            return chart;
+        }
+        private void PaintRate(double height)
+        {
+            double peak=1;
+            foreach(double sample in samples) peak=Math.Max(peak,sample);
+            for(int i=0;i<bars.Length;i++) {
+                double h=3+height*samples[samples.Length-bars.Length+i]/peak;
+                if (Math.Abs(bars[i].Height-h)<.1) continue;
+                if (Motion && _win.IsVisible && busy)
+                    bars[i].BeginAnimation(FrameworkElement.HeightProperty,new DoubleAnimation(h,TimeSpan.FromMilliseconds(240)){
+                        EasingFunction=new QuadraticEase{EasingMode=EasingMode.EaseOut}});
+                else { bars[i].BeginAnimation(FrameworkElement.HeightProperty,null); bars[i].Height=h; }
+            }
+        }
+
+        // Session operations use a local child process. There is no new network listener.
+        public string AdapterPath;
+        private Dictionary<string,object> board, focused;
+        private bool syncing, acting, streamView, sourceReturn, connectionLost, journalFromSettings;
+        private int generation, mutation;
+        private string filter="";
+        private StackPanel cards;
+        private ScrollViewer sessionScroll;
+        private long nextSync;
+        private void Adapter(Dictionary<string,object> input, Action<Dictionary<string,object>> callback)
+        {
+            if(_demoMode) return;
+            ThreadPool.QueueUserWorkItem(delegate {
+                var json=new JavaScriptSerializer {MaxJsonLength=16777216};
+                Dictionary<string,object> result=null;
+                try {
+                    var runtime=json.DeserializeObject(File.ReadAllText(System.IO.Path.Combine(_rootDir,"runtime.json"))) as Dictionary<string,object>;
+                    var psi=new ProcessStartInfo(GetStr(runtime,"python","python.exe"),"-I -B \""+AdapterPath+"\""){
+                        CreateNoWindow=true,UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,
+                        RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,WorkingDirectory=_rootDir};
+                    using(var p=Process.Start(psi)) {
+                        var output=p.StandardOutput.ReadToEndAsync();
+                        p.BeginErrorReadLine();
+                        byte[] raw=Encoding.UTF8.GetBytes(json.Serialize(input));
+                        p.StandardInput.BaseStream.Write(raw,0,raw.Length); p.StandardInput.Close();
+                        if(!p.WaitForExit(45000)) {p.Kill();throw new TimeoutException();}
+                        result=json.DeserializeObject(output.Result) as Dictionary<string,object>;
+                    }
+                } catch { }
+                if(!_closing) _win.Dispatcher.BeginInvoke(new Action(delegate{callback(result);}));
+            });
+        }
+        private void Sync()
+        {
+            if(syncing || _demoMode || acting) return;
+            syncing=true;
+            int version=mutation;
+            Adapter(new Dictionary<string,object>{{"op","list"}},delegate(Dictionary<string,object> result) {
+                syncing=false;
+                if(version!=mutation){nextSync=0;return;}
+                bool active=busy || GetList(result,"sessions").Exists(x=>GetStr(x,"state","")=="running");
+                nextSync=watch.ElapsedMilliseconds+(active?3000:desktop?6000:12000);
+                syncFailed=result==null || !result.ContainsKey("sessions");
+                if(!syncFailed)AcceptSnapshot(result);
+                if(!syncFailed && GetList(board,"sessions").Exists(x=>GetStr(x,"state","")=="ask"))
+                    nextSync=watch.ElapsedMilliseconds+4000;
+                if(IsHome)DrawCards();
+                if(AtDetail && !syncFailed && !acting) {
+                    bool found=false;
+                    foreach(var candidate in GetList(board,"sessions")) {
+                        if(GetStr(candidate,"id","")!=GetStr(focused,"id","") ||
+                            GetStr(candidate,"client","")!=GetStr(focused,"client",""))continue;
+                        found=true;
+                        string old=GetStr(focused,"state",""), state=GetStr(candidate,"state","");
+                        // Never replace the displayed approval underneath a pointer.
+                        if(old=="ask") {
+                            if(state!="ask" || GetStr(GetDict(candidate,"request"),"id","")!=GetStr(GetDict(focused,"request"),"id","")) {
+                                SetDecisionState(false);
+                                Notice(T("Запрос изменился. Вернитесь к списку.","Request changed. Return to sessions."));
+                            }
+                        } else if(state=="ask") {focused=candidate; Build();}
+                        else {
+                            bool changed=GetStr(focused,"updated","")!=GetStr(candidate,"updated","") ||
+                                IsResult(candidate) && (old!=state || ResultStamp(focused)!=ResultStamp(candidate) ||
+                                    GetStr(focused,"preview","")!=GetStr(candidate,"preview",""));
+                            if(changed || old=="running" || state=="running") {
+                                if(GetStr(focused,"path","")==GetStr(candidate,"path","") && GetStr(focused,"model","")==GetStr(candidate,"model","")) {
+                                    focused=candidate;ReadMessages();
+                                } else Notice(T("Проект или модель изменились. Откройте диалог заново.","Project or model changed. Reopen this chat."));
+                            }
+                        }
+                        break;
+                    }
+                    if(!found && GetDict(focused,"request")!=null) {
+                        SetDecisionState(false);
+                        Notice(T("Запрос недоступен. Вернитесь к списку.","Request unavailable. Return to sessions."));
+                    }
+                }
+                Refresh();
+            });
+        }
+
+        private Button Primary(string text,Action act)
+        {
+            var b=ActionButton(text,act,Paper);
+            b.Background=Ink; b.FontSize=13; return b;
+        }
+        private TextBox Field(double height)
+        {
+            return new TextBox{Background=Paper,Foreground=Ink,CaretBrush=Ink,FontSize=14,BorderThickness=new Thickness(0),
+                SelectionBrush=Accent,Padding=new Thickness(8,6,6,4),Height=height,TextWrapping=TextWrapping.Wrap,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        }
+
+        private string Age(long stamp)
+        {
+            if(stamp<=0 || stamp>253402300799000)return "";
+            var date=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc).AddMilliseconds(stamp).ToLocalTime();
+            int minutes=(int)(DateTime.Now-date).TotalMinutes;
+            if(minutes<1)return T("сейчас","now");
+            if(minutes<60)return minutes+T(" мин","m");
+            if(minutes<1440)return minutes/60+T(" ч","h");
+            return date.ToString("dd MMM",CultureInfo.GetCultureInfo(_lang=="ru"?"ru-RU":"en-US"));
+        }
+        private string ActionName(Dictionary<string,object> item)
+        {
+            string k=GetStr(item,"kind","");
+            switch(k) {
+                case "bash":case "shell":case "command":return T("Команда","Command");
+                case "file-change":case "edit":return T("Правка","Edit");
+                case "question":case "user-input":return T("Вопрос","Question");
+                default:return String.IsNullOrEmpty(k)?T("Запрос","Request"):k;
+            }
+        }
+        private string Folder(string path)
+        {
+            string normalized=path.TrimEnd('\\','/');
+            return normalized.Substring(1+Math.Max(normalized.LastIndexOf('\\'),normalized.LastIndexOf('/')));
+        }
+
+        private RichTextBox chat;
+        private string rendered="";
+        private int readingGeneration=-1,deferredReadGeneration=-1;
+        private bool AtDetail {get{return _isExpanded && !_showSettings && !streamView && focused!=null;}}
+        private void SessionDetail()
+        {
+            allowDecision=denyDecision=null;
+            var s=focused;
+            string source=GetStr(s,"client",""),state=GetStr(s,"state","");
+            var req=GetDict(s,"request");
+            var title=Paragraph(TitleOf(s),18,Ink);title.FontWeight=FontWeights.SemiBold;title.MaxHeight=54;
+            title.Margin=new Thickness(2,8,2,3);body.Children.Add(title);
+            var path=Paragraph(GetStr(s,"path",""),12,Soft);
+            path.MaxHeight=54;path.Margin=new Thickness(2,0,2,11);body.Children.Add(path);
+            if(state=="ask") {
+                body.Children.Add(Rule());
+                body.Children.Add(Line(Prefix(Glyph("terminal",Amber,17),Label(ActionName(s),14,Amber,true),6),
+                    Prefix(Logo(GetStr(s,"model",""),17),Label(ModelName(s),12,Soft),6),42));
+                if(req==null) {
+                    var msg=Paragraph(T("Откройте "+source+", чтобы проверить действие и дать ответ.",
+                        "Open "+source+" to review and answer this request."),14,Ink);
+                    msg.Margin=new Thickness(0,6,0,18); body.Children.Add(msg);
+                    body.Children.Add(Primary(T("Открыть ","Go to ")+source+"  ↗",delegate{JumpSession(s);}));
+                    return;
+                }
+                var content=new StringBuilder();
+                var resources=req.ContainsKey("resources")?req["resources"] as IList:null;
+                if(resources!=null)foreach(var resource in resources)content.AppendLine(Convert.ToString(resource));
+                var hint=GetStr(req,"message","");
+                if(hint!="")content.AppendLine().AppendLine(hint);
+                var metadata=GetDict(req,"metadata");
+                if(metadata!=null)foreach(var field in metadata){
+                    string value=field.Value as string ?? new JavaScriptSerializer().Serialize(field.Value);
+                    if(value!=null && value.Trim()!=content.ToString().Trim()) content.AppendLine().AppendLine(
+                        field.Key=="newStr"?T("Новое содержимое","New content"):
+                        field.Key=="oldStr"?T("Было","Before"):field.Key=="diffStr"?T("Изменения","Changes"):field.Key).AppendLine(value);
+                }
+                detail=Field(double.NaN);detail.IsReadOnly=true;
+                System.Windows.Automation.AutomationProperties.SetName(detail,T("Детали запроса","Request details"));
+                detail.Resources.Add(typeof(ScrollBar),ScrollStyle()); TextBlock.SetLineHeight(detail,21);
+                detail.MinHeight=56;detail.MaxHeight=Fit(246,336);
+                detail.FontFamily=Mono;detail.Background=Clear;detail.Text=content.ToString().TrimEnd();
+                detail.Padding=new Thickness(10,10,10,12);
+                body.Children.Add(Box(detail,Paper,9,new Thickness(4)));
+                var reject=denyDecision=ActionButton(T("Отклонить","Reject"),delegate{Decide("reject");},Coral);
+                reject.Background=Layer;reject.Width=130;reject.Height=35;
+                var allow=allowDecision=Primary(T("Разрешить один раз","Allow once"),delegate{Decide("once");});
+                allow.Background=Amber; allow.Height=35;allow.Width=205;
+                allow.IsEnabled=resources!=null && resources.Count>0 && !acting;
+                reject.IsEnabled=!acting;
+                allow.Margin=new Thickness(9,0,0,0);
+                var choices=Line(Label("",12,Soft),Stack(true,reject,allow),61);
+                // Preserve the full-size row; share the actual viewport on narrow displays,
+                // including any space the outer scrollbar needs.
+                choices.SizeChanged+=delegate{
+                    double span=Math.Max(0,Math.Min(335,choices.ActualWidth-allow.Margin.Left));
+                    if(span<335)span=Math.Max(0,span-1); // Reserve a device pixel for layout rounding.
+                    reject.Width=Math.Floor(span*130/335);
+                    allow.Width=span-reject.Width;
+                };
+                body.Children.Add(choices);
+                return;
+            }
+            chat=new RichTextBox{Height=Fit(560,135),Background=Clear,BorderThickness=new Thickness(0),
+                SelectionBrush=Accent,Foreground=Ink,IsReadOnly=true,IsDocumentEnabled=true,IsUndoEnabled=false,FontSize=15,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            System.Windows.Automation.AutomationProperties.SetName(chat,T("Диалог сессии","Session conversation"));
+            var view=chat;
+            Action sizeChat=delegate{
+                if(view!=chat)return;
+                double reserve=Math.Max(135,86+title.ActualHeight+path.ActualHeight)+(state=="failed"?24:0);
+                var height=Fit(560,reserve);
+                if(Math.Abs(view.Height-height)>.5)view.Height=height;
+            };
+            title.SizeChanged+=delegate{sizeChat();};
+            path.SizeChanged+=delegate{sizeChat();};
+            view.Loaded+=delegate{sizeChat();};
+            view.SelectionChanged+=delegate{ResumeMessages(view);};
+            chat.Document.PagePadding=new Thickness(4,7,8,3);
+            chat.Resources.Add(typeof(ScrollBar),ScrollStyle());
+            body.Children.Add(Rule());
+            if(state=="failed"){
+                var failed=Label(T("Сессия завершилась ошибкой. Подробности в "+source+".",
+                    "The session failed. See "+source+" for details."),12,Rose);
+                failed.Margin=new Thickness(2,5,2,4);
+                body.Children.Add(failed);
+            }
+            body.Children.Add(chat);
+            rendered="";
+            chat.Document.Blocks.Clear();
+            chat.Document.Blocks.Add(new Paragraph(new Run(T("Загрузка диалога…","Loading messages…"))){Foreground=Dim});
+            ReadMessages();
+        }
+        private Button thoughtInfo;
+        private Popup thoughtPopup;
+        private sealed class AnswerHeader
+        {
+            public string Question,Answer;
+            public Block QuestionTail;
+            public Expander NativeReasoning;
+            public bool Latest;
+            public FrameworkElement Icon;
+            public DockPanel Model;
+            public TextBlock Name,Stats,Branch;
+            public string ModelId;
+        }
+        private readonly List<AnswerHeader> answerHeaders=new List<AnswerHeader>();
+        private Block ChatModelHeader(Dictionary<string,object> session,string question,Block tail,string answer,bool latest)
+        {
+            var h=new AnswerHeader{Question=question,QuestionTail=tail,Answer=NormalizeRelayPrompt(answer),Latest=latest,ModelId=""};
+            h.Name=Label("",12,Soft,true);h.Name.TextTrimming=TextTrimming.CharacterEllipsis;
+            h.Model=new DockPanel{Height=22};
+            h.Model.Children.Add(h.Name);
+            h.Stats=Label("",11,Dim);
+            h.Stats.Margin=new Thickness(6,0,2,0);
+            h.Stats.Visibility=Visibility.Collapsed;
+            var line=new WrapPanel{Orientation=Orientation.Horizontal};
+            line.Children.Add(h.Model);line.Children.Add(h.Stats);
+            h.Branch=Label(latest?GetStr(session,"branch",""):"",12,Dim);
+            h.Branch.MaxWidth=narrowDisplay?72:110;
+            if(latest)thoughtInfo=ThoughtInfoButton();
+            var actions=latest?Stack(true,h.Branch,thoughtInfo):Stack(true);
+            answerHeaders.Add(h);
+            SetAnswerHeader(h,null);
+            return new BlockUIContainer(Line(line,actions,Double.NaN)){
+                Margin=new Thickness(0,8,0,2)};
+        }
+        private void SetAnswerHeader(AnswerHeader h,Dictionary<string,object> entry)
+        {
+            var model=entry??(h.Latest?focused:null);
+            var id=GetStr(model,"model","");
+            string title=model==null?T("Ответ","Reply"):ModelName(model);
+            if(h.Name.Text!=title)h.Name.Text=title;
+            if(h.ModelId!=id){
+                if(h.Icon!=null)h.Model.Children.Remove(h.Icon);
+                h.Icon=id==""?null:Logo(id,18);
+                if(h.Icon!=null){
+                    h.Icon.Margin=new Thickness(0,0,6,0);
+                    DockPanel.SetDock(h.Icon,Dock.Left);
+                    h.Model.Children.Insert(0,h.Icon);
+                }
+                h.ModelId=id;
+            }
+            var duration=GetInt(entry,"duration_sec",-1);
+            var usage=GetDict(entry,"usage");
+            var total=GetInt(usage,"total_tokens",0);
+            var input=GetInt(usage,"prompt_tokens",-1);
+            var output=GetInt(usage,"completion_tokens",-1);
+            string spent=duration<0?"":duration==0?T("<1 с","<1 s"):duration<60?duration+T(" с"," s"):
+                (duration/60)+T(" мин "," min ")+(duration%60)+T(" с"," s");
+            string tokens=total>0?TokenCount(total)+T(" ток."," tokens"):"";
+            string stats=spent!="" && tokens!=""?spent+" · "+tokens:spent+tokens;
+            if(h.Stats.Text!=(stats==""?"":"· "+stats))h.Stats.Text=stats==""?"":"· "+stats;
+            h.Stats.Visibility=Visible(stats!="");
+            h.Branch.Visibility=Visible(stats=="" && h.Branch.Text!="");
+            h.Stats.ToolTip=stats==""?null:(spent==""?"":T("Время выполнения: ","Execution time: ")+spent)+
+                (tokens==""?"":(spent==""?"":"\n")+T("Токенов всего: ","Total tokens: ")+TokenCount(total)+
+                 (input>=0 && output>=0?"\n"+T("Вход: ","Input: ")+TokenCount(input)+"  ·  "+T("Выход: ","Output: ")+TokenCount(output):""));
+        }
+        private string TokenCount(int value)
+        {
+            return value.ToString("N0",System.Globalization.CultureInfo.GetCultureInfo(T("ru-RU","en-US")));
+        }
+        private void UpdateAnswerHeaders()
+        {
+            foreach(var h in answerHeaders){
+                Block anchor;
+                Dictionary<string,object> found=null;
+                if(h.Question!="" && h.Question.Length<4096 && h.Answer!="" && h.Answer.Length<=8192 &&
+                    relayAnchors.TryGetValue(h.Question,out anchor) && anchor!=null && ReferenceEquals(anchor,h.QuestionTail)){
+                    foreach(var e in history){
+                        if(!OwnsRelayRecord(e) || GetStr(e,"kind","")!="answer" ||
+                            NormalizeRelayPrompt(GetStr(e,"prompt_full",""))!=h.Question ||
+                            NormalizeRelayPrompt(GetStr(e,"output_full",""))!=h.Answer)continue;
+                        if(found!=null){found=null;break;}
+                        found=e;
+                    }
+                }
+                SetAnswerHeader(h,found);
+                // Hide only an exact, already displayed copy on a uniquely paired, completed turn.
+                // Keep both when pairing is ambiguous, content differs, or the user opened the original.
+                if(h.NativeReasoning!=null){
+                    RelayFold mirror;
+                    bool duplicate=found!=null && !h.NativeReasoning.IsExpanded &&
+                        relayFolds.TryGetValue(RelayStepKey(found),out mirror) && !mirror.Live &&
+                        mirror.Prompt.Visibility==Visibility.Collapsed && chat.Document.Blocks.Contains(mirror.Block) &&
+                        mirror.Text.Text.Trim()==((TextBlock)h.NativeReasoning.Content).Text;
+                    h.NativeReasoning.Visibility=Visible(!duplicate);
+                }
+            }
+        }
+        private Button ThoughtInfoButton()
+        {
+            string name=T("Где рассуждения?","Where is the thinking?");
+            var b=ActionButton("",delegate{if(thoughtPopup!=null)thoughtPopup.IsOpen=!thoughtPopup.IsOpen;},Dim,name);
+            b.Width=29;b.Height=29;b.Padding=new Thickness(0);b.Visibility=Visibility.Collapsed;
+            b.Margin=new Thickness(8,0,0,0);
+            // This control already opens an explanation on click.
+            // Its accessible name is retained without a second hover tooltip.
+            b.ToolTip=null;
+            b.Content=Glyph("info",Dim,18);
+            var note=new TextBlock {Text=T("Для этого чата пока нет связанных рассуждений Relay. Запросы без привязки можно посмотреть в журнале Relay в настройках.",
+                    "No Relay reasoning is linked to this chat yet. Unlinked requests are available in the Relay log in Settings."),
+                TextWrapping=TextWrapping.Wrap,MaxWidth=240,FontSize=13,Foreground=Ink};
+            thoughtPopup=new Popup {PlacementTarget=b,Placement=PlacementMode.Top,VerticalOffset=-5,
+                StaysOpen=false,AllowsTransparency=true,Child=new Border{Background=Layer,BorderBrush=Edge,
+                    BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(7),Padding=new Thickness(10,8,10,8),Child=note}};
+            return b;
+        }
+        private Paragraph ChatReasoning(string summary,AnswerHeader owner)
+        {
+            var item=new Expander {Header=T("Рассуждения","Reasoning"), Foreground=Soft, FontSize=12, Margin=new Thickness(0,0,0,5)};
+            item.Content=new TextBlock {Text=summary,TextWrapping=TextWrapping.Wrap,Foreground=Dim,
+                Margin=new Thickness(17,4,6,4),FontSize=13};
+            if(owner!=null)owner.NativeReasoning=item;
+            return new Paragraph(new InlineUIContainer(item)){Margin=new Thickness(0)};
+        }
+        // Coalesce polls while a transcript is selected or a previous read is still in flight.
+        // Use the latest session after release, never an old callback or a different conversation.
+        private void ResumeMessages(RichTextBox view)
+        {
+            if(view!=chat || !AtDetail || deferredReadGeneration!=generation || !view.Selection.IsEmpty || readingGeneration==generation)return;
+            _win.Dispatcher.BeginInvoke(new Action(delegate{
+                if(view==chat && AtDetail && deferredReadGeneration==generation && view.Selection.IsEmpty && readingGeneration!=generation)
+                    ReadMessages();
+            }));
+        }
+        private void ReadMessages()
+        {
+            int token=generation;
+            if(readingGeneration==token || !chat.Selection.IsEmpty){deferredReadGeneration=token;return;}
+            readingGeneration=token;deferredReadGeneration=-1;
+            var s=focused;
+            Action<Dictionary<string,object>> done=delegate(Dictionary<string,object> result){
+                if(token!=generation || !AtDetail || chat==null)return;
+                readingGeneration=-1;
+                if(result!=null && result.ContainsKey("relay_origins")){
+                    chatOrigins.Clear();
+                    var ids=result["relay_origins"] as IList;
+                    if(ids!=null)foreach(var id in ids)if(id is string)chatOrigins.Add((string)id);
+                }
+                UpdateRelayThoughts();
+                if(!chat.Selection.IsEmpty){deferredReadGeneration=token;return;}
+                ResumeMessages(chat);
+                var msgs=GetList(result,"messages");
+                var key=new JavaScriptSerializer{MaxJsonLength=16777216}.Serialize(msgs);
+                if(rendered==key){if(AcknowledgeOpenedResult(s,result))Refresh();return;}
+                if(result==null || result.ContainsKey("error")) {
+                    Notice(T("Не удалось обновить диалог","Could not update conversation"));Refresh();
+                    if(rendered!="")return;
+                }
+                double offset=chat.VerticalOffset;
+                bool end=rendered=="" || offset+chat.ViewportHeight>=chat.ExtentHeight-6;
+                rendered=key;
+                if(thoughtPopup!=null)thoughtPopup.IsOpen=false;
+                thoughtPopup=null;thoughtInfo=null;
+                relayAnchors.Clear();answerHeaders.Clear();
+                chat.Document.Blocks.Clear();
+                if(msgs.Count==0)chat.Document.Blocks.Add(new Paragraph(new Run(T("Нет доступных сообщений","No messages available"))){Foreground=Soft});
+                bool hasAssistant=false,hasReasoning=false;
+                string question="";Block questionTail=null;
+                int lastReply=msgs.FindLastIndex(x=>GetStr(x,"role","")=="assistant");
+                for(int i=0;i<msgs.Count;i++){
+                    var msg=msgs[i];
+                    bool user=GetStr(msg,"role","")=="user";
+                    bool hasHeader=i==lastReply || (!user && i+1<msgs.Count && GetStr(msgs[i+1],"role","")=="user");
+                    if(hasHeader)
+                        chat.Document.Blocks.Add(ChatModelHeader(s,question,questionTail,GetStr(msg,"text",""),i==lastReply));
+                    else if(user || i==0 || GetStr(msgs[i-1],"role","")=="user")
+                        chat.Document.Blocks.Add(new Paragraph(new Run(user?T("Вы","You"):T("Ответ","Reply"))){
+                            FontSize=12,FontWeight=FontWeights.SemiBold,Foreground=user?Sky:Soft,
+                            TextAlignment=user?TextAlignment.Right:TextAlignment.Left,Margin=new Thickness(0,10,0,6)});
+                    if(!user){
+                        hasAssistant=true;
+                        string summary=GetStr(msg,"reasoning","").Trim();
+                        if(summary!=""){hasReasoning=true;chat.Document.Blocks.Add(ChatReasoning(summary,hasHeader?answerHeaders[answerHeaders.Count-1]:null));}
+                    }
+                    string text=GetStr(msg,"text","").Trim();
+                    bool code=false;
+                    foreach(var part in text.Split(new string[]{"\u0060\u0060\u0060"},StringSplitOptions.None)) {
+                        if(part.Trim()!="")chat.Document.Blocks.Add(new Paragraph(new Run(part.Trim('\n','\r'))){
+                            FontFamily=code?Mono:_win.FontFamily,FontSize=code?13:15,LineHeight=code?19:22,
+                            Background=code?Paper:user?Layer:Clear,Padding=new Thickness(code||user?10:0),
+                            Margin=new Thickness(user?42:0,0,0,8)});
+                        code=!code;
+                    }
+                    if(user){
+                        question=NormalizeRelayPrompt(GetStr(msg,"text",""));
+                        questionTail=chat.Document.Blocks.LastBlock;
+                        if(question!="")relayAnchors[question]=relayAnchors.ContainsKey(question)?null:questionTail;
+                    }
+                }
+                transcriptHasReply=hasAssistant;transcriptHasThoughts=hasReasoning;
+                UpdateRelayThoughts();
+                chat.UpdateLayout();
+                if(end)chat.ScrollToEnd();else chat.ScrollToVerticalOffset(offset);
+                if(AcknowledgeOpenedResult(s,result))Refresh();
+            };
+            if(_demoMode) {
+                if(GetStr(s,"id","")!="demo1") {
+                    var reply=GetStr(s,"preview","");
+                    done(new Dictionary<string,object>{{"messages",new object[]{
+                        new Dictionary<string,object>{{"role","user"},{"text",TitleOf(s)}},
+                        new Dictionary<string,object>{{"role","assistant"},{"reasoning",GetStr(s,"id","")=="demo2"?T("Проверяю структуру ответа.","Checking the response structure."):""},{"text",reply==""?T("Задача выполнена.","Task completed."):reply}}
+                    }}});
+                    return;
+                }
+                done(_json.DeserializeObject(@"{""messages"":[{""role"":""user"",""text"":""Сгладь движение камеры при рывке героя.""},{""role"":""assistant"",""text"":""Добавил плавное ускорение. Камера теперь замедляется у границы уровня и не теряет героя при резкой смене направления.\n\nПроверяю, как это выглядит при 30 и 60 кадрах в секунду.""}]}") as Dictionary<string,object>);
+            } else Adapter(new Dictionary<string,object>{{"op","read"},{"client",s["client"]},{"id",s["id"]},{"relay",true}},done);
+        }
+        private sealed class RelayFold
+        {
+            public BlockUIContainer Block;
+            public Expander Toggle;
+            public TextBlock Caption,Clock;
+            public long LiveSince;
+            public long LastSample;
+            public TextBlock Prompt;
+            public TextBox Text;
+            public bool Live;
+        }
+        private readonly Dictionary<string,RelayFold> relayFolds=new Dictionary<string,RelayFold>(StringComparer.Ordinal);
+        private readonly Dictionary<string,Block> relayAnchors=new Dictionary<string,Block>(StringComparer.Ordinal);
+        private readonly HashSet<string> chatOrigins=new HashSet<string>(StringComparer.Ordinal);
+        private bool transcriptHasReply,transcriptHasThoughts;
+        private static string NormalizeRelayPrompt(string text)
+        {
+            return (text??"").Replace("\r\n","\n").Replace("\r","\n").Trim();
+        }
+        private ControlTemplate foldStyle;
+        private ControlTemplate FoldTemplate()
+        {
+            var column=new FrameworkElementFactory(typeof(StackPanel));
+            var toggle=new FrameworkElementFactory(typeof(ToggleButton),"HeaderSite");
+            toggle.SetValue(Control.BackgroundProperty,Clear);
+            toggle.SetValue(Control.HorizontalContentAlignmentProperty,HorizontalAlignment.Stretch);
+            toggle.SetValue(Control.PaddingProperty,new Thickness(5,0,6,0));
+            toggle.SetValue(FrameworkElement.HeightProperty,27.0);
+            var surface=new FrameworkElementFactory(typeof(Border),"foldSurface");
+            surface.SetValue(Border.CornerRadiusProperty,new CornerRadius(5));
+            surface.SetValue(Border.PaddingProperty,new TemplateBindingExtension(Control.PaddingProperty));
+            surface.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
+            var header=new FrameworkElementFactory(typeof(ContentPresenter));
+            header.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+            surface.AppendChild(header);
+            var button=new ControlTemplate(typeof(ToggleButton)){VisualTree=surface};
+            var hover=new Trigger{Property=UIElement.IsMouseOverProperty,Value=true};
+            hover.Setters.Add(new Setter(Border.BackgroundProperty,BrushFromHex("#10FFFFFF"),"foldSurface"));
+            button.Triggers.Add(hover);
+            var focus=new Trigger{Property=UIElement.IsKeyboardFocusedProperty,Value=true};
+            focus.Setters.Add(new Setter(Border.BackgroundProperty,BrushFromHex("#22FFFFFF"),"foldSurface"));
+            button.Triggers.Add(focus);
+            toggle.SetValue(Control.TemplateProperty,button);
+            toggle.SetValue(ContentControl.ContentProperty,new TemplateBindingExtension(HeaderedContentControl.HeaderProperty));
+            toggle.SetBinding(ToggleButton.IsCheckedProperty,new System.Windows.Data.Binding("IsExpanded"){
+                RelativeSource=new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent),
+                Mode=System.Windows.Data.BindingMode.TwoWay});
+            column.AppendChild(toggle);
+            var content=new FrameworkElementFactory(typeof(ContentPresenter),"FoldContent");
+            content.SetValue(ContentPresenter.ContentSourceProperty,"Content");
+            column.AppendChild(content);
+            var template=new ControlTemplate(typeof(Expander)){VisualTree=column};
+            var collapsed=new Trigger{Property=Expander.IsExpandedProperty,Value=false};
+            collapsed.Setters.Add(new Setter(UIElement.VisibilityProperty,Visibility.Collapsed,"FoldContent"));
+            template.Triggers.Add(collapsed);
+            return template;
+        }
+        private RelayFold MakeRelayFold(bool live)
+        {
+            var fold=new RelayFold{Live=live};
+            fold.Text=new TextBox{IsReadOnly=true,IsUndoEnabled=false,TextWrapping=TextWrapping.Wrap,
+                AcceptsReturn=true,BorderThickness=new Thickness(0),Background=Clear,Foreground=Ink,
+                FontSize=14,Padding=new Thickness(0,3,5,4),MinHeight=30,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            // Embedded reasoning expands into the transcript; the wheel only scrolls the chat.
+            fold.Text.PreviewMouseWheel+=delegate(object sender,MouseWheelEventArgs e){
+                if(chat==null)return;
+                chat.ScrollToVerticalOffset(Math.Max(0,chat.VerticalOffset-e.Delta/120.0*58));
+                e.Handled=true;
+            };
+            AutomationProperties.SetName(fold.Text,T("Рассуждения модели","Model reasoning"));
+            fold.Prompt=Paragraph("",12,Soft);
+            fold.Prompt.Margin=new Thickness(0,5,3,7);
+            var arrow=Glyph("next",Dim,13);
+            arrow.RenderTransformOrigin=new Point(.5,.5);
+            arrow.RenderTransform=new RotateTransform(live?90:0);
+            fold.Caption=Label("",12,Soft,true);
+            fold.Clock=Label("",11,Sky,true);
+            fold.Clock.ToolTip=T("Время выполнения запроса в MultiTool; без ожидания в очереди",
+                "Time executing in MultiTool, excluding the queue");
+            fold.Clock.Visibility=Visibility.Collapsed;
+            fold.Toggle=new Expander{IsExpanded=live,Foreground=Soft,FontSize=12,
+                Template=foldStyle??(foldStyle=FoldTemplate()),
+                Header=Line(Prefix(arrow,fold.Caption,5),fold.Clock,22),
+                Content=Box(Stack(false,fold.Prompt,fold.Text),Paper,7,new Thickness(10,4,8,5))};
+            fold.Toggle.Expanded+=delegate{arrow.RenderTransform=new RotateTransform(90);};
+            fold.Toggle.Collapsed+=delegate{arrow.RenderTransform=new RotateTransform(0);};
+            fold.Block=new BlockUIContainer(fold.Toggle){Margin=new Thickness(0,1,0,5)};
+            return fold;
+        }
+        private void UpdateReasoningClocks()
+        {
+            long now=NowMs;
+            foreach(var fold in relayFolds.Values){
+                bool show=fold.Live && !connectionLost && fold.LiveSince>0;
+                fold.Clock.Visibility=Visible(show);
+                if(!show)continue;
+                string elapsed=Duration(Math.Min(now,fold.LastSample+2000)-fold.LiveSince);
+                if(fold.Clock.Text!=elapsed)fold.Clock.Text=elapsed;
+                AutomationProperties.SetName(fold.Clock,T("Выполняется ","Running for ")+elapsed);
+            }
+        }
+        private bool OwnsRelayRecord(Dictionary<string,object> item)
+        {
+            return focused!=null && GetStr(item,"origin_harness","")==GetStr(focused,"client","")
+                && chatOrigins.Contains(GetStr(item,"origin_session",""));
+        }
+        private string RelayStepKey(Dictionary<string,object> item)
+        {
+            var id=GetStr(item,"job_id","");
+            return id!=""?id:GetStr(item,"id","");
+        }
+        private void UpdateRelayThoughts()
+        {
+            if(chat==null || !AtDetail)return;
+            var entries=new List<Dictionary<string,object>>();
+            var positions=new Dictionary<string,int>(StringComparer.Ordinal);
+            Action<Dictionary<string,object>> include=delegate(Dictionary<string,object> e) {
+                string id=RelayStepKey(e);
+                if(id=="" || !OwnsRelayRecord(e) || String.IsNullOrWhiteSpace(GetStr(e,"reasoning","")))return;
+                int position;
+                if(positions.TryGetValue(id,out position))entries[position]=e;
+                else {positions[id]=entries.Count;entries.Add(e);}
+            };
+            foreach(var e in history)include(e);
+            foreach(var e in GetList(snap,"active_jobs"))
+                if(GetStr(e,"phase","")=="running")include(e);
+            bool has=entries.Count>0;
+            if(thoughtInfo!=null)thoughtInfo.Visibility=Visible(transcriptHasReply && !transcriptHasThoughts && !has);
+            if((has || transcriptHasThoughts) && thoughtPopup!=null)thoughtPopup.IsOpen=false;
+            var blocks=chat.Document.Blocks;
+            foreach(var id in new List<string>(relayFolds.Keys)){
+                if(positions.ContainsKey(id))continue;
+                var dead=relayFolds[id].Block;
+                if(blocks.Contains(dead))blocks.Remove(dead);
+                relayFolds.Remove(id);
+            }
+            var tails=new Dictionary<Block,Block>();
+            // Preserve the user's position unless they are following the live end.
+            bool atEnd=chat.VerticalOffset+chat.ViewportHeight>=chat.ExtentHeight-6;
+            bool appendedLive=false;
+            Block lastUnmatched=null;
+            foreach(var e in entries){
+                string id=RelayStepKey(e);
+                bool live=GetStr(e,"phase","")=="running";
+                RelayFold fold;
+                if(!relayFolds.TryGetValue(id,out fold))relayFolds[id]=fold=MakeRelayFold(live);
+                if(fold.Live!=live){fold.Live=live;fold.Toggle.IsExpanded=live;if(!live)fold.LiveSince=0;}
+                int elapsed=GetInt(e,"elapsed_sec",-1);
+                if(live && !connectionLost && elapsed>=0){
+                    fold.LastSample=NowMs;
+                    long candidate=fold.LastSample-(long)elapsed*1000;
+                    if(fold.LiveSince==0 || candidate<fold.LiveSince)fold.LiveSince=candidate;
+                }
+                string label=T("Рассуждения","Reasoning");
+                if(live)label+=connectionLost?T(" · нет связи"," · offline"):T(" · сейчас"," · live");
+                string request=NormalizeRelayPrompt(GetStr(e,"prompt_full",""));
+                Block anchor=null, after=null;
+                // Exact unique prompt only. Ambiguous and clipped prompts stay separate.
+                bool match=request!="" && request.Length<4096 && relayAnchors.TryGetValue(request,out anchor) && anchor!=null;
+                if(!match && !live && request=="")label+=T(" · без привязки"," · unlinked");
+                if(fold.Caption.Text!=label)fold.Caption.Text=label;
+                AutomationProperties.SetName(fold.Toggle,label);
+                fold.Prompt.Visibility=Visible(!match && request!="");
+                string preview=!match && request!=""?T("Запрос Relay","Relay request")+"\n"+
+                    (request.Length<=600?request:request.Substring(0,600)+"…"):"";
+                if(fold.Prompt.Text!=preview)fold.Prompt.Text=preview;
+                string value=GetStr(e,"reasoning","");
+                if(fold.Text.Text!=value && fold.Text.SelectionLength==0){
+                    // Setting the full text doesn't move focus or the editing caret into an inner scroll area.
+                    fold.Text.Text=value;
+                    appendedLive|=live && fold.Toggle.IsExpanded;
+                }
+                bool attached=blocks.Contains(fold.Block);
+                if(match){
+                    if(!tails.TryGetValue(anchor,out after))after=anchor;
+                    if(!attached || !ReferenceEquals(after.NextBlock,fold.Block)){
+                        if(attached)blocks.Remove(fold.Block);
+                        blocks.InsertAfter(after,fold.Block);
+                        appendedLive|=live;
+                    }
+                    tails[anchor]=fold.Block;
+                }else{
+                    bool inPlace=attached && (lastUnmatched!=null?ReferenceEquals(lastUnmatched.NextBlock,fold.Block):
+                        !relayAnchors.ContainsValue(fold.Block.PreviousBlock) &&
+                        !HasTranscriptAfter(fold.Block));
+                    if(!inPlace){
+                        if(attached)blocks.Remove(fold.Block);
+                        if(lastUnmatched!=null)blocks.InsertAfter(lastUnmatched,fold.Block);
+                        else blocks.Add(fold.Block);
+                        appendedLive|=live;
+                    }
+                    lastUnmatched=fold.Block;
+                }
+            }
+            UpdateAnswerHeaders();
+            UpdateReasoningClocks();
+            if(appendedLive && atEnd && chat.Selection.IsEmpty){chat.UpdateLayout();chat.ScrollToEnd();}
+        }
+        private bool HasTranscriptAfter(Block block)
+        {
+            for(var next=block.NextBlock;next!=null;next=next.NextBlock){
+                bool relay=false;
+                foreach(var fold in relayFolds.Values)if(ReferenceEquals(fold.Block,next)){relay=true;break;}
+                if(!relay)return true;
+            }
+            return false;
+        }
+        private Button allowDecision,denyDecision;
+        private void SetDecisionState(bool ready)
+        {
+            if(!AtDetail || GetDict(focused,"request")==null || allowDecision==null)return;
+            var request=GetDict(focused,"request");
+            var resources=request.ContainsKey("resources")?request["resources"] as IList:null;
+            allowDecision.IsEnabled=ready && resources!=null && resources.Count>0;
+            denyDecision.IsEnabled=ready;
+        }
+        private void Decide(string decision)
+        {
+            if(!AtDetail || GetDict(focused,"request")==null || allowDecision==null ||
+               !(decision=="once"?allowDecision:denyDecision).IsEnabled)return;
+            Submit(new Dictionary<string,object>{{"op","decide"},{"client",focused["client"]},{"id",focused["id"]},
+                {"request",focused["request"]},{"decision",decision}});
+        }
+        private void Submit(Dictionary<string,object> action)
+        {
+            if(acting)return;
+            if(_demoMode){Notice(T("Демо · действия отключены","Demo · actions disabled"));Refresh();return;}
+            int token=generation;
+            acting=true;SetDecisionState(false);mutation++;Refresh();
+            Adapter(action,delegate(Dictionary<string,object> result){
+                acting=false;nextSync=0;
+                bool ok=result!=null && result.ContainsKey("done") && true.Equals(result["done"]);
+                if(token==generation) {
+                    if(ok) {
+                        // Remove just the resolved request until the next authoritative list arrives.
+                        var requests=GetList(board,"sessions");
+                        requests.RemoveAll(x=>Identity(x)==Identity(focused));
+                        board["sessions"]=requests.ToArray();Home();
+                    } else if(GetStr(result,"error","")!="stale")SetDecisionState(true);
+                }
+                Notice(ok?T("Решение передано","Decision sent"):T("Проверьте запрос в "+action["client"],"Check request in "+action["client"]));
+                Refresh();
+            });
+        }
+        private Style scrollbarStyle;
+        private Style ScrollStyle() {
+            if(scrollbarStyle!=null)return scrollbarStyle;
+            return scrollbarStyle=(Style)System.Windows.Markup.XamlReader.Parse(@"
+                <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ScrollBar'>
+                  <Setter Property='Width' Value='9'/>
+                  <Setter Property='Template'>
+                    <Setter.Value>
+                      <ControlTemplate TargetType='ScrollBar'>
+                        <Track Name='PART_Track' IsDirectionReversed='True' Orientation='Vertical'>
+                          <Track.DecreaseRepeatButton><RepeatButton Opacity='0' Command='ScrollBar.PageUpCommand'/></Track.DecreaseRepeatButton>
+                          <Track.Thumb>
+                            <Thumb>
+                              <Thumb.Template>
+                                <ControlTemplate TargetType='Thumb'>
+                                  <Border Background='#777A81' CornerRadius='2' Width='3' Margin='0,3'/>
+                                </ControlTemplate>
+                              </Thumb.Template>
+                            </Thumb>
+                          </Track.Thumb>
+                          <Track.IncreaseRepeatButton><RepeatButton Opacity='0' Command='ScrollBar.PageDownCommand'/></Track.IncreaseRepeatButton>
+                        </Track>
+                      </ControlTemplate>
+                    </Setter.Value>
+                  </Setter>
+                </Style>");
+        }
+        private void Dashboard()
+        {
+            status=Label("",12,Mint,true);clock=Label("",15,Ink,true);clock.FontFamily=Mono;
+            model=Label("",15,Ink,true); metrics=Label("",12,Soft); extra=Label("",12,Soft);
+            var chart=Graph(9,24);
+            streamLogo=new Border();streamBrand="";
+            var summaryLine=Line(Prefix(streamLogo,model,10),Stack(true,chart,clock),30);
+            chart.Margin=new Thickness(0,0,12,0);
+            chart.Visibility=Visible(!narrowDisplay);
+            var counts=narrowDisplay?null:Stack(true,metrics,extra);extra.Margin=new Thickness(10,0,0,0);
+            var card=narrowDisplay?Stack(false,summaryLine,status,metrics):Stack(false,summaryLine,Line(status,counts,21));
+            card.Margin=new Thickness(3,8,3,11);
+            body.Children.Add(card);
+            tabLive=Tab(T("Сейчас","Live"),0); tabHistory=Tab(T("История","History"),1); tabQueue=Tab(T("Очередь","Queue"),2);
+            copy=Icon("copy",T("Копировать раздел","Copy section"),CopyOutput);
+            body.Children.Add(Line(ButtonGroup(tabLive,tabHistory,tabQueue),copy,32));
+            reader=new TextBox { IsReadOnly=true, IsUndoEnabled=false, AcceptsReturn=true, TextWrapping=TextWrapping.Wrap,
+                VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
+                BorderThickness=new Thickness(0),Background=Paper, Foreground=Ink,FontSize=15,SelectionBrush=Accent,
+                Padding=new Thickness(8,6,12,9), FontFamily=new FontFamily("Segoe UI") };
+            AutomationProperties.SetName(reader,T("Текст потока Relay","Relay stream text"));
+            TextBlock.SetLineHeight(reader,22);
+            reader.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler(delegate(object sender,ScrollChangedEventArgs e) {
+                if (writing || e.VerticalChange==0 || e.ExtentHeightChange!=0 || e.ViewportHeightChange!=0) return;
+                follow=e.VerticalOffset+e.ViewportHeight>=e.ExtentHeight-3;
+                UpdateLatest();
+            }));
+            reader.PreviewMouseWheel+=delegate(object sender,MouseWheelEventArgs e) {
+                if (e.Delta>0 && reader.ExtentHeight>reader.ViewportHeight) {follow=false; UpdateLatest();}
+            };
+            feed=Stack(false);
+            list=new ScrollViewer{Content=feed,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+            var center=new Grid();
+            // Use the same narrow, draggable scrollbar in the transcript and step list.
+            var style=ScrollStyle();
+            center.Resources.Add(typeof(ScrollBar),style); center.Children.Add(list); center.Children.Add(reader);
+            caption=Label("",12,Soft,true);
+            back=Icon("back",T("К списку","Back to list"),delegate { opened=null; cachedRows=""; Refresh(); });
+            prompt=Section(T("Запрос","Prompt"),0);
+            reasoning=Section(T("Рассуждения","Reasoning"),1);
+            answer=Section(T("Ответ","Output"),2);
+            latest=ActionButton(T("Вниз ↓","Latest ↓"),delegate {
+                if(held) { held=false; chooseAnswer=true; readKey=""; } follow=true; reader.Select(0,0); Refresh(); reader.ScrollToEnd();
+            },Mint);
+            modes=ButtonGroup(back,prompt,reasoning,answer);
+            var top=readerTop=narrowDisplay?new DockPanel():Line(modes,latest,32);
+            if(narrowDisplay){DockPanel.SetDock(latest,Dock.Bottom); top.Children.Add(latest); top.Children.Add(modes);}
+            var box=new DockPanel();
+            DockPanel.SetDock(top,Dock.Top); box.Children.Add(top);
+            DockPanel.SetDock(caption,Dock.Top); caption.Height=27; caption.Margin=new Thickness(5,0,0,0); box.Children.Add(caption);
+            box.Children.Add(center);
+            double available=Fit(329,248);
+            body.Children.Add(new Border{Child=box,Height=available,Background=Paper,CornerRadius=new CornerRadius(7),
+                Padding=new Thickness(9,7,7,7),Margin=new Thickness(0,8,0,9)});
+            originButton=ActionButton("",delegate {
+                if(originTarget!=null && requestedOrigin==activeOrigin)JumpSession(originTarget);
+            },Ink);
+            stop=ActionButton("",Cancel,Coral);
+            streamActions=Line(originButton,stop,32);
+            originButton.HorizontalAlignment=HorizontalAlignment.Left;
+            body.Children.Add(streamActions);
+            readKey=cachedRows="";
+        }
+        private Button Tab(string caption,int index)
+        {
+            return ActionButton(caption,delegate {
+                if(tab==index && opened==null)return;
+                tab=index; opened=null; held=false; readKey=cachedRows=""; chooseAnswer=follow=true; Refresh();
+                Enter(tab==0?(FrameworkElement)reader:list,0,0,8);
+            },Soft,caption,1);
+        }
+        private Button Section(string title,int index)
+        {
+            var b=ActionButton(title,delegate {
+                section=index; chooseAnswer=false; follow=true; readKey=""; Refresh();
+            },Soft,title,1);
+            b.Padding=new Thickness(7,0,7,0); return b;
+        }
+        private void UpdateLatest()
+        {
+            latest.Visibility=(!follow || held)?Visibility.Visible:Visibility.Collapsed;
+        }
+        private static Visibility Visible(bool on) { return on?Visibility.Visible:Visibility.Collapsed; }
+        private string Kind(Dictionary<string,object> h)
+        {
+            var k=GetStr(h,"kind","");
+            return k=="tool"?T("Инструмент","Tool"):k=="error"?T("Ошибка","Error"):T("Ответ","Answer");
+        }
+        private string Output(Dictionary<string,object> h)
+        {
+            string text=GetStr(h,"output_full","");
+            if(text=="") text=GetStr(h,"snippet","");
+            return text!=""?text:GetStr(h,"detail","");
+        }
+        private void Rows(List<Dictionary<string,object>> jobs)
+        {
+            var items=new List<Dictionary<string,object>>();
+            if(tab==1) { items.AddRange(history); items.Reverse(); }
+            else foreach(var j in jobs) if(GetStr(j,"phase","")=="queued") items.Add(j);
+            var key=new StringBuilder(tab.ToString());
+            foreach(var h in items) key.Append("|"+GetStr(h,"id",GetStr(h,"ts",""))+GetStr(h,"detail",""));
+            if(cachedRows==key.ToString()) return;
+            cachedRows=key.ToString(); feed.Children.Clear();
+            if(items.Count==0) feed.Children.Add(Label(tab==1?T("Здесь появятся завершённые шаги.","Completed steps will appear here."):T("Очередь пуста","Queue is empty"),14,Soft));
+            foreach(var h in items) {
+                var item=h;
+                string heading=tab==1?GetStr(h,"ts","")+"   "+Kind(h):T("В очереди","Queued");
+                string thoughtTag=GetStr(h,"reasoning","")!=""?T(" · Рассуждения"," · Reasoning"):"";
+                var left=Label(heading+thoughtTag,12,GetStr(h,"kind","")=="error"?Coral:Mint,true);
+                left.Margin=new Thickness(0,0,8,0);
+                var right=Prefix(Logo(GetStr(h,"model",""),16),Label(ShortModel(GetStr(h,"model","")),12,Soft),6);
+                string summary=GetStr(h,"title","");
+                if (summary=="" || tab==1 && GetStr(h,"kind","")=="tool") summary=GetStr(h,"detail",Output(h)).Replace(GetStr(h,"model","")+": ","");
+                var title=Label(summary.Replace("\n"," ").Replace("\r"," "),14,Ink);
+                var row=ActionButton(heading,delegate {
+                    opened=item; section=tab==2?0:GetStr(item,"reasoning","")!=""?1:2;
+                    chooseAnswer=false; readKey=""; Refresh();Enter(reader,0,10,0);
+                },Ink,heading+thoughtTag+" · "+summary+" · "+ShortModel(GetStr(h,"model","")));
+                row.Height=61; row.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+                row.Content=Stack(false,Line(left,right,22),title);
+                row.Background=Surface; row.Margin=new Thickness(0,0,4,5);
+                feed.Children.Add(row);
+            }
+        }
+        private void RenderFeed(List<Dictionary<string,object>> jobs)
+        {
+            bool showList=tab!=0 && opened==null;
+            reader.Visibility=Visible(!showList); list.Visibility=Visible(showList);
+            modes.Visibility=Visible(!showList); back.Visibility=Visible(opened!=null);
+            caption.Visibility=Visibility.Collapsed; copy.Visibility=Visibility.Collapsed;
+            latest.Visibility=Visibility.Collapsed;
+            readerTop.Visibility=Visible(!showList);
+            if(showList) {UpdateStreamSource(null);Rows(jobs); return;}
+            var entry=opened;
+            if(tab==0 && !busy && history.Count>0) entry=history[history.Count-1];
+            var live=GetDict(snap,"live");
+            var source=entry;
+            if(source==null && busy)source=jobs.Find(j=>GetStr(j,"id","")==selected);
+            UpdateStreamSource(source);
+            string key=entry==null?"live:"+selected:"step:"+GetStr(entry,"id",GetStr(entry,"ts",""));
+            // Preserve the viewport as an active step settles into history.
+            if(tab==0 && entry!=null && GetStr(entry,"job_id","")!="" &&
+                liveKey=="live:"+GetStr(entry,"job_id","") && follow && reader.SelectionLength==0) {
+                readKey=key+"|"+section;
+            }
+            if(tab==0 && liveKey!=key && (!follow || reader.SelectionLength>0) && readKey!="" && !held)
+                held=true;
+            bool newStep=liveKey!=key;
+            liveKey=key;
+            if(tab==0 && held) {
+                modes.Visibility=Visibility.Collapsed; caption.Text=T("Чтение приостановлено","Reading paused");
+                caption.Visibility=Visibility.Visible; copy.Visibility=Visibility.Visible; UpdateLatest(); return;
+            }
+            if(tab==0 && newStep && !readKey.StartsWith(key+"|")) chooseAnswer=true;
+            string idea=GetStr(entry??live,"reasoning","");
+            string result=entry==null?GetStr(live,"text",""):Output(entry);
+            string query=entry==null?GetStr(GetDict(snap,"active"),"title",""):GetStr(entry,"prompt_full","");
+            if(entry==null) foreach(var job in jobs) if(GetStr(job,"id","")==selected) query=GetStr(job,"prompt_full",query);
+            if(query=="") query=GetStr(entry,"title","");
+            bool empty=entry==null && !busy;
+            if(empty) {
+                query=idea="";
+                result=loading?T("Подключаюсь…","Connecting…"):(connectionLost || snap==null)?
+                    T("Проверьте, запущен ли MultiTool Desktop. Relay подключится автоматически.","Check that MultiTool Desktop is running. Relay will reconnect automatically."):
+                    T("Отправьте запрос через Relay. Здесь появятся ответ и рассуждения, если модель их передаст.","Send a request through Relay. The response and any reasoning the model provides will appear here.");
+            }
+            prompt.Visibility=Visible(query!="" && !empty); reasoning.Visibility=Visible(idea!="");
+            answer.Visibility=Visible(!empty && (result!="" || idea=="") && tab!=2);
+            answer.Content=entry!=null && tab==1?Kind(entry):T("Ответ","Output");
+            if(chooseAnswer && (follow && reader.SelectionLength==0 || !readKey.StartsWith(key+"|"))) section=idea!=""?1:2;
+            if(section==0 && query=="" || section==1 && idea=="" || section==2 && result=="" && idea!="") section=idea!=""?1:2;
+            int i=0;
+            foreach(var b in new Button[]{prompt,reasoning,answer}) {
+                ((StateButton)b).UpdateActive(i==section);
+                b.Foreground=i==section?Mint:Soft; b.Background=i++==section?Layer:Clear;
+            }
+            string value=section==0?query:section==1?idea:result;
+            copy.Visibility=Visible(value!="" && !empty);
+            if(value=="") value=T("Ожидаю начало ответа…","Waiting for the first words…");
+            reader.FontFamily=entry!=null && section==2 && GetStr(entry,"kind","")=="tool"?Mono:_win.FontFamily;
+            if(empty || entry!=null) {
+                caption.Visibility=Visibility.Visible;
+                caption.Text=empty?T("Начало работы","Getting started"):
+                    (tab==0?T("Последняя запись · ","Last entry · "):"")+GetStr(entry,"ts","")+"   "+ShortModel(GetStr(entry,"model",""))+"   ·   "+(tab==2?T("В очереди","Queued"):Kind(entry));
+            }
+            modes.Visibility=Visible(!empty); readerTop.Visibility=Visible(!empty);
+            string next=key+"|"+section;
+            bool changed=next!=readKey;
+            if(changed || lastText!=value) {
+                bool bottom=changed?busy && tab==0 && follow:follow && reader.SelectionLength==0;
+                if(changed) { follow=true; reader.Select(0,0); }
+                double offset=reader.VerticalOffset;
+                int start=reader.SelectionStart, length=reader.SelectionLength;
+                writing=true;
+                if(!changed && value.StartsWith(lastText,StringComparison.Ordinal)) reader.AppendText(value.Substring(lastText.Length));
+                else reader.Text=value;
+                if(!changed && length>0) reader.Select(Math.Min(start,value.Length),Math.Min(length,Math.Max(0,value.Length-start)));
+                if(bottom) reader.ScrollToEnd(); else reader.ScrollToVerticalOffset(changed?0:offset);
+                writing=false;
+                readKey=next; lastText=value;
+            }
+            if(!empty && (held || reader.ExtentHeight>reader.ViewportHeight+2)) UpdateLatest();
+        }
+
+        private void TogglePin()
+        {
+            _win.Topmost=_isPinned=!_isPinned; SavePrefs(); Build();
+        }
+        private void Receive(Dictionary<string,object> data)
+        {
+            loading=false;
+            connectionLost=data==null;
+            if(connectionLost){armed=feedback="";Refresh();return;}
+            snap=data;
+            history=GetList(data,"history");
+            var active=GetDict(data,"active");
+            string priorId=selected;
+            string id="";
+            foreach(var j in GetList(data,"active_jobs"))
+                if (GetStr(j,"phase","")=="running") { id=GetStr(j,"id",""); break; }
+            if (id!=selected && armed!="") feedback="";
+            if (busy && data!=null && active==null && elapsed>=20 && _notifyEnabled && !_isExpanded)
+                Notice(T("Запрос завершён  ·  ","Request ended  ·  ")+FormatTimer(elapsed));
+            busy=active!=null;
+            elapsed=GetInt(active,"elapsed_sec",0);
+            long now=watch.ElapsedMilliseconds;
+            int count=GetInt(active,"chars",0);
+            if (id!=selected || !busy || count<previousCount) {
+                armed=""; selected=id; Array.Clear(samples,0,samples.Length);
+            } else if (now>previousTime) {
+                Array.Copy(samples,1,samples,0,samples.Length-1);
+                samples[samples.Length-1]=(count-previousCount)*1000.0/(now-previousTime);
+            }
+            hasSample=busy && previousTime!=0 && id!="" && id==priorId;
+            previousTime=now; previousCount=count;
+            Refresh();
+        }
+        private void Refresh()
+        {
+            var active=GetDict(snap,"active");
+            var config=GetDict(snap,"config");
+            var jobs=GetList(snap,"active_jobs");
+            int queued=GetInt(GetDict(snap,"queue"),"queued",0);
+            int idle=GetInt(active,"idle_sec",0);
+            bool offline=connectionLost || snap==null;
+            bool stalled=busy && idle>=15;
+            bool retry=GetStr(active,"stage","")=="retrying_tool_format";
+            string state=loading?T("Подключение…","Connecting…"):offline?T("Нет связи","Offline"):
+                stalled?T("Пауза ","Quiet for ")+idle+T(" с","s"):retry?T("Повтор","Retrying"):
+                busy?T("Генерация","Generating"):queued>0?T("В очереди","Queued"):
+                !desktop?T("Нет MultiTool","Desktop offline"):GetDict(snap,"worker")==null?T("Нет данных Worker","Worker unknown"):T("Готов","Ready");
+            var tint=loading?Soft:offline || stalled || (!desktop && !busy)?Coral:retry?Lavender:Mint;
+            string name=ShortModel(GetStr(active,"model",""));
+            string variant=GetStr(active,"variant","");
+            string timer=busy?FormatTimer(elapsed):"";
+            if (DateTime.UtcNow>=expires) { armed=""; feedback=""; }
+            if(_win.IsVisible && watch.ElapsedMilliseconds>=nextSync && !_showSettings)Sync();
+            message.Text=acting?T("Отправляю…","Sending…"):feedback;
+            message.Visibility=message.Text!=""?Visibility.Visible:streamView?Visibility.Hidden:Visibility.Collapsed;
+            string speed=(hasSample || _demoMode?Math.Round(samples[47]).ToString():"—")+T(" зн./с"," char/s");
+            var compactSignals=ClientSignals(GetList(board,"sessions"));
+            int avatarSignal=AvatarSignal(compactSignals,offline || !desktop || loading);
+            if(headerAvatar!=null && headerAvatarKey!=avatarSignal+"|"+companion) {
+                headerAvatarKey=avatarSignal+"|"+companion;
+                PaintAvatar(headerAvatar,avatarSignal,true);
+            }
+            if (!_isExpanded) {
+                CompactStatus(compactSignals,avatarSignal);
+            } else if (_showSettings) {
+                int timeout=GetInt(config,"idle_timeout",0);
+                info.Text="Relay  "+(offline?"—":"OK")+"    /    Desktop  "+(desktop?"OK":"—")+"    /    Worker  "+GetStr(GetDict(snap,"worker"),"stage","—")
+                    +"\n127.0.0.1:"+_port+"    ·    "+T("Тайм-аут ","Timeout ")+(timeout==0?"—":timeout+T(" с","s"));
+                int i=0;
+                foreach(int seconds in new int[]{60,180,300,600}) {
+                    var b=times[i++]; b.Background=timeout==seconds?Layer:Clear;
+                    b.Foreground=timeout==seconds?Mint:Soft; b.IsEnabled=!offline && config!=null && !sending;
+                }
+            } else if(!streamView) {
+                if(focused==null){
+                    if(homeBusy!=busy || homeOffline!=connectionLost)DrawCards();
+                    Footer(state,tint,name,timer,queued);UpdateTimers();
+                }
+                else if(AtDetail)UpdateRelayThoughts();
+            } else {
+                var stats=GetDict(snap,"stats");
+                if(!offline && busy && !stalled && !retry && GetStr(GetDict(snap,"live"),"text","")=="" && GetStr(GetDict(snap,"live"),"reasoning","")!="") state=T("Размышляет","Thinking");
+                status.Text="●   "+state; status.Foreground=tint; clock.Text=timer;
+                model.Text=busy?name+(variant==""?"":"  ·  "+variant):loading?"MultiTool Relay":offline?T("Ожидание Relay","Waiting for Relay"):
+                    queued>0?T("Ожидание запуска","Waiting to start"):desktop?T("Жду запрос","Waiting for a request"):T("Запустите MultiTool","Start MultiTool");
+                string brand=busy?name:"multitool";
+                if(streamBrand!=brand){streamBrand=brand;streamLogo.Child=Logo(brand,22);}
+                PaintRate(18);
+                metrics.Text=offline && busy?T("Показаны последние полученные данные","Showing last received data"):busy?FormatSpacedInt(previousCount)+T(" зн.   ·   "," chars   ·   ")+speed:
+                    offline?"127.0.0.1:"+_port:T("За сессию  ·  ","Session  ·  ")+FormatCompactNum(GetInt(stats,"total_tokens",0))+T(" токенов"," tokens");
+                extra.Text=busy?T("Шаг ","Step ")+GetInt(active,"step",0):offline?T("Автоповтор","Auto-retry"):T("Ответов  ","Replies  ")+GetInt(stats,"completed",0);
+                tabQueue.Content=T("Очередь","Queue")+"  "+queued;
+                tabQueue.Visibility=Visible(queued>0 || tab==2);
+                int n=0;
+                foreach(var b in new Button[]{tabLive,tabHistory,tabQueue}) {
+                    ((StateButton)b).UpdateActive(n==tab);
+                    b.Background=n==tab?Layer:Clear; b.Foreground=n++==tab?Lavender:Soft;
+                }
+                RenderFeed(jobs);
+                if(!LiveStopContext && armed!=""){armed=feedback="";message.Text="";}
+                stop.Visibility=Visible(LiveStopContext);
+                stop.Content=armed!=""?T("Да, остановить","Confirm stop"):T("■  Стоп","■  Stop");
+                stop.Background=armed!=""?Coral:StopSurface; stop.Foreground=armed!=""?Surface:Coral;
+                System.Windows.Automation.AutomationProperties.SetName(stop,armed!=""?T("Да, остановить","Confirm stop"):T("Стоп","Stop"));
+                stop.IsEnabled=LiveStopContext && !offline && !sending && selected.Length==12;
+                streamActions.Visibility=Visible(LiveStopContext || originButton.Visibility==Visibility.Visible);
+            }
+            PositionWindow();
+        }
+        private void Notice(string note)
+        {
+            feedback=note; expires=DateTime.UtcNow.AddSeconds(4);
+            if (!_win.IsVisible && _trayIcon!=null && _notifyEnabled) _trayIcon.Text="MultiTool Relay · "+SingleLineTail(note,40);
+        }
+        private void CopyOutput()
+        {
+            string output=reader.SelectionLength>0?reader.SelectedText:reader.Text;
+            if (output=="") Notice(T("Нет текста ответа","No output available"));
+            else try { Clipboard.SetText(output); Notice(T("Скопировано","Copied")); }
+            catch { Notice(T("Буфер обмена занят","Clipboard busy")); }
+            Refresh();
+        }
+        // History, the queue and a held reader never own the current live request.
+        private bool LiveStopContext {get{return _isExpanded && streamView && !_showSettings &&
+            tab==0 && opened==null && !held && busy;}}
+        private void Cancel()
+        {
+            if (connectionLost || !LiveStopContext || selected.Length!=12 || sending) return;
+            if (armed!=selected || DateTime.UtcNow>=expires) {
+                armed=selected; Notice(T("Остановить текущий запрос?","Stop this request?")); Refresh(); return;
+            }
+            armed=""; feedback="";
+            Post("/cancel","id",selected);
+        }
+        private void Post(string path,string field,object value)
+        {
+            if (_demoMode) {
+                if (field=="id") { snap["active"]=null; snap["active_jobs"]=null; snap["live"]=null; }
+                else GetDict(snap,"config")[field]=value;
+                Receive(snap); return;
+            }
+            sending=true; Refresh();
+            ThreadPool.QueueUserWorkItem(delegate {
+                bool ok=false;
+                try {
+                    var json=new JavaScriptSerializer();
+                    var d=json.DeserializeObject(HttpCall("POST",path,json.Serialize(new Dictionary<string,object>{{field,value}}),2500)) as Dictionary<string,object>;
+                    ok=GetInt(d,field=="id"?"cancelled":field,0)==(field=="id"?1:(int)value);
+                } catch { }
+                _win.Dispatcher.BeginInvoke(new Action(delegate {
+                    sending=false;
+                    Notice(ok?(field=="id"?T("Запрос остановлен","Request stopped"):T("Тайм-аут сохранён","Timeout saved")):T("Команда не выполнена","Command failed"));
+                    Refresh();
+                }));
+            });
+        }
+
+        private void Poll()
+        {
+            var thread=new Thread(delegate() {
+                int cycle=0; bool up=false;
+                while (!_closing) {
+                    if (cycle++%5==0) up=IsProcessRunning("MultiTool");
+                    Dictionary<string,object> data=null;
+                    try { data=_json.DeserializeObject(HttpCall("GET","/monitor-data",null,2000)) as Dictionary<string,object>; }
+                    catch { LoadApiKey(); }
+                    bool found=up;
+                    _win.Dispatcher.BeginInvoke(new Action(delegate { desktop=found; Receive(data); }));
+                    Thread.Sleep(GetDict(data,"active")==null?1500:500);
+                }
+            });
+            thread.IsBackground=true; thread.Start();
+        }
+        private bool moving, dragChanged, startedOnAvatar;
+        private Point dragStart;
+        private double dragLeft,dragTop;
+        private static Matrix ToDevice(Window window)
+        {
+            var source=PresentationSource.FromVisual(window);
+            return source!=null && source.CompositionTarget!=null?source.CompositionTarget.TransformToDevice:Matrix.Identity;
+        }
+        private Rect WorkArea()
+        {
+            var primary=SystemParameters.WorkArea;
+            if(!_hasCustomPos || _win==null || double.IsNaN(_customX) || double.IsNaN(_customY) ||
+                double.IsInfinity(_customX) || double.IsInfinity(_customY))return primary;
+            var matrix=ToDevice(_win);
+            var point=matrix.Transform(new Point(_customX-10,_customY+10));
+            var screen=System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)point.X,(int)point.Y)).WorkingArea;
+            matrix.Invert();
+            return new Rect(matrix.Transform(new Point(screen.Left,screen.Top)),
+                            matrix.Transform(new Point(screen.Right,screen.Bottom)));
+        }
+        private void ApplyWindowBounds(Rect area)
+        {
+            var safe=PanelWorkArea(area);
+            _win.MaxWidth=Math.Max(1,safe.Width);
+            _win.MaxHeight=_isExpanded?VerticalRoom(safe,EffectiveAnchor(area),opensUp):Math.Max(1,safe.Height);
+            if(shell!=null)shell.MaxHeight=_win.MaxHeight;
+        }
+        private static Point PlaceWindow(Rect area,Size windowSize,double right,double top)
+        {
+            if(double.IsNaN(right)||double.IsInfinity(right))right=area.Right-18;
+            if(double.IsNaN(top)||double.IsInfinity(top))top=area.Top+16;
+            return new Point(Math.Max(area.Left,Math.Min(area.Right-windowSize.Width,right-windowSize.Width)),
+                             Math.Max(area.Top,Math.Min(area.Bottom-windowSize.Height,top)));
+        }
+        // Keep the compact anchor compatible with positions saved by older builds.
+        private const double CompactAvatarRight=26, CompactAvatarTop=20.5;
+        private Point AvatarLocal()
+        {
+            var avatar=_isExpanded?headerAvatar:miniAvatar;
+            if(avatar!=null && avatar.IsArrangeValid && avatar.ActualWidth>0 && shell.IsAncestorOf(avatar))
+                return avatar.TranslatePoint(new Point(avatar.ActualWidth/2,avatar.ActualHeight/2),_win);
+            return new Point(Math.Max(0,_win.ActualWidth-CompactAvatarRight),CompactAvatarTop);
+        }
+        private static Point PlaceAvatar(Rect area,Size windowSize,Point local,Point anchor)
+        {
+            return PlaceWindow(area,windowSize,anchor.X-local.X+windowSize.Width,anchor.Y-local.Y);
+        }
+        private static Rect PanelWorkArea(Rect area)
+        {
+            var x=Math.Min(8,Math.Max(0,(area.Width-1)/2));
+            var y=Math.Min(6,Math.Max(0,(area.Height-1)/2));
+            return new Rect(area.Left+x,area.Top+y,Math.Max(1,area.Width-2*x),Math.Max(1,area.Height-2*y));
+        }
+        private static bool OpensToRight(Rect area,Point anchor,double preferredWidth)
+        {
+            double roomLeft=anchor.X-area.Left,roomRight=area.Right-anchor.X;
+            return roomLeft<Math.Min(preferredWidth,area.Width)-32 && roomRight>roomLeft;
+        }
+        private Point DesiredAnchor(Rect work)
+        {
+            double right=_hasCustomPos?_customX:_dock=="top"?work.Left+work.Width/2+CompactAvatarRight:work.Right-18;
+            double top=_hasCustomPos?_customY:_dock=="right"?work.Top+(work.Height-40)/2:work.Top+16;
+            if(double.IsNaN(right)||double.IsInfinity(right))right=work.Right-18;
+            if(double.IsNaN(top)||double.IsInfinity(top))top=work.Top+16;
+            return new Point(right-CompactAvatarRight,top+CompactAvatarTop);
+        }
+        private Point EffectiveAnchor(Rect work)
+        {
+            return _isExpanded && expandedAnchor.HasValue?expandedAnchor.Value:DesiredAnchor(work);
+        }
+        private Point? CaptureCompactAnchor()
+        {
+            if(_isExpanded || !_win.IsVisible || miniAvatar==null)return null;
+            _win.UpdateLayout();
+            return AvatarLocal()+new Vector(_win.Left,_win.Top);
+        }
+        private void QueuePositionCheck()
+        {
+            if(positionQueued || moving || _closing || !_win.IsVisible)return;
+            positionQueued=true;
+            _win.Dispatcher.BeginInvoke(DispatcherPriority.Render,new Action(delegate{
+                positionQueued=false;
+                PositionWindow();
+            }));
+        }
+        private void PositionWindow()
+        {
+            if(moving || !_win.IsVisible)return;
+            var work=WorkArea();
+            ApplyWindowBounds(work);
+            _win.UpdateLayout();
+            var position=PlaceAvatar(PanelWorkArea(work),new Size(_win.ActualWidth,_win.ActualHeight),
+                                     AvatarLocal(),EffectiveAnchor(work));
+            _win.Left=position.X;_win.Top=position.Y;
+        }
+        private void RememberAvatarPosition()
+        {
+            var local=AvatarLocal();
+            _customX=_win.Left+local.X+CompactAvatarRight;
+            _customY=_win.Top+local.Y-CompactAvatarTop;
+        }
+        private static Point CursorPixels()
+        {
+            var p=System.Windows.Forms.Cursor.Position;
+            return new Point(p.X,p.Y);
+        }
+        private bool MoveWithPointer(Point pointer)
+        {
+            var inverse=ToDevice(_win);inverse.Invert();
+            var delta=inverse.Transform(pointer-dragStart);
+            if(!dragChanged && delta.Length<5)return false;
+            dragChanged=true;
+            _win.Left=dragLeft+delta.X;
+            _win.Top=dragTop+delta.Y;
+            return true;
+        }
+        private void EndPointerMove(bool click)
+        {
+            if(!moving)return;
+            moving=false;
+            bool toggle=click && startedOnAvatar && !dragChanged;
+            startedOnAvatar=false;
+            if(_win.IsMouseCaptured)_win.ReleaseMouseCapture();
+            if(dragChanged) {
+                var previous=WorkArea();
+                expandedAnchor=null;
+                RememberAvatarPosition();
+                _hasCustomPos=true;
+                var current=WorkArea();
+                if(_isExpanded && (Math.Abs(current.Width-previous.Width)>1 || Math.Abs(current.Height-previous.Height)>1 ||
+                   openToRight!=OpensToRight(PanelWorkArea(current),DesiredAnchor(current),PreferredWidth) ||
+                   opensUp!=OpensUp(PanelWorkArea(current),DesiredAnchor(current))))
+                    Build();
+                PositionWindow();
+                RememberAvatarPosition();
+                SavePrefs();
+            } else if(toggle) ToggleWidget();
+        }
+        private void ToggleWidget()
+        {
+            if(_isExpanded)SetExpanded(false);
+            else OpenCompact();
+        }
+        private static DependencyObject ParentOf(DependencyObject obj)
+        {
+            var content=obj as FrameworkContentElement;
+            if(content!=null)return content.Parent;
+            return obj is Visual || obj is System.Windows.Media.Media3D.Visual3D?VisualTreeHelper.GetParent(obj):null;
+        }
+        // 2: avatar (click or drag), 1: empty grip area (drag only), 0: another control/content.
+        private int GestureTarget(DependencyObject source,double y)
+        {
+            for(var current=source;current!=null;current=ParentOf(current)){
+                if(current==miniAvatar || current==headerAvatar)return 2;
+                if(current is ButtonBase || current is TextBoxBase || current is ScrollBar || current is Thumb)return 0;
+                if(current==headerRow)return 1;
+                if(current==shell)break;
+            }
+            return !_isExpanded || (!opensUp && y<=44)?1:0;
+        }
+        private void SetExpanded(bool expand)
+        {
+            bool opening=expand && !_isExpanded;
+            if(opening)expandedAnchor=CaptureCompactAnchor();
+            if(!expand)expandedAnchor=null;
+            _isExpanded=expand;
+            if(!expand)_showSettings=false;
+            else if(opening && !_showSettings)ResetHomeView();
+            Build();
+            if(opening)FadePanelIn();
+        }
+        private void CloseWidget() { _win.Close(); }
+        public void Run()
+        {
+            if (!_demoMode) LoadApiKey();
+            var app=new Application { ShutdownMode=ShutdownMode.OnMainWindowClose };
+            shell=new Border { Background=Surface,BorderBrush=BrushFromHex("#38393B"), BorderThickness=new Thickness(1) };
+            _win=new Window { Title="MultiTool Relay", Background=Clear, AllowsTransparency=true, WindowStyle=WindowStyle.None,
+                ResizeMode=ResizeMode.NoResize, SizeToContent=SizeToContent.WidthAndHeight, ShowInTaskbar=false,
+                ShowActivated=false, Topmost=_isPinned, FontFamily=new FontFamily("Segoe UI"), Content=shell, UseLayoutRounding=true };
+            bool capture=!String.IsNullOrEmpty(_capturePath);
+            LoadLogos();
+            var tick=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(500)};
+            tick.Tick+=delegate{
+                if(_stopSignal!=null && _stopSignal.WaitOne(0)){CloseWidget();return;}
+                if(!_win.IsVisible)return;
+                if(IsHome)UpdateTimers();else if(AtDetail)UpdateReasoningClocks();
+            };tick.Start();
+            var quotaClock=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(1250)};
+            quotaClock.Tick+=delegate {
+                if(IsHome && _win.IsVisible){ReadQuotasIfDue();DrawQuotas(snap);}
+            };
+            quotaClock.Start();
+            _win.Closed+=delegate{quotaClock.Stop();};
+            var look=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(33)};
+            look.Tick+=delegate{FollowPointer();};look.Start();
+            _win.Closed+=delegate{look.Stop();};
+            if (!capture && !_demoMode) {
+                _stopSignal=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\MultiToolRelayWidget.Stop");
+                SetupTray();
+                _win.IsVisibleChanged+=delegate{UpdateTrayVisibility();};
+            }
+            _win.SourceInitialized+=delegate {
+                if (capture || _demoMode) return;
+                var hwnd=new WindowInteropHelper(_win).Handle;
+                if (NativeMethods.RegisterHotKey(hwnd,1,NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT,NativeMethods.VK_M)) {
+                    HwndSource.FromHwnd(hwnd).AddHook(WndProc);
+                    _win.Closing+=delegate { NativeMethods.UnregisterHotKey(hwnd,1); };
+                } else Notice(T("Ctrl+Shift+M уже занято","Ctrl+Shift+M is unavailable"));
+            };
+            _win.Closing+=delegate{_closing=true;};
+            _win.Closed+=delegate {
+                tick.Stop();
+                DisposeTray();
+                if(_stopSignal!=null){_stopSignal.Dispose();_stopSignal=null;}
+            };
+            TextOptions.SetTextFormattingMode(_win,TextFormattingMode.Display);
+            _win.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
+                if(e.Key==Key.Escape) {
+                    GoBack();e.Handled=true;
+                } else if(Keyboard.Modifiers==ModifierKeys.Control) {
+                    if(e.Key==Key.F || e.Key==Key.K) {
+                        if(searching && search!=null){search.Focus();search.SelectAll();}else SearchMode();
+                        e.Handled=true;
+                    }
+                    else if(e.Key==Key.L && _isExpanded && focused==null && !_showSettings) {
+                        if(streamView)ShowMainScreen();else OpenRelayJournal(false);e.Handled=true;
+                    }
+                }
+            };
+            _win.PreviewMouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e) {
+                int target=GestureTarget(e.OriginalSource as DependencyObject,e.GetPosition(shell).Y);
+                if(target==0 || moving)return;
+                dragStart=CursorPixels();dragLeft=_win.Left;dragTop=_win.Top;
+                dragChanged=false;startedOnAvatar=target==2;
+                moving=_win.CaptureMouse();
+                if(moving)e.Handled=true;
+                else startedOnAvatar=false;
+            };
+            _win.PreviewMouseMove+=delegate(object sender,MouseEventArgs e) {
+                if(!moving)return;
+                if(e.LeftButton!=MouseButtonState.Pressed){EndPointerMove(false);return;}
+                if(MoveWithPointer(CursorPixels()))e.Handled=true;
+            };
+            _win.PreviewMouseLeftButtonUp+=delegate(object sender,MouseButtonEventArgs e) {
+                if(!moving)return;
+                MoveWithPointer(CursorPixels());EndPointerMove(true);e.Handled=true;
+            };
+            _win.LostMouseCapture+=delegate { EndPointerMove(false); };
+            if(_demoMode) {
+                board=_json.DeserializeObject(@"{
+                    ""sessions"":[
+                    {""client"":""OpenCode"",""path"":""C:\\Projects\\storefront"",""title"":""Проверить корзину перед релизом"",""state"":""ask"",""kind"":""bash"",""model"":""deepseek-v4.1-flash"",""request"":{""id"":""test"",""action"":""bash"",""resources"":[""npm test -- cart/checkout.test.ts""],""message"":""Запустить тесты оформления заказа после правок в расчёте скидок.""}},
+                    {""client"":""T3"",""path"":""C:\\Projects\\studio"",""title"":""Сгладить движение камеры"",""preview"":""Проверяю плавность движения при 30 и 60 кадрах в секунду."",""state"":""running"",""model"":""deepseek-v4.1-flash"",""variant"":""high""},
+                    {""client"":""T3"",""path"":""C:\\Projects\\storefront"",""title"":""Фильтры каталога"",""preview"":""Фильтры сохраняются в адресной строке. Все 14 тестов прошли."",""state"":""done"",""files"":3,""additions"":84,""deletions"":12,""model"":""gigachat-4-moa""},
+                    {""client"":""OpenCode"",""path"":""C:\\Projects\\studio"",""title"":""Добавить тесты для экспорта"",""state"":""idle"",""model"":""deepseek-v4-flash""},
+                    {""client"":""T3"",""path"":""C:\\Projects\\storefront"",""title"":""Обновить поиск по каталогу"",""state"":""idle"",""model"":""gigachat-4""}],
+                    ""issues"":[]}") as Dictionary<string,object>;
+            }
+            if(_demoMode){
+                int counter=0;
+                foreach(var item in GetList(board,"sessions")) {
+                    item["id"]="demo"+counter;
+                    item["updated"]=(long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalMilliseconds-60000*(counter*counter+1);
+                    if(counter==1)item["started"]=NowMs-326000;
+                    counter++;
+                }
+            }
+            SetExpanded(_startExpanded || _startSettings);
+            if (_demoMode) {
+                desktop=true;
+                Receive(BuildDemoSnapshot());
+                for(int i=0;i<samples.Length;i++) samples[i]=Math.Round(12+Math.Abs(Math.Cos(i*.21)*Math.Sin(i*.85))*80);
+                if (_showToastPreview) Notice(T("Запрос завершён  ·  0:42","Request ended  ·  0:42"));
+                Refresh();
+            } else Poll();
+            _win.SizeChanged+=delegate{QueuePositionCheck();};
+            _win.Show(); PositionWindow();QueuePositionCheck();
+            if (capture) {
+                var timer=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(_demoMode?450:2400) };
+                timer.Tick+=delegate { timer.Stop(); CaptureWindowPng(_capturePath); CloseWidget(); };
+                timer.Start();
+            }
+            app.Run(_win);
+        }
+        private IntPtr WndProc(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled)
+        {
+            if(msg==NativeMethods.WM_HOTKEY && wParam.ToInt32()==1) {
+                bool expand=!_win.IsVisible || !_isExpanded;
+                _win.Show(); SetExpanded(expand); if(expand) _win.Activate(); handled=true;
+            }
+            return IntPtr.Zero;
+        }
+
+        private void UpdateTrayVisibility()
+        {
+            if(_trayIcon==null)return;
+            bool show=!_win.IsVisible && !_closing;
+            if(_trayIcon.Visible!=show)_trayIcon.Visible=show;
+            if(!show)_trayIcon.Text="MultiTool Relay (Ctrl+Shift+M)";
+        }
+        private void DisposeTray()
+        {
+            var old=_trayIcon;
+            _trayIcon=null;
+            if(old==null)return;
+            var menu=old.ContextMenuStrip;
+            var mark=old.Icon;
+            old.Visible=false;
+            old.Dispose();
+            if(menu!=null)menu.Dispose();
+            if(mark!=null)mark.Dispose();
+        }
+        private void SetupTray()
+        {
+            if(_trayIcon!=null)return;
+            _trayIcon = new System.Windows.Forms.NotifyIcon
+            {
+                Text = "MultiTool Relay (Ctrl+Shift+M)",
+                Icon = TrayMark(),
+                Visible = false
+            };
+            var menu = new System.Windows.Forms.ContextMenuStrip();
+            menu.Items.Add(T("Развернуть виджет (Ctrl+Shift+M)", "Expand Widget (Ctrl+Shift+M)"), null, delegate { _win.Show(); SetExpanded(true); _win.Activate(); });
+            menu.Items.Add(T("Свернуть", "Collapse"), null, delegate { _win.Show(); SetExpanded(false); });
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            menu.Items.Add(T("Выход", "Exit"), null, delegate { CloseWidget(); });
+            _trayIcon.ContextMenuStrip = menu;
+
+            _trayIcon.MouseClick += delegate(object s, System.Windows.Forms.MouseEventArgs e)
+            {
+                if (e.Button == System.Windows.Forms.MouseButtons.Left)
+                {
+                    if (!_win.IsVisible) { _trayIcon.Text="MultiTool Relay (Ctrl+Shift+M)"; _win.Show(); SetExpanded(true); }
+                    else SetExpanded(!_isExpanded);
+                    PositionWindow();
+                }
+            };
+        }
+
+        private string HttpCall(string method, string path, string jsonBody, int timeoutMs)
+        {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + path);
+            req.Method = method;
+            req.Proxy = null;
+            req.AllowAutoRedirect = false;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            if (!string.IsNullOrEmpty(_apiKey)) req.Headers["Authorization"] = "Bearer " + _apiKey;
+            if (jsonBody != null)
+            {
+                req.ContentType = "application/json";
+                byte[] bytes = Encoding.UTF8.GetBytes(jsonBody);
+                req.ContentLength = bytes.Length;
+                using (var st = req.GetRequestStream()) st.Write(bytes, 0, bytes.Length);
+            }
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
+        }
+
+        private void UpdateStreamSource(Dictionary<string,object> record)
+        {
+            string sid=GetStr(record,"origin_session","");
+            string hint=GetStr(record,"origin_harness","");
+            string origin=sid==""?"":hint+"|"+sid;
+            activeOrigin=origin;
+            originButton.Visibility=Visibility.Collapsed;
+            if(origin==""){return;}
+            if(origin!=requestedOrigin){
+                requestedOrigin=origin;
+                originTarget=null;originRetry=0;
+            }
+            if(originTarget!=null){
+                string client=GetStr(originTarget,"client","");
+                if(client!="OpenCode" && client!="T3")return;
+                string label=T("Открыть в ","Open in ")+client;
+                if(AutomationProperties.GetName(originButton)!=label){
+                    originButton.Content=Prefix(Logo(client,16),Label(label,12,Ink,true),6);
+                    originButton.ToolTip=T("Открыть исходную сессию","Open the original session");
+                    AutomationProperties.SetName(originButton,label);
+                }
+                originButton.Visibility=Visibility.Visible;
+                return;
+            }
+            if(_demoMode || connectionLost || checkingOrigin || watch.ElapsedMilliseconds<originRetry)return;
+            checkingOrigin=true;
+            Adapter(new Dictionary<string,object>{{"op","source_target"},{"id",sid},{"harness",hint}},delegate(Dictionary<string,object> data){
+                checkingOrigin=false;
+                if(_closing)return;
+                if(requestedOrigin==origin){
+                    originTarget=GetDict(data,"target");
+                    originRetry=watch.ElapsedMilliseconds+10000;
+                }
+                Refresh();
+            });
+        }
+        private static string OpenCodeLink(string id)
+        {
+            if(!System.Text.RegularExpressions.Regex.IsMatch(id,@"\Ases[A-Za-z0-9._-]{1,253}\z") || id.Contains(".."))
+                throw new InvalidDataException();
+            return "opencode://session/"+id;
+        }
+        private bool jumpPending;
+        private static string T3Link(string id,string environment)
+        {
+            if(!System.Text.RegularExpressions.Regex.IsMatch(id,@"\A[A-Za-z0-9_][A-Za-z0-9_:-]{0,149}\z"))
+                throw new InvalidDataException();
+            return "t3code://threads/"+Guid.ParseExact(environment,"D").ToString()+"/"+Uri.EscapeDataString(id);
+        }
+        private static bool T3ProtocolAvailable()
+        {
+            using(var key=Microsoft.Win32.Registry.ClassesRoot.OpenSubKey("t3code"))
+                return key!=null && key.GetValue("URL Protocol")!=null;
+        }
+        private void JumpNotice(string ru,string en)
+        {
+            Notice(T(ru,en)); Refresh();
+        }
+        private void OpenSessionLink(string link)
+        {
+            try {
+                using(Process.Start(new ProcessStartInfo(link){UseShellExecute=true})){}
+                SetExpanded(false);
+            } catch {
+                JumpNotice("Не удалось открыть ссылку на сессию","Could not open session link");
+            }
+        }
+        private void JumpSession(Dictionary<string,object> item)
+        {
+            if(_demoMode){JumpNotice("Демо · переход отключён","Demo · switch disabled");return;}
+            if(jumpPending)return;
+            string id=GetStr(item,"id","");
+            string client=GetStr(item,"client","");
+            try {
+                if(client=="OpenCode"){OpenSessionLink(OpenCodeLink(id));return;}
+                if(client!="T3")throw new InvalidDataException();
+                if(!T3ProtocolAvailable()){
+                    JumpNotice("Переход в T3 недоступен: Windows не видит приложение","T3 link is unavailable: Windows cannot find the app");
+                    return;
+                }
+                jumpPending=true;
+                Adapter(new Dictionary<string,object>{{"op","t3_target"},{"client","T3"},{"id",id}},delegate(Dictionary<string,object> result){
+                    jumpPending=false;
+                    if(_closing)return;
+                    if(result!=null && GetStr(result,"error","")=="missing_session"){
+                        nextSync=0;
+                        JumpNotice("Диалог больше не в списке T3. Список обновляется.","This session is no longer listed in T3. Refreshing sessions.");
+                        return;
+                    }
+                    string env=result==null?"":GetStr(result,"environment","");
+                    if(env==""){
+                        JumpNotice("Не удалось проверить диалог в T3","Could not verify the T3 session");
+                        return;
+                    }
+                    try { OpenSessionLink(T3Link(id,env)); }
+                    catch { JumpNotice("Не удалось открыть ссылку на сессию","Could not open session link"); }
+                });
+            } catch {
+                jumpPending=false;
+                JumpNotice("Не удалось открыть ссылку на сессию","Could not open session link");
+            }
+        }
+        private void CaptureWindowPng(string path)
+        {
+            try
+            {
+                _win.UpdateLayout();
+                var rtb = new RenderTargetBitmap((int)Math.Ceiling(_win.ActualWidth), (int)Math.Ceiling(_win.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+                rtb.Render(_win);
+                var enc = new PngBitmapEncoder();
+                enc.Frames.Add(BitmapFrame.Create(rtb));
+                using (var fs = File.Create(path)) enc.Save(fs);
+            }
+            catch { throw; }
+        }
+
+        private static bool IsProcessRunning(string name)
+        {
+            try { var all=Process.GetProcessesByName(name); foreach(var p in all)p.Dispose();return all.Length>0; } catch { return false; }
+        }
+
+        private static string ShortModel(string model)
+        {
+            if (string.IsNullOrEmpty(model)) return "Model";
+            if (model == "deepseek-v4.1-flash") return "DeepSeek V4.1 Flash";
+            if (model == "deepseek-v4-flash") return "DeepSeek V4 Flash";
+            if (model == "gigachat-4-moa") return "GigaChat 4 MoA";
+            if (model == "gigachat-4") return "GigaChat 4";
+            return model;
+        }
+
+        private static string FormatTimer(int sec)
+        {
+            if (sec < 0) sec = 0;
+            int m = sec / 60, s = sec % 60;
+            return m + ":" + (s < 10 ? "0" + s : s.ToString());
+        }
+
+        private static string FormatSpacedInt(int n)
+        {
+            return n.ToString("N0", CultureInfo.GetCultureInfo("ru-RU")).Replace('\u00A0', ' ');
+        }
+
+        private static string FormatCompactNum(int n)
+        {
+            if (n >= 1000000) return (n / 1000000.0).ToString("0.0", CultureInfo.InvariantCulture) + "M";
+            if (n >= 1000) return (n / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "k";
+            return n.ToString();
+        }
+
+        private static string SingleLineTail(string s, int maxLen)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (s.Length <= maxLen) return s;
+            return "…" + s.Substring(s.Length - maxLen);
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key)) return null;
+            return d[key] as Dictionary<string, object>;
+        }
+
+        private static List<Dictionary<string, object>> GetList(Dictionary<string, object> d, string key)
+        {
+            var outList = new List<Dictionary<string, object>>();
+            if (d == null || !d.ContainsKey(key)) return outList;
+            var raw = d[key] as IList;
+            if (raw == null) return outList;
+            foreach (var item in raw)
+            {
+                var dict = item as Dictionary<string, object>;
+                if (dict != null) outList.Add(dict);
+            }
+            return outList;
+        }
+
+        private static string GetStr(Dictionary<string, object> d, string key, string fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            return d[key].ToString();
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string key, int fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt32(d[key]); } catch { return fallback; }
+        }
+
+        private Dictionary<string, object> BuildDemoSnapshot()
+        {
+            var raw = @"{
+              ""status"": ""ok"",
+              ""models"": [""deepseek-v4.1-flash"", ""deepseek-v4-flash"", ""gigachat-4"", ""gigachat-4-moa""],
+              ""worker"": { ""stage"": ""generating"" },
+              ""queue"": { ""queued"": 0, ""running"": 1, ""capacity"": 4 },
+              ""stats"": { ""completed"": 3, ""tools"": 2, ""errors"": 1, ""total_tokens"": 14820 },
+              ""config"": { ""idle_timeout"": 300, ""request_deadline"": 3600, ""max_queue_wait"": 300, ""enabled"": true },
+              ""active_jobs"": [{""id"":""a01234567890"", ""phase"":""running""}],
+              ""active"": {
+                ""title"": ""Как сделать движение камеры плавным?"", ""model"": ""deepseek-v4.1-flash"", ""variant"": ""high"", ""stage"": ""generating"",
+                ""step"": 3, ""elapsed_sec"": 42, ""idle_sec"": 1, ""input_chars"": 48380, ""chars"": 3420
+              },
+              ""live"": {
+                ""reasoning"": ""Checking middleware in src/auth.ts…"",
+                ""text"": ""Камера теперь следует за персонажем с небольшим запаздыванием. В начале движения она мягко разгоняется, а при остановке плавно догоняет героя.\n\nЧто изменилось\n\n• Скорость зависит от времени между кадрами.\n• На границе уровня камера останавливается.\n• При рывке персонаж остаётся в кадре.""
+              },
+              ""history"": [
+                { ""ts"": ""21:48:10"", ""kind"": ""error"", ""model"": ""deepseek-v4.1-flash"", ""detail"": ""deepseek-v4.1-flash: 422 retry schema"", ""duration_sec"": 18, ""snippet"": ""Guided retry recovered JSON schema"" },
+                { ""ts"": ""21:49:02"", ""kind"": ""answer"", ""model"": ""deepseek-v4.1-flash"", ""detail"": ""deepseek-v4.1-flash: test_cases"", ""duration_sec"": 12, ""snippet"": ""Added unit tests for refresh hook"" },
+                { ""ts"": ""21:50:15"", ""kind"": ""tool"", ""model"": ""deepseek-v4.1-flash"", ""detail"": ""deepseek-v4.1-flash: edit src/camera.ts"", ""duration_sec"": 6, ""prompt_full"": ""Сделай плавное движение камеры."", ""reasoning"": ""Проверяю границы кадра."", ""output_full"": ""Изменён файл src/camera.ts\n\nКамера плавно перемещается за персонажем и не выходит за границы уровня."" }
+              ]
+            }";
+            return _json.DeserializeObject(raw) as Dictionary<string, object>;
+        }
+    }
+}
+'@
+
+Add-Type -TypeDefinition $csharp -ReferencedAssemblies @(
+  'PresentationFramework',
+  'PresentationCore',
+  'WindowsBase',
+  'System.Xaml',
+  'UIAutomationProvider',
+  'UIAutomationClient',
+  'UIAutomationTypes',
+  'System.Web.Extensions',
+  'System.Drawing',
+  'System.Windows.Forms'
+)
+
+$mutex = $null
+if (-not $Demo -and -not $CapturePath) {
+  $createdNew = $false
+  $mutex = New-Object System.Threading.Mutex($true, 'Local\MultiToolRelayWidget', [ref]$createdNew)
+  if (-not $createdNew) { exit 0 }
+}
+
+try {
+  $widget = New-Object MultiToolRelayWidget.WidgetApp($Root, $Port, $Demo.IsPresent, $Expanded.IsPresent, $Settings.IsPresent, $Toast.IsPresent, $Lang, $CapturePath)
+  $widget.AdapterPath = Join-Path $PSScriptRoot 'relay_sessions.py'
+  $widget.Run()
+} finally {
+  if ($mutex) {
+    try { $mutex.ReleaseMutex() } catch {}
+    $mutex.Dispose()
+  }
+}

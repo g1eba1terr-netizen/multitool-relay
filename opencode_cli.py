@@ -65,7 +65,7 @@ def install_pinned_cli(target):
 def desktop_cli_candidates():
     candidates = []
     if os.environ.get('LOCALAPPDATA'):
-        candidates.append(Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'ai.opencode.desktop' / 'resources' / 'opencode-cli.exe')
+        desktop = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'ai.opencode.desktop' / 'resources' / 'opencode-cli.exe'
     if os.environ.get('APPDATA'):
         cli_root = Path(os.environ['APPDATA']) / 'ai.opencode.desktop' / 'cli'
         if cli_root.is_dir():
@@ -73,6 +73,8 @@ def desktop_cli_candidates():
                 match = re.match(r'^v?(\d+)\.(\d+)\.(\d+)', path.parent.name, re.I)
                 return tuple(map(int, match.groups())) if match else (0, 0, 0)
             candidates.extend(sorted(cli_root.glob('*/opencode-cli.exe'), key=version_key, reverse=True))
+    if os.environ.get('LOCALAPPDATA'):
+        candidates.append(desktop)
     return candidates
 
 
@@ -83,15 +85,22 @@ def resolve_opencode_cli(root, previous=None, explicit=None, *, allow_download=T
             raise SystemExit('The supplied -OpenCodeBinary must run OpenCode 2.0.18 or later in the 2.x series.')
         return candidate
     managed = root / 'tools' / f'opencode-{VERSION}' / 'opencode.exe'
-    for value in (previous, shutil.which('opencode'), shutil.which('opencode-cli'), shutil.which('opencode2'), *desktop_cli_candidates()):
+    for value in (previous, *desktop_cli_candidates()):
+        if value:
+            candidate = Path(value).expanduser().resolve()
+            if candidate != managed and is_opencode_2(candidate):
+                return candidate
+    # The private checksum-pinned T3 engine is not a user's OpenCode installation.
+    if allow_download and managed.is_file() and sha256(managed) == CLI_SHA256:
+        return managed
+    for name in ('opencode', 'opencode-cli', 'opencode2'):
+        value = shutil.which(name)
         if value:
             candidate = Path(value).expanduser().resolve()
             if candidate != managed and is_opencode_2(candidate):
                 return candidate
     if not allow_download:
         raise SystemExit('OpenCode 2 CLI was not found. Install OpenCode 2 from https://opencode.ai/download, pass -OpenCodeBinary, or select T3 only to let Relay install a private CLI.')
-    if managed.is_file() and sha256(managed) == CLI_SHA256:
-        return managed
     print(f'Installing OpenCode CLI {VERSION} for T3 Code.', flush=True)
     return install_pinned_cli(managed)
 
@@ -141,6 +150,10 @@ def configure_t3_open_code(registration, config_file, use_private_config):
     if not any(item.get('name') == 'OPENCODE_CONFIG_CONTENT' for item in updated):
         updated.append({'name':'OPENCODE_CONFIG_CONTENT', 'sensitive':False,
                         'value':json.dumps({'plugins':['-opencode.browser']})})
+    # Mark requests at the originating T3 worker, even if it shares the
+    # OpenCode data store with the desktop harness.
+    if not any(item.get('name') == 'OPENCODE_CLIENT' for item in updated):
+        updated.append({'name':'OPENCODE_CLIENT','value':'relay-t3','sensitive':False})
     if updated:
         registration['environment'] = updated
     else:

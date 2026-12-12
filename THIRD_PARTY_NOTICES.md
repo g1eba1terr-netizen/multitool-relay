@@ -13,3 +13,21 @@ The Windows offline installer uses the wheels listed in `requirements-lock.txt`.
 | pypdf | 7.3.1 | BSD-3-Clause | `LICENSE` |
 
 MultiTool Desktop, T3 Code and OpenCode are installed separately and retain their own terms and licenses.
+
+## Windows widget icons
+
+`widget-icons.json` contains PNG copies of these icons for local display. The widget reads this file from disk and makes no requests for artwork.
+
+| Product | Icon source |
+| --- | --- |
+| OpenCode | Windows application icon, version 2.5.1 |
+| T3 Code | Windows application icon, beta 0.1.13 |
+| MultiTool | Windows application icon, version 1.0.20261208 |
+| DeepSeek | [DeepSeek site icon](https://www.deepseek.com/favicon.ico) |
+| GigaChat | [GigaChat site icon](https://giga.chat/favicon.ico) |
+
+The names and logos identify the associated apps and models. They remain the property of their respective owners. Their inclusion does not imply endorsement or grant trademark rights.
+
+## Tabler Icons
+
+The service glyphs in "widget.ps1" are based on the official [Tabler Icons v3.35.0 outline SVG collection](https://github.com/tabler/tabler-icons/tree/v3.35.0/icons/outline). The original MIT license is included in the widget script so it is retained in the Windows distribution.

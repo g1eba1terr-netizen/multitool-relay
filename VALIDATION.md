@@ -51,11 +51,16 @@ Verified in isolated Windows profiles and CI (`windows-latest`):
 ## Automated test suite
 
 - **Protocol & recovery (`node`):** `test_engine.mjs`, `test_reliability.mjs`, `test_moa_recovery.mjs`, `test_deepseek_recovery.mjs`, `test_acp.mjs` — strict JSON/DSML/GCML parsing, one-shot malformed-tool retry, usage accounting, and direct ACP behavior.
-- **HTTP bridge & hardening (`python`):** `test_bridge.py`, `test_hardening.py` — OpenAI `/v1/chat/completions`, Anthropic `/v1/messages` (`tool_use`/`tool_result` + SSE), `/health`, JSON Schema validation, opt-in parallel tool-call groups, queue disconnect/cancellation, and idempotency keys.
-- **Installer (`python`):** `test_install.py` — all three targets, interactive menu, `install.cmd`, rollback, uninstall/purge safety checks, and archive SHA-256 verification.
+- **HTTP bridge & hardening (`python`):** `test_bridge.py`, `test_hardening.py` — OpenAI `/v1/chat/completions`, Anthropic `/v1/messages` (`tool_use`/`tool_result` + SSE), `/health`, `/status-data`, Bearer-authenticated `/monitor-data`, `/cancel`, `/config`, JSON Schema validation, opt-in parallel tool-call groups, queue disconnect/cancellation, and idempotency keys.
+- **Installer (`python`):** `test_install.py` — all three targets, interactive menu, `install.cmd`, widget script, session adapter and icon bundle deployment, rollback, uninstall/purge safety checks, and archive SHA-256 verification.
+- **Session adapter** — Run `python -B test_relay_sessions.py` to check permission freshness, rejection of prompt submission, activity, timestamps, transcript ordering and T3 checkpoint data against fixtures.
+- **Windows widget** — Run `python -B test_widget.py` for the demo checks. For a visual review, run `powershell.exe -STA -File .\widget.ps1 -Demo -Expanded`. Inspect the permission card, switch column layouts, open a conversation, mark a result read and hide and restore a session. In the stream view, scroll up, select text and open a history entry.
 
 ## Known limitations
 
+- The widget reads the local OpenCode 2 API and T3 database projection. Client updates may affect these integrations. The live permission checks above cover the desktop clients. Individual OpenCode and live T3 permissions support one-time approval or rejection. Questions require the client.
+- Opening a session requires the registered t3code or opencode protocol handler.
+- The reader shows up to 24 recent messages and retains the last 40,000 characters of an oversized message. Relay step history keeps up to 8,192 characters per output and reasoning field, with a marker between preserved head and tail when clipped.
 - When tools are enabled, responses are buffered before delivery so tool calls can be validated cleanly (no token-by-token streaming during tool-enabled turns).
 - `max_tokens`, `max_completion_tokens`, and forced `tool_choice` are not enforced upstream.
 - Upstream provider-side cancellation and billing cutoff are outside the local bridge's control.

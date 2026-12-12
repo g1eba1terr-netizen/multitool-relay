@@ -26,7 +26,8 @@ try {
   let workerHook, cancel, aborts = 0, creates = 0;
   const {MultiToolAcp} = await import(pathToFileURL(join(temp,"acp-worker.mjs")));
   workerHook = await MultiToolAcp({directory:workspace,client:{provider:{list:async()=>({data:{
-    connected:["deepseek"],all:[{id:"deepseek",models:{"deepseek-v4.1-flash":{},"deepseek-v4-flash":{}}}],
+    connected:["deepseek","gigachat"],all:[{id:"deepseek",models:{"deepseek-v4.1-flash":{},"deepseek-v4-flash":{}}},
+      {id:"gigachat",models:{"GigaChat-4-MoA":{},"GigaChat-3.5-Ultra-Reasoning":{}}}],
   }})},session:{
     create:async({body}) => {
       assert.deepEqual(body.permission,[{permission:"*",pattern:"*",action:"deny"}]);
@@ -90,6 +91,14 @@ try {
   assert.equal((await prompt("again")).result.stopReason,"end_turn");
   assert.deepEqual(calls.map(call=>call.id),["native-1","native-1","native-1"]);
   assert.equal(calls.at(-1).model,"deepseek-v4-flash");
+  for (const native of ["GigaChat-4-MoA", "GigaChat-3.5-Ultra-Reasoning"]) {
+    const value="gigachat/"+native;
+    const picked=await rpc("session/set_config_option",{sessionId,configId:"model",value});
+    assert.equal(picked.result.configOptions[0].currentValue,value);
+    assert.equal((await prompt("relay-moa")).result.stopReason,"end_turn");
+    assert.equal(calls.at(-1).model,native);
+  }
+  console.log("PASS direct ACP exposes both MultiTool MoA names and routes the requested ID");
   child.stdin.end();
   assert.equal((await closed)[0],0);
   console.log("PASS direct ACP initialization, auth, workspace boundary, reused native session, cancellation and model change");

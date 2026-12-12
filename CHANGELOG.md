@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta.2 · 2026-12-12
 
+- Ship a Windows x64 graphical setup EXE with bundled Python, automatic client detection, maintenance, and an illustrated offline guide.
+- Restore GigaChat 4 MoA on current MultiTool builds, improve model and session routing, and preserve queued requests and measured reasoning metadata.
+
+- Add a Windows dashboard for OpenCode and T3 Code. Review pending permissions, track active tasks and read recent messages. Start tasks and reply in the client.
+- Add a compact status bar, one- and two-column views, unread and hidden sessions, and offline app and model icons. Show T3 file and line counts when available.
+- Read the active Relay stream and step history with independent scrolling and an option to return to the latest text.
+- Flush pending output before completing a step. Avoid double counting streamed characters and reject ambiguous cancellation IDs.
 - Discover hidden harness tools through Code Mode, use T3's browser in T3, and retry malformed DeepSeek tool proposals before returning any tool call or answer.
 
 - Add an installer menu for OpenCode, T3 Code or both. T3-only uses a private CLI configuration. Report missing prerequisites before writing the registrations.

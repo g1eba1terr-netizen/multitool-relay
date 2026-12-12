@@ -1,10 +1,9 @@
-import {decodeCallGroup, parallelInstruction} from "./engine.mjs";
+import {decodeCallGroup, parallelInstruction, resolveNativeModel} from "./engine.mjs";
 
 export async function run(ctx,dir,job,matches,mark,_watch,_emit,_captureUsage,control={}) {
-  const mapping={"gigachat-4":["GigaChat-4","GigaChat-4-Reasoning","GigaChat-3.5-432B-A28B"],"gigachat-4-moa":["GigaChat-3.5-Ultra-Reasoning"]}; const ids=mapping[job.model]??[job.model]; const model=ids.map(id=>matches.find(m=>m.providerID===(mapping[job.model]?"gigachat":"deepseek")&&m.modelID.toLowerCase()===id.toLowerCase())).find(Boolean);
-  if(!model) throw new Error("configured_built_in_model_not_found "+matches.map(m=>m.providerID+" "+m.modelID).join(" "));
   const variant=job.variant||undefined;
-  if(variant&&!model.variants.includes(variant)) throw new Error("native_variant_not_found_"+variant+"_"+model.variants.join("_"));
+  const model=resolveNativeModel(job.model,matches,variant);
+  control.assertActive?.();
   const query={directory:dir};
   const session=await ctx.client.session.create({query,body:{title:"OpenCode bridge",permission:[{permission:"*",pattern:"*",action:"deny"}]}});
   if(!session.data?.id)throw new Error("session_create_failed");

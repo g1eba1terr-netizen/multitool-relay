@@ -22,14 +22,14 @@ jobs:
       - name: Node protocol tests
         shell: pwsh
         run: |
-          foreach ($test in 'test_engine.mjs','test_reliability.mjs','test_moa_recovery.mjs','test_deepseek_recovery.mjs','test_acp.mjs') {
+          foreach ($test in 'test_engine.mjs','test_reliability.mjs','test_moa_recovery.mjs','test_deepseek_recovery.mjs','test_acp.mjs','test_moa_catalog.mjs','test_worker_audit.mjs','test_worker_concurrency.mjs','test_write_guard.mjs') {
             node $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Python HTTP and installer tests
         shell: pwsh
         run: |
-          foreach ($test in 'test_bridge.py','test_hardening.py','test_install.py') {
+          foreach ($test in 'test_bridge.py','test_hardening.py','test_relay_sessions.py','test_job_lifecycle.py','test_monitor_history.py','test_sse_wait.py','test_install.py') {
             python -B $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

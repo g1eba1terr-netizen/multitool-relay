@@ -1,4 +1,5 @@
 import tempfile,subprocess,time,json,sys,os,urllib.request,threading,shutil,socket
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from setup_global import ensure_vendor
 def test():
@@ -222,17 +223,108 @@ def test():
     with req('/finish',{'id':job['id'],'result':'OK'}) as r: assert r.status==200
    tp=threading.Thread(target=prog_runner,daemon=True);tp.start()
    def prog_client():
-    with req('/v1/chat/completions',{'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':'hi'}]}) as r:
+    with req('/v1/chat/completions',{'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':'Check telemetry task title'}]}) as r:
      assert json.load(r)['choices'][0]['message']['content']=='OK'
    tc=threading.Thread(target=prog_client,daemon=True);tc.start()
    assert prog_ready.wait(5)
    with urllib.request.urlopen(f'http://127.0.0.1:{port}/status-data',timeout=10) as r:
     snap=json.load(r)
    assert snap['active']['chars']==1234 and snap['active']['stage']=='retrying_tool_format'
+   assert snap['active']['title']=='Check telemetry task title' and snap['active']['step']==1
    assert snap['live']['reasoning']=='Thinking step 1...' and snap['live']['text']=='Drafting reply' and isinstance(snap['history'],list)
+   assert len(snap['active_jobs'])==1 and snap['active_jobs'][0]['title']=='Check telemetry task title'
+   with req('/monitor-data') as r:
+    msnap=json.load(r)
+   assert msnap['active_jobs'][0]['stage']=='retrying_tool_format' and isinstance(msnap['stats'],dict)
    prog_done.set()
    tp.join(5); tc.join(5)
-   print('PASS live monitor page, auth-gated /monitor-data (reasoning/text/history), and /progress')
+   with req('/monitor-data') as r:
+    after_snap=json.load(r)
+   assert after_snap['stats']['completed']>=1 and after_snap['history'][-1]['title']=='Check telemetry task title'
+   assert after_snap['history'][-1]['snippet']=='OK'
+   assert isinstance(after_snap['config'],dict) and after_snap['config']['idle_timeout']==300 and after_snap['config']['request_deadline']==0
+   print('PASS live monitor page, auth-gated /monitor-data (reasoning/text/history/cards), and /progress')
+   # /config updates live timeout and persists to runtime.json
+   with req('/config',{'idle_timeout':180,'request_deadline':3600}) as r:
+    cfg_resp=json.load(r)
+   assert cfg_resp['idle_timeout']==180 and cfg_resp['request_deadline']==3600
+   assert json.loads((root/'runtime.json').read_text(encoding='utf-8'))['idle_timeout']==180
+   with req('/config',{'request_deadline':0}) as r:
+    assert json.load(r)['request_deadline']==0
+   with req('/monitor-data') as r:
+    mon_cfg=json.load(r)['config']
+    assert mon_cfg['idle_timeout']==180 and mon_cfg['request_deadline']==0
+   # /cancel aborts an active running job cleanly with 409 bridge_cancelled and /status -> inactive
+   cancel_ready=threading.Event(); cancel_job_id={}
+   def cancel_runner():
+    with req('/claim',{}) as r: j=json.load(r)
+    cancel_job_id['id']=j['id']
+    cancel_ready.set()
+   tcr=threading.Thread(target=cancel_runner,daemon=True);tcr.start()
+   def cancel_client():
+    try:
+     with req('/v1/chat/completions',{'model':'deepseek-v4.1-flash','messages':[{'role':'user','content':'Cancel me'}]}):
+      raise AssertionError('Expected 409 cancellation')
+    except urllib.error.HTTPError as err:
+     body=json.load(err)
+     assert err.code==409 and body['error']['code']=='bridge_cancelled'
+   tcc=threading.Thread(target=cancel_client,daemon=True);tcc.start()
+   assert cancel_ready.wait(5)
+   with req('/cancel',{'id':cancel_job_id['id'][:12]}) as r:
+    cresp=json.load(r)
+   assert cresp['cancelled']==1
+   with req('/status',{'id':cancel_job_id['id']}) as r:
+    assert json.load(r)['status']=='inactive'
+   tcr.join(5); tcc.join(5)
+   print('PASS /config runtime timeout update and /cancel immediate job abort')
+
+   def stream_request(title):
+    try:
+     with req('/v1/chat/completions',{'model':'deepseek-v4-flash','messages':[{'role':'user','content':title}],'stream':True}) as r:
+      return r.status,r.read()
+    except urllib.error.HTTPError as err:
+     return err.code,err.read()
+   with ThreadPoolExecutor(max_workers=2) as pool:
+    first=pool.submit(stream_request,'First request')
+    with req('/claim',{}) as r: jid=json.load(r)['id']
+    second=pool.submit(stream_request,'Second request')
+    for _ in range(50):
+     with req('/monitor-data') as r: current=json.load(r)
+     if current['queue']['queued']==1: break
+     time.sleep(.02)
+    assert current['queue']['running']==current['queue']['queued']==1
+    queued=next(j['id'] for j in current['active_jobs'] if j['phase']=='queued')
+    for bad in ({},{'id':''},{'id':jid[:1]}):
+     try: req('/cancel',bad)
+     except urllib.error.HTTPError as err: assert err.code==400
+     else: raise AssertionError('Missing or ambiguous cancellation target accepted')
+    with req('/cancel',{'id':queued}) as r: assert json.load(r)['cancelled']==1
+    assert second.result(timeout=3)[0]==409
+    for part in ('abc','def'):
+     with req('/progress',{'id':jid,'chars':3 if part=='abc' else 6,'text':part}) as r: assert r.status==200
+     with req('/delta',{'id':jid,'delta':part}) as r: assert r.status==200
+    with req('/monitor-data') as r: current=json.load(r)
+    assert current['active']['chars']==6 and current['live']['text']=='abcdef'
+    result='abcdef'+'x'*8500+' final words'
+    with req('/finish',{'id':jid,'result':result}) as r: assert r.status==200
+    code,body=first.result(timeout=3)
+    assert code==200 and b'final words' in body
+    with req('/monitor-data') as r: current=json.load(r)
+    entry=current['history'][-1]
+    assert entry['job_id']==jid[:12] and entry['title']=='First request'
+    assert entry['output_full'].startswith('abcdef') and entry['output_full'].endswith(' final words')
+    assert len(entry['output_full'])<=8192
+    mismatch=pool.submit(stream_request,'Mismatched response')
+    with req('/claim',{}) as r: jid=json.load(r)['id']
+    with req('/delta',{'id':jid,'delta':'abc'}) as r: assert r.status==200
+    with req('/finish',{'id':jid,'result':'xyz'}) as r: assert r.status==200
+    assert b'stream differs' in mismatch.result(timeout=3)[1]
+    with req('/monitor-data') as r: final=json.load(r)
+    assert final['history'][-1]['kind']=='error' and final['history'][-1]['job_id']==jid[:12]
+    assert final['stats']['completed']==current['stats']['completed']
+    assert final['stats']['errors']==current['stats']['errors']+1
+   print('PASS mismatched SSE is recorded as a single failure')
+   print('PASS isolated queue cancellation, no double counting of streamed text, final lines retained')
   finally:
    proc.terminate();proc.wait(5)
 test()

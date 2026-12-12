@@ -72,6 +72,12 @@ with tempfile.TemporaryDirectory(prefix="mt-hardening-test-") as td:
   for raw in (b'{"model":"a","model":"b"}',b'{"number":NaN}',b'{"number":1e999}'):
    assert req('/v1/chat/completions',raw=raw)[0]==400
   print("PASS malformed request/catalog is a clean 400",flush=True)
+  # A malformed past turn must not take either a queue slot or a replay key.
+  for row in (dict(role='assistant',content='',tool_calls=1), dict(role='assistant',content='',tool_calls=['bad']),
+              dict(role='tool',content='synthetic',tool_call_id=[])):
+   assert post({**msg,'messages':[row]},headers={'Idempotency-Key':'bad-history'})[0]==400
+  assert mock(msg,'valid history',headers={'Idempotency-Key':'bad-history'})[0]==200
+  print("PASS malformed history is rejected before reserving slots or replay keys",flush=True)
   clients=[]; ids=[]
   for _ in range(4):
    c=make_client(msg);clients.append(c);ids.append(claim()['id'])

@@ -1,0 +1,362 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using Microsoft.Win32;
+using IOPath=System.IO.Path;
+using Proc=System.Diagnostics.Process;
+[assembly:AssemblyTitle("MultiTool Relay Setup")]
+[assembly:AssemblyProduct("MultiTool Relay")]
+[assembly:AssemblyDescription("Personal installation and maintenance for MultiTool Relay")]
+[assembly:AssemblyVersion("1.0.0.0")]
+
+internal sealed class Setup {
+    static readonly Assembly App=Assembly.GetExecutingAssembly();
+    static readonly string Root=IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MultiToolOpenCodeBridgeGlobal");
+    static readonly string Installed=IOPath.Combine(Root,"Setup","MultiTool-Relay-Setup.exe");
+    static readonly string Guide=IOPath.Combine(Root,"Setup","relay-windows-guide.html");
+    static readonly string Menu=IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"MultiTool Relay");
+    static readonly string Stage=IOPath.Combine(IOPath.GetTempPath(),"RelayWizard-"+Guid.NewGuid().ToString("N"));
+    const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\MultiToolRelay";
+    static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
+    Window w;
+    bool working, busy, maint, done, repaired, canLaunch, notice, initialMaintenance;
+    Dictionary<string,object> info=new Dictionary<string,object>();
+    string target="";
+
+    static string Quote(string path){return "\""+path+"\"";}
+    static void Hidden(ProcessStartInfo i){
+        i.CreateNoWindow=true;i.UseShellExecute=false;i.WindowStyle=ProcessWindowStyle.Hidden;
+    }
+    static byte[] Resource(string key){
+        using(var s=App.GetManifestResourceStream(key))using(var m=new MemoryStream()){s.CopyTo(m);return m.ToArray();}
+    }
+    static string Hash(byte[] bytes){
+        using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
+    }
+    static void Prepare(){
+        byte[] bytes=Resource("Payload.zip");
+        if(Hash(bytes)!=BuildInfo.Digest)throw new InvalidDataException("Не совпала контрольная сумма пакета.");
+        Directory.CreateDirectory(Stage);
+        using(var zip=new ZipArchive(new MemoryStream(bytes),ZipArchiveMode.Read))foreach(var e in zip.Entries){
+            string path=IOPath.GetFullPath(IOPath.Combine(Stage,e.FullName));
+            if(!path.StartsWith(Stage+IOPath.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)||e.FullName.Contains(":"))
+                throw new InvalidDataException("Недопустимое имя в пакете.");
+            Directory.CreateDirectory(IOPath.GetDirectoryName(path));
+            e.ExtractToFile(path,false);
+        }
+    }
+    static BitmapImage ImageData(byte[] data){
+        var im=new BitmapImage();
+        using(var m=new MemoryStream(data)){im.BeginInit();im.CacheOption=BitmapCacheOption.OnLoad;im.StreamSource=m;im.EndInit();}
+        im.Freeze();return im;
+    }
+    static bool Flag(Dictionary<string,object> d,string name){object v;return d.TryGetValue(name,out v)&&v is bool&&(bool)v;}
+    static Dictionary<string,object> Run(string command, Action<string> message){
+        if(!new[]{"probe","selftest","install opencode","install both","install t3","rollback","disable","purge"}.Contains(command))
+            throw new ArgumentException("Unknown setup request");
+        var start=new ProcessStartInfo(IOPath.Combine(Stage,"python","python.exe"),
+            "-I -B -u -X utf8 "+Quote(IOPath.Combine(Stage,"host.py"))+" "+command);
+        Hidden(start);start.WorkingDirectory=Stage;
+        start.RedirectStandardOutput=true;start.RedirectStandardError=true;
+        start.StandardOutputEncoding=Encoding.UTF8;start.StandardErrorEncoding=Encoding.UTF8;
+        Dictionary<string,object> last=null;
+        using(var p=new Proc{StartInfo=start}){
+            p.Start();
+            var error=p.StandardError.ReadToEndAsync();
+            string line;
+            while((line=p.StandardOutput.ReadLine())!=null){
+                if(line.StartsWith("RELAY:",StringComparison.Ordinal)){
+                    last=Json.Deserialize<Dictionary<string,object>>(line.Substring(6));
+                    message(":"+last["label"]);
+                }else message(line);
+            }
+            p.WaitForExit();
+            string details=error.GetAwaiter().GetResult().Trim();
+            if(p.ExitCode!=0)throw new InvalidOperationException(details.Length>0?details:"Ошибка установщика. Код "+p.ExitCode);
+            if(details.Length>0)message(details);
+        }
+        string expected=command=="probe"?"probe":command=="selftest"?"selftest":command.StartsWith("install ")?"verified":null;
+        if(expected!=null&&(last==null||Convert.ToString(last["label"])!=expected))
+            throw new InvalidOperationException("Нет подтверждения завершения.");
+        if(command.StartsWith("install ")&&(last==null||Convert.ToString(last["target"])!=command.Substring(8)))
+            throw new InvalidOperationException("Подтверждён неверный вариант установки.");
+        return last;
+    }
+    static void WriteResult(string path,object data){
+        using(var s=new FileStream(path,FileMode.CreateNew,FileAccess.Write))
+        using(var t=new StreamWriter(s,new UTF8Encoding(false)))t.Write(Json.Serialize(data));
+    }
+    [STAThread]
+    public static int Main(string[] args){
+        bool automation=args.Length==2 && (args[0]=="--probe"||args[0]=="--self-test"||args[0]=="--preview");
+        try{
+            if(!Environment.Is64BitOperatingSystem||Environment.OSVersion.Version.Major<10)
+                throw new InvalidOperationException("Требуется Windows 10 или 11 x64.");
+            if(!automation && args.Length>0 && !(args.Length==1 && args[0]=="--maintenance"))
+                throw new InvalidOperationException("Неизвестный параметр запуска.");
+            if(!automation && string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase)){
+                // Run outside the managed folder so maintenance can remove it without unlocking or killing any process.
+                var payload=File.ReadAllBytes(Installed);
+                string path=IOPath.Combine(IOPath.GetTempPath(),"RelayMaintenance-"+Hash(payload)+".exe");
+                if(!File.Exists(path))File.Copy(Installed,path,false);
+                if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0||Hash(File.ReadAllBytes(path))!=Hash(payload))
+                    throw new InvalidDataException("Проверка временной копии мастера не пройдена.");
+                Proc.Start(new ProcessStartInfo(path,"--maintenance"){UseShellExecute=false});
+                return 0;
+            }
+            Prepare();
+            if(automation){
+                if(args[0]=="--preview"){
+                    var win=new Setup();win.Init();win.ShowSelection(new Dictionary<string,object>{{"t3",true},{"desktop",true},{"multi",true},{"cli",true}});
+                    win.Capture(args[1]);
+                }else WriteResult(args[1],Run(args[0]=="--probe"?"probe":"selftest",delegate{}));
+                return 0;
+            }
+            bool mine;
+            using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
+                if(!mine){MessageBox.Show("Мастер уже открыт.","MultiTool Relay");return 2;}
+                var app=new Application();
+                var wizard=new Setup();wizard.Init();wizard.initialMaintenance=args.Length==1;
+                wizard.w.Loaded+=delegate{wizard.Detect();};
+                return app.Run(wizard.w);
+            }
+        }catch(Exception e){
+            if(automation){
+                if(args[0]!="--preview"&&!File.Exists(args[1]))try{WriteResult(args[1],new{ok=false,error=e.Message});}catch{}
+            }else MessageBox.Show(e.Message,"MultiTool Relay",MessageBoxButton.OK,MessageBoxImage.Error);
+            return 1;
+        }finally{
+            try{if(Directory.Exists(Stage) && IOPath.GetDirectoryName(Stage).TrimEnd('\\').Equals(IOPath.GetTempPath().TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)
+                 && IOPath.GetFileName(Stage).StartsWith("RelayWizard-") && (File.GetAttributes(Stage)&FileAttributes.ReparsePoint)==0)
+                    Directory.Delete(Stage,true);}catch{}
+        }
+    }
+    T Get<T>(string name) where T:class{return (T)w.FindName(name);}
+    Button B(string name){return Get<Button>(name);}
+    TextBlock T(string name){return Get<TextBlock>(name);}
+    CheckBox C(string name){return Get<CheckBox>(name);}
+    void Visible(string name,bool yes){Get<FrameworkElement>(name).Visibility=yes?Visibility.Visible:Visibility.Collapsed;}
+    void Init(){
+        using(var m=new MemoryStream(Resource("Wizard.xaml")))w=(Window)XamlReader.Load(m);
+        w.MaxHeight=SystemParameters.WorkArea.Height;
+        w.MaxWidth=SystemParameters.WorkArea.Width;
+        Get<Image>("Hero").Source=ImageData(Resource("Hero.png"));
+        var icons=Json.Deserialize<Dictionary<string,string>>(File.ReadAllText(IOPath.Combine(Stage,"widget-icons.json")));
+        foreach(var item in new[]{"OCLogo:opencode","T3Logo:t3","MTLogo:multitool"}){
+            var p=item.Split(':');Get<Image>(p[0]).Source=ImageData(Convert.FromBase64String(icons[p[1]]));
+        }
+        w.Closing+=delegate(object s,System.ComponentModel.CancelEventArgs e){if(working)e.Cancel=true;};
+        C("OC").Click+=delegate{Refresh();};C("T3").Click+=delegate{Refresh();};
+        B("Back").Click+=delegate{if(maint||done&&!canLaunch)Detect();else w.Close();};
+        B("Tools").Click+=delegate{Maintenance();};
+        B("Check").Click+=delegate{Detect();};
+        B("Undo").Click+=delegate{Apply("rollback");};
+        B("Disable").Click+=delegate{Apply("disable");};
+        B("Erase").Click+=delegate{Apply("purge");};
+        B("Next").Click+=delegate{
+            if(working||busy)return;
+            if(canLaunch){LaunchWidget();return;}
+            if(done){w.Close();return;}
+            if(maint)return;
+            if(target!="")Apply("install "+target);
+        };
+    }
+    void Capture(string path){
+        FrameworkElement element=(FrameworkElement)w.Content;
+        var size=new Size(732,615);
+        element.Measure(size);element.Arrange(new Rect(size));element.UpdateLayout();
+        var image=new RenderTargetBitmap((int)size.Width*2,(int)size.Height*2,192,192,PixelFormats.Pbgra32);
+        image.Render(element);
+        var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(image));
+        using(var stream=new FileStream(path,FileMode.CreateNew))encoder.Save(stream);
+    }
+    void Page(string block){
+        foreach(string id in new[]{"Selection","Maintenance","Process"})Visible(id,id==block);
+        maint=block=="Maintenance";
+        Visible("Tools",block=="Selection");Visible("Check",block=="Selection");Visible("Next",!maint);
+        B("Back").Content=maint?"Назад":"Закрыть";B("Back").IsEnabled=!working;
+    }
+    async void Detect(){
+        if(busy||working)return;
+        busy=true;done=false;canLaunch=false;
+        Page("Selection");
+        B("Next").IsEnabled=B("Tools").IsEnabled=B("Check").IsEnabled=C("OC").IsEnabled=C("T3").IsEnabled=false;
+        T("Heading").Text="Куда подключить модели?";T("Intro").Text="Проверяем установленные приложения…";
+        try{
+            var p=await Task.Run(()=>Run("probe",delegate{}));
+            ShowSelection(p);
+            if(initialMaintenance){initialMaintenance=false;if(Flag(info,"exists"))Maintenance();}
+        }catch(Exception e){T("Intro").Text=e.Message;}
+        finally{busy=false;B("Check").IsEnabled=true;}
+    }
+    void ShowSelection(Dictionary<string,object> d){
+        info=d;
+        repaired=Flag(d,"installed");
+        T("Heading").Text="Куда подключить модели?";
+        T("Intro").Text="Выберите одно приложение или оба сразу.";
+        bool oc=Flag(d,"cli"),t3=Flag(d,"t3");
+        C("OC").IsEnabled=oc;C("OC").IsChecked=oc;
+        C("T3").IsEnabled=t3;C("T3").IsChecked=t3;
+        T("OCLabel").Text=oc?(Flag(d,"desktop")?"Установлен":"Найден CLI"):Flag(d,"desktop")?"Не найден CLI 2.x":"Не найден";
+        T("T3Label").Text=t3?"Установлен":"Не найден";
+        T("MTLabel").Text=Flag(d,"multi")?"MultiTool установлен":"MultiTool не найден";
+        B("Tools").IsEnabled=Flag(d,"exists");
+        B("Next").Content=repaired?"Обновить":"Установить";
+        Refresh();
+    }
+    void Refresh(){
+        bool oc=C("OC").IsChecked==true,t3=C("T3").IsChecked==true,multi=Flag(info,"multi");
+        target=oc?(t3?"both":"opencode"):(t3?"t3":"");
+        B("Next").IsEnabled=multi&&target!="";
+        T("Hint").Text=!multi?"Установите MultiTool, затем нажмите «Проверить снова».":target==""?"Нужен OpenCode 2 или T3 Code. Установите приложение или выберите его выше.":"Для запросов оставьте MultiTool запущенным и войдите в аккаунт.";
+        T("Info").Text=(target=="t3"&&!Flag(info,"cached")?"Без совместимого CLI мастер скачает проверенный OpenCode 2 для T3. ":"")+
+            (repaired?"Ранее подключённые приложения останутся активными. ":"Только для вашего профиля Windows. ")+
+            "Перед установкой закройте приложения. Изменяемые настройки сохранятся в резервной копии.";
+    }
+    void Maintenance(){
+        if(working)return;
+        Page("Maintenance");
+        T("Heading").Text="Обслуживание";
+        T("Intro").Text="Для восстановления файлов вернитесь назад и запустите установку повторно.";
+        B("Undo").IsEnabled=Flag(info,"backup");B("Disable").IsEnabled=Flag(info,"installed");B("Erase").IsEnabled=Flag(info,"exists");
+    }
+    void Log(string message){
+        var log=Get<TextBox>("Log");
+        if(message.StartsWith(":")){
+            var prog=Get<ProgressBar>("Progress");
+            switch(message){
+                case ":dependencies":prog.Value=12;message="Проверка совместимости программ";break;
+                case ":runtime":prog.Value=31;message="Подготовка встроенной среды Python";break;
+                case ":register":prog.Value=54;message="Подключение моделей к выбранным приложениям";break;
+                case ":validate":prog.Value=77;message="Сверка конфигурации и файлов";break;
+                case ":verified":prog.Value=90;message="Файлы проверены";break;
+            }
+        }
+        log.AppendText(message+Environment.NewLine);log.ScrollToEnd();
+    }
+    static bool Running(string name){
+        try{var list=Proc.GetProcessesByName(name);foreach(var p in list)p.Dispose();return list.Length!=0;}catch{return false;}
+    }
+    async void Apply(string action){
+        if(working||busy)return;
+        bool install=action.StartsWith("install ");
+        string warning=action=="purge"?"Удалить файлы Relay, сохранённые настройки, локальную историю и резервную копию? Отменить это действие нельзя.":action=="rollback"?"Восстановить предыдущую конфигурацию Relay из резервной копии?":"Отключить Relay в OpenCode и T3 Code, сохранив его рабочие данные?";
+        if(!install && MessageBox.Show(w,warning,"MultiTool Relay",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+        if(Running("MultiTool")||Running("T3 Code")||Running("T3 Code (Beta)")||Running("T3 Code (Alpha)")||Running("T3 Code (Nightly)")||Running("OpenCode")){
+            MessageBox.Show(w,"Сохраните работу и закройте MultiTool, OpenCode и T3 Code, включая значки в трее. Затем повторите действие. Мастер не завершает программы принудительно.","MultiTool Relay");return;
+        }
+        working=true;Page("Process");Visible("Next",false);
+        T("Heading").Text=install?"Подключаем MultiTool Relay":"Применяем изменения";
+        T("Intro").Text="Не закрывайте мастер до завершения проверки.";
+        Get<TextBox>("Log").Clear();Get<ProgressBar>("Progress").Value=5;
+        canLaunch=false;done=false;notice=false;
+        try{
+            await Task.Run(()=>Run(action,line=>w.Dispatcher.BeginInvoke(new Action(()=>Log(line)))));
+            if(install){
+                try{RegisterShell();}catch(Exception ex){notice=true;Log("Ярлыки или регистрация: "+ex.Message);}
+            }else if(action=="purge")UnregisterShell();
+            else {
+                if(!File.Exists(IOPath.Combine(Root,"enabled")))CleanWidgetLink();
+                else if(File.Exists(Installed)&&File.Exists(IOPath.Combine(Root,"widget.ps1"))){
+                    Directory.CreateDirectory(Menu);Link("MultiTool Relay",PowerShell(),WidgetArgs());
+                }
+            }
+            Get<ProgressBar>("Progress").Value=100;
+            T("Heading").Text=install?(notice?"Подключено без части ярлыков":"MultiTool Relay установлен"):action=="purge"?"MultiTool Relay удалён":action=="rollback"?"Изменения отменены":"MultiTool Relay отключён";
+            canLaunch=install&&File.Exists(IOPath.Combine(Root,"widget.ps1"));
+            T("Intro").Text=install?"Откройте MultiTool, войдите в аккаунт и запустите выбранные приложения. Для работы моста не закрывайте MultiTool.":"При следующем запуске приложения загрузят обновлённые настройки.";
+        }catch(Exception ex){T("Heading").Text="Действие не завершено";T("Intro").Text="Подробности ниже. Проверьте приложения и повторите попытку.";Log(ex.Message);}
+        finally{
+            done=true;working=false;
+            B("Next").Content=canLaunch?"Открыть виджет":"Закрыть";B("Next").IsEnabled=true;Visible("Next",true);
+            B("Back").Content=canLaunch?"Закрыть":"К настройке";B("Back").IsEnabled=true;
+        }
+    }
+    static string PowerShell(){return IOPath.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");}
+    static string WidgetArgs(){return "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "+Quote(IOPath.Combine(Root,"widget.ps1"))+" -Root "+Quote(Root);}
+    void LaunchWidget(){
+        try{
+            var start=new ProcessStartInfo(PowerShell(),WidgetArgs());Hidden(start);start.WorkingDirectory=Root;
+            Proc.Start(start);w.Close();
+        }catch(Exception ex){MessageBox.Show(w,ex.Message,"MultiTool Relay");}
+    }
+    static void Link(string name,string path,string args){
+        dynamic ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        string lnk=IOPath.Combine(Menu,name+".lnk");
+        dynamic shortcut=ws.CreateShortcut(lnk);
+        if(File.Exists(lnk) && !String.Equals((string)shortcut.TargetPath,path,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Ярлык "+name+" уже указывает на другую программу.");
+        shortcut.TargetPath=path;shortcut.Arguments=args;shortcut.WorkingDirectory=Root;
+        shortcut.IconLocation=Installed+",0";shortcut.Description=name;shortcut.Save();
+    }
+    static void RegisterShell(){
+        using(var existing=Registry.CurrentUser.OpenSubKey(UninstallKey)){
+            if(existing!=null&&!String.Equals(existing.GetValue("InstallLocation") as string,Root,StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Запись установщика уже занята другой программой.");
+        }
+        Directory.CreateDirectory(IOPath.GetDirectoryName(Installed));
+        if((File.GetAttributes(IOPath.GetDirectoryName(Installed))&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("Папка мастера не должна быть ссылкой.");
+        string temp=Installed+"."+Guid.NewGuid().ToString("N")+".new";
+        File.Copy(App.Location,temp,false);
+        if(File.Exists(Installed))File.Replace(temp,Installed,null);else File.Move(temp,Installed);
+        foreach(var name in new[]{"LICENSE","THIRD_PARTY_NOTICES.md","PYTHON-NOTICE.txt","payload-manifest.json","relay-windows-guide.html"}){
+            string source=IOPath.Combine(Stage,name), dest=IOPath.Combine(IOPath.GetDirectoryName(Installed),name);
+            if(!File.Exists(source)&&name=="relay-windows-guide.html")continue;
+            if(File.Exists(dest)&&(File.GetAttributes(dest)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException("Недопустимая ссылка в папке мастера.");
+            File.Copy(source,dest,true);
+        }
+        using(var k=Registry.CurrentUser.CreateSubKey(UninstallKey)){
+            k.SetValue("DisplayName","MultiTool Relay");k.SetValue("DisplayVersion","1.0");
+            k.SetValue("DisplayIcon",Installed);k.SetValue("InstallLocation",Root);
+            k.SetValue("UninstallString",Quote(Installed)+" --maintenance");
+            k.SetValue("NoModify",1,RegistryValueKind.DWord);k.SetValue("NoRepair",1,RegistryValueKind.DWord);
+        }
+        Directory.CreateDirectory(Menu);
+        Link("MultiTool Relay Setup",Installed,"--maintenance");
+        if(File.Exists(Guide))Link("Руководство",Guide,"");
+        Link("MultiTool Relay",PowerShell(),WidgetArgs());
+    }
+    static void CleanWidgetLink(){
+        string file=IOPath.Combine(Menu,"MultiTool Relay.lnk");
+        if(File.Exists(file)){
+            dynamic ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            dynamic a=ws.CreateShortcut(file);
+            if(String.Equals((string)a.TargetPath,PowerShell(),StringComparison.OrdinalIgnoreCase)&&((string)a.Arguments).Contains(IOPath.Combine(Root,"widget.ps1")))File.Delete(file);
+        }
+    }
+    static void UnregisterShell(){
+        CleanWidgetLink();
+        var file=IOPath.Combine(Menu,"MultiTool Relay Setup.lnk");
+        if(File.Exists(file)){
+            dynamic ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            dynamic a=ws.CreateShortcut(file);
+            if(String.Equals((string)a.TargetPath,Installed,StringComparison.OrdinalIgnoreCase))File.Delete(file);
+        }
+        var help=IOPath.Combine(Menu,"Руководство.lnk");
+        if(File.Exists(help)){
+            dynamic ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            dynamic a=ws.CreateShortcut(help);
+            if(String.Equals((string)a.TargetPath,Guide,StringComparison.OrdinalIgnoreCase))File.Delete(help);
+        }
+        if(Directory.Exists(Menu)&&!Directory.EnumerateFileSystemEntries(Menu).Any())Directory.Delete(Menu);
+        bool owned=false;
+        using(var k=Registry.CurrentUser.OpenSubKey(UninstallKey))if(k!=null)owned=String.Equals(k.GetValue("InstallLocation") as string,Root,StringComparison.OrdinalIgnoreCase);
+        if(owned)Registry.CurrentUser.DeleteSubKey(UninstallKey,false);
+    }
+}
