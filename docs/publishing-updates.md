@@ -15,7 +15,7 @@ powershell.exe -NoProfile -File .\installer\publish-update.ps1 -Tag vX.Y.Z-beta.
 Use `-WhatIf` to preview the action. This command requires the same Windows build tools as Setup plus an authenticated GitHub CLI. It never replaces an existing release tag.
 ### Manual route
 
-1. Bump the installer version in source, commit the version, and run the Windows widget and installer tests.
+1. Keep the installer metadata and WidgetVersion in sync, commit the version, and run the Windows widget and installer tests.
 2. Build a new EXE on Windows. Sign only that tested build, on the Windows account that owns the protected release key:
 
    ```powershell
@@ -30,7 +30,7 @@ Use `-WhatIf` to preview the action. This command requires the same Windows buil
 
 ## Which releases can install automatically
 
-Users enable automatic updates in the widget after installing an EXE with updater support. The first updater can replace the widget, its display data and icons, the guide and Setup. A release that changes the bridge, worker, model protocol, Python or a dependency requires the regular installer. An opted-in client waits for MultiTool, OpenCode and T3 to close and for the local bridge port to be free; it never closes those apps on the user's behalf. Beta installations can move to newer beta or stable releases; stable installations do not switch to beta automatically.
+Users can check releases and configure notifications under Settings → Updates. To install compatible releases automatically, they separately opt in after installing an EXE with updater support. The first updater can replace the widget, its display data and icons, the guide and Setup. A release that changes the bridge, worker, model protocol, Python or a dependency requires the regular installer. An opted-in client waits for MultiTool, OpenCode and T3 to close and for the local bridge port to be free; it never closes those apps on the user's behalf. Beta installations can move to newer beta or stable releases; stable installations do not switch to beta automatically.
 
 ## Protect the release key
 

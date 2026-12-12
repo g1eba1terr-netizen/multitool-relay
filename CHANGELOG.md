@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-beta.6 · 2026-12-13
+
+- Add an Updates section with the installed version, a manual check and a link to GitHub Releases.
+- Add an independent once-per-release notification preference. Checking for new versions does not install updates unless automatic installation is explicitly enabled.
+
 ## 0.1.0-beta.5 · 2026-12-12
 
 - Align widget Settings with the rest of the interface and show the model icon beside the main DeepSeek quota.

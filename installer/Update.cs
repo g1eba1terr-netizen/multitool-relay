@@ -74,26 +74,33 @@ internal sealed partial class Setup {
         }
         throw new InvalidDataException("Too many redirects.");
     }
-    static string Newest(string current){
+    static string Newest(string current,bool checkOnly=false){
         var data=Download("https://api.github.com/repos/"+Repository+"/releases?per_page=20",2*1024*1024);
         var parser=new JavaScriptSerializer{RecursionLimit=16,MaxJsonLength=2*1024*1024};
         var releases=parser.Deserialize<Dictionary<string,object>[]>(Utf8Strict.GetString(data));
         Require(releases!=null && releases.Length<=20);
-        string latest=current;
+        string latest=current;bool seen=false;
         foreach(var entry in releases){
             object tag,draft,beta;
             if(entry==null || !entry.TryGetValue("tag_name",out tag) || !(tag is string) ||
                !entry.TryGetValue("draft",out draft) || !false.Equals(draft) ||
                !entry.TryGetValue("prerelease",out beta) || !(beta is bool))continue;
             var candidate=(string)tag;
-            if((bool)beta!=candidate.Contains("-beta.") || !Later(candidate,current))continue;
-            if(ReleaseVersion(candidate)>ReleaseVersion(latest))latest=candidate;
+            if((bool)beta!=candidate.Contains("-beta.") || ReleaseVersion(candidate)==null)continue;
+            seen=true;
+            if(Later(candidate,current) && ReleaseVersion(candidate)>ReleaseVersion(latest))latest=candidate;
         }
+        // An empty, draft-only or malformed feed is not proof of being current.
+        Require(!checkOnly || seen);
         return latest;
     }
-    static byte[] VerifiedInstaller(string current,string tag){
+    static string ReleaseUrl(string tag){
+        Require(ReleaseVersion(tag)!=null);
+        return "https://github.com/"+Repository+"/releases/download/"+tag+"/";
+    }
+    static string VerifiedManifest(string current,string tag,out int size){
         Require(Later(tag,current));
-        string baseUrl="https://github.com/"+Repository+"/releases/download/"+tag+"/";
+        string baseUrl=ReleaseUrl(tag);
         var manifest=Download(baseUrl+"relay-update.json",4096);
         var sig=Download(baseUrl+"relay-update.json.sig",384);
         var csp=new CspParameters(24){Flags=CspProviderFlags.CreateEphemeralKey};
@@ -109,10 +116,15 @@ internal sealed partial class Setup {
             @"\A\{""schema"":1,""product"":""multitool-relay"",""tag"":"""+Regex.Escape(tag)+
             @""",""asset"":""MultiTool-Relay-Setup\.exe"",""size"":([1-9][0-9]{0,8}),""sha256"":""([0-9a-f]{64})""\}\n\z");
         Require(match.Success);
-        int size=int.Parse(match.Groups[1].Value);
+        size=int.Parse(match.Groups[1].Value);
         Require(size<=PackageLimit);
-        var binary=Download(baseUrl+UpdateAsset,size);
-        Require(binary.Length==size && Hash(binary)==match.Groups[2].Value);
+        return match.Groups[2].Value;
+    }
+    static byte[] VerifiedInstaller(string current,string tag){
+        // Always re-authenticate at apply time; never trust a notification's result.
+        int size;string digest=VerifiedManifest(current,tag,out size);
+        var binary=Download(ReleaseUrl(tag)+UpdateAsset,size);
+        Require(binary.Length==size && Hash(binary)==digest);
         return binary;
     }
     static string TagOf(Assembly a){
@@ -294,12 +306,44 @@ internal sealed partial class Setup {
         try{CleanTransaction();}catch(IOException){}catch(UnauthorizedAccessException){}
         DisplayVersion(version);
     }
+    static bool InstalledUpdater(){
+        return string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase) &&
+               Normal(Root) && Normal(Path.GetDirectoryName(Installed)) && Normal(Installed);
+    }
+    static bool Unmodified(Bundle installed){
+        return Modules.Concat(Extras).All(name=>File.Exists(PathFor(name)) &&
+               Hash(Data(PathFor(name)))==Hash(installed.Files[name]));
+    }
+    // Notification channel: never download the EXE, acquire a lease, write files
+    // or start maintenance. "available" means a newer manifest was authenticated;
+    // compatibility of the remote payload is known ONLY during --auto-update.
+    // stdout: one bounded ASCII JSON line, or empty on error (exit 1).
+    static int CheckUpdate(){
+        try{
+            Require(InstalledUpdater());
+            string current=TagOf(App);Require(ReleaseVersion(current)!=null);
+            ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+            ServicePointManager.CheckCertificateRevocationList=true;
+            string latest=Newest(current,true),applicability="current";
+            int code=0;
+            if(latest!=current){
+                int size;VerifiedManifest(current,latest,out size);
+                bool manual=!Unmodified(new Bundle(App));
+                applicability=manual?"manual":"available";code=manual?5:6;
+            }
+            // Do not emit stale results if Setup changed during the network call.
+            Require(InstalledUpdater() && FileVersionInfo.GetVersionInfo(Installed).ProductVersion==current.Substring(1));
+            byte[] line=Utf8Strict.GetBytes(Json.Serialize(new {current,latest,applicability})+"\n");
+            Require(line.Length<=256);
+            using(var stdout=Console.OpenStandardOutput())stdout.Write(line,0,line.Length);
+            return code;
+        }catch(Exception){ return 1; }
+    }
     // 0 current, 1 unavailable/untrusted, 2 disabled, 3 in use, 4 updated,
     // 5 incompatible installation (use the normal interactive installer).
     static int RunUpdate(){
         try{
-            if(!string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase) ||
-               !Normal(Root) || !Normal(Path.GetDirectoryName(Installed)) || !Normal(Installed))return 5;
+            if(!InstalledUpdater())return 5;
             if(!OptedIn())return 2;
             if(!ClientsClosed())return 3;
             string current=TagOf(App);Require(ReleaseVersion(current)!=null);
@@ -333,8 +377,7 @@ internal sealed partial class Setup {
                     Require(metadata.ReflectionOnly && TagOf(metadata)==candidate);
                     Require(Hash(ResourceBytes(metadata,"UpdatePublic.xml",4096))==Hash(Resource("UpdatePublic.xml")));
                     var next=new Bundle(metadata);
-                    if(!installed.SameDependencies(next) || Modules.Concat(Extras).Any(name=>
-                        !File.Exists(PathFor(name)) || Hash(Data(PathFor(name)))!=Hash(installed.Files[name])))return 5;
+                    if(!installed.SameDependencies(next) || !Unmodified(installed))return 5;
                     ApplyBundle(installed,next,binary,candidate,port);
                     return 4;
                 }

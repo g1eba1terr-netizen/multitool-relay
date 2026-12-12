@@ -1,4 +1,4 @@
-"""Offline Windows integration tests for the real Setup.Main --auto-update entry.
+"""Offline Windows integration tests for both real Setup.Main updater commands.
 Builds isolated copies of Setup with a temporary, in-memory signing key. Only
 external I/O (GitHub, application process discovery, profile paths) and injected
 crashes are substituted. No production trust key, registry value or host is used.
@@ -203,7 +203,44 @@ def run(folder, sign):
             assert (root / 'rollback-local.json').read_bytes() == b'{}'
         assert all((root / n).read_bytes()==v for n,v in preserved.items())
 
+    def check(expected, current=OLD, latest=NEW, executable=installed):
+        # Snapshot the entire isolated install, including the updater journal,
+        # before/after every check: no writes, cleanup or implicit opt-in.
+        def snapshot():
+            return {item.relative_to(root):(sha(item.read_bytes()),item.stat().st_mtime_ns)
+                    for item in root.rglob('*') if item.is_file()}
+        before = snapshot()
+        proc = subprocess.run([str(executable), "--check-update"], cwd=root, timeout=20,
+                              capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert proc.returncode == expected, (expected, proc.returncode, proc.stdout, proc.stderr)
+        assert snapshot() == before, 'read-only check changed profile'
+        assert not proc.stderr
+        if expected==1:
+            assert not proc.stdout
+            return
+        status={0:'current',5:'manual',6:'available'}[expected]
+        message=dict(current=current,latest=(current if not expected else latest),applicability=status)
+        assert len(proc.stdout)<=256
+        assert proc.stdout==json.dumps(message,separators=(',',':')).encode('ascii')+b'\n',proc.stdout
+
+    # Run checks with no installer asset in the feed, consent off, active clients
+    # and an occupied bridge socket. All these must still allow notifications.
+    check(1)
+    (remote/'releases.json').write_bytes(b'[]')
+    check(1)
+    publish()
+    (remote / ASSET).unlink()
+    (root / 'client-running').touch()
+    with socket.socket() as bound:
+        bound.bind(('127.0.0.1',port))
+        bound.listen()
+        check(6)
+    (root / 'client-running').unlink()
+    misplaced=folder/'Standalone.exe'
+    misplaced.write_bytes(old_binary)
+    check(1,executable=misplaced)
     invoke(2)
+    print("PASS --check-update: authenticated JSON, no EXE download, no writes, busy and disabled")
     preferences.write_bytes(consent)
     (root / "enabled").unlink()
     invoke(2)
@@ -220,11 +257,16 @@ def run(folder, sign):
         publish(tag)
         invoke(0)
     print("PASS opt-in, disabled installation, clients, bridge port lease, version/downgrade gates")
+    publish(OLD)
+    (remote / "relay-update.json.sig").unlink()
+    check(0)
     raw = publish()
     (remote / "relay-update.json.sig").write_bytes(os.urandom(384))
+    check(1)
     invoke(1)
     (remote / "relay-update.json.sig").write_bytes(sign(raw))
     (remote / "relay-update.json").write_bytes(raw+b" ")
+    check(1)
     invoke(1)
     publish()
     (remote / ASSET).write_bytes(new_binary[:-1])
@@ -232,10 +274,13 @@ def run(folder, sign):
     (remote / ASSET).write_bytes(new_binary[:-1]+bytes([new_binary[-1]^1]))
     invoke(1)
     publish(url="https://invalid.example/")
+    check(1)
     invoke(1)
     publish(asset="foreign.exe")
+    check(1)
     invoke(1)
     publish(size=134217729)
+    check(1)
     invoke(1)
     publish("v0.1.0-beta.11", new_binary)
     invoke(1)
@@ -246,6 +291,7 @@ def run(folder, sign):
     print("PASS altered signatures, manifest, package, size, name, unexpected fields, PE tag and pin")
     incompatible, _ = fixture(folder, NEW, dependencies=b'new ABI')
     publish(binary=incompatible)
+    check(6)  # a signed manifest is not a compatibility guarantee
     invoke(5)
     incompatible, _ = fixture(folder, NEW, dependencies=b"new bridge")
     publish(binary=incompatible)
@@ -256,6 +302,7 @@ def run(folder, sign):
     (root / 'just-disabled').unlink()
     preferences.write_bytes(consent)
     (root / 'worker.mjs').write_text("locally modified", encoding='ascii')
+    check(5)
     invoke(5, False)
     assert (root / 'worker.mjs').read_bytes()==b'locally modified'
     (root / 'worker.mjs').write_bytes(old['worker.mjs'])
@@ -267,6 +314,7 @@ def run(folder, sign):
     (root / 'power-cut').unlink()
     assert (wizard / "AutoUpdate.pending/intent.json").is_file()
     assert (root / "widget.ps1").read_bytes()==new['widget.ps1']
+    check(5)  # partial replacement detected; query must not attempt recovery
     invoke(3)
     assert not (wizard / 'AutoUpdate.pending').exists()
     print("PASS changed dependencies, withdrawn consent, local edits, disk failure and crash recovery")
@@ -284,11 +332,13 @@ def run(folder, sign):
     invoke(0, False)
     stable, _ = fixture(folder,"v0.1.0")
     publish("v0.1.0",stable)
+    check(6,NEW,'v0.1.0')
     invoke(4,False)
     assert installed.read_bytes()==stable
     if (wizard / "AutoUpdate.pending").exists():
         invoke(3,False)
     publish("v0.2.0-beta.1",new_binary)
+    check(0,'v0.1.0')
     invoke(0, False)
     assert installed.read_bytes()==stable and preferences.read_bytes()==consent
     print("PASS .9 -> .10 -> stable; stable rejects later betas, preserves preferences/limits/history/key")

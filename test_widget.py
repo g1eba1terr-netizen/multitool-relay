@@ -629,7 +629,7 @@ PROBE = r"""
                                 board=originalBoard;motionPreference=false;
                                 click(newsTab);stablePage();
                                 _showSettings=true;Build();stablePage();
-                                for(int g=0;g<3;g++){
+                                for(int g=0;g<4;g++){
                                     var group=body.Children[g] as Border;
                                     if(group==null || group.BorderThickness.Top!=1 || group.CornerRadius.TopLeft!=12 ||
                                        group.ActualWidth<300 || group.Margin.Top!=8)
@@ -642,27 +642,64 @@ PROBE = r"""
                                    Math.Abs(actionsC.ActualWidth-actionsB.ActualWidth)>1 ||
                                    Math.Abs(actionsA.ActualHeight-actionsC.ActualHeight)>1)
                                     throw new Exception("settings actions must share one row grid");
-                                if(supportsUpdates || autoUpdate || InstalledUpdater()!=null ||
-                                    settingAction("relay-auto-update")!=null)
-                                    throw new Exception("demo must not expose or enable updates");
+                                string demoVersion;
+                                if(supportsUpdates || autoUpdate || !notifyUpdates || InstalledUpdater(out demoVersion)!=null ||
+                                   settingAction("relay-auto-update").IsEnabled || settingAction("relay-update-notify").IsEnabled ||
+                                   settingAction("relay-check-release").IsEnabled)
+                                    throw new Exception("demo must disable update actions and keep safe defaults");
                                 if(CanUpdateVersion(new Version(1,0,0,0),"1.0.0.0") ||
                                    CanUpdateVersion(new Version(0,1,0,4),"0.1.0-beta.4") ||
+                                   CanUpdateVersion(new Version(0,1,0,5),"0.1.0-beta.5") ||
                                    CanUpdateVersion(new Version(0,1,0,6),"0.1.0-beta.4") ||
-                                   !CanUpdateVersion(new Version(0,1,0,5),"0.1.0-beta.5") ||
+                                   !CanUpdateVersion(new Version(0,1,0,6),"0.1.0-beta.6") ||
                                    !CanUpdateVersion(new Version(0,1,0,0),"0.1.0"))
-                                    throw new Exception("updater version gate accepted old Setup or rejected a supported one");
-                                supportsUpdates=true;autoUpdate=true;updateResult=5;Build();stablePage();
+                                    throw new Exception("check-only gate accepted an old Setup or rejected a supported one");
+                                string report="{\"current\":\"v0.1.0-beta.6\",\"latest\":\"v0.1.0-beta.10\",\"applicability\":\"available\"}";
+                                if(CheckReport(6,"v0.1.0-beta.6",report)!="v0.1.0-beta.10" ||
+                                   LaterTag("v0.1.1-beta.1","v0.1.0") || LaterTag("v1.0.0/invalid","v0.0.1") ||
+                                   !LaterTag("v0.1.0","v0.1.0-beta.10"))throw new Exception("version or release-channel ordering");
+                                foreach(string invalid in new[]{report.Replace("beta.10","beta.5"),report.Replace("available","current"),report.Replace("beta.6","beta.1")}){
+                                    bool failed=false;
+                                    try{CheckReport(6,"v0.1.0-beta.6",invalid);}catch(InvalidDataException){failed=true;}
+                                    if(!failed)throw new Exception("malformed update report accepted");
+                                }
+                                var releaseFeed="[{\"tag_name\":\"v0.1.0-beta.10\",\"draft\":false,\"prerelease\":true},"+
+                                    "{\"tag_name\":\"v1.0.0\",\"draft\":true,\"prerelease\":false},"+
+                                    "{\"tag_name\":\"v0.1.1\",\"draft\":false,\"prerelease\":true}]";
+                                if(NewestPublicTag("v0.1.0-beta.9",releaseFeed)!="v0.1.0-beta.10")
+                                    throw new Exception("public-only release list trusted a draft or invalid prerelease");
+                                supportsUpdates=true;autoUpdate=true;updateResult=5;availableTag="v0.1.0-beta.71";Build();stablePage();
                                 var updater=settingAction("relay-auto-update");
                                 if(updater==null || !((StateButton)updater).Active || !manualRelease.IsVisible ||
                                    manualRelease.ActualWidth<70 || updateStatus.IsVisible || String.IsNullOrEmpty(AutomationProperties.GetHelpText(updater)))
                                     throw new Exception("manual EXE link missing or switch is not accessible");
-                                CheckUpdates();
-                                if(checkingUpdate || ResumeView!=null)
+                                CheckUpdates();CheckUpdates(true);NotifyRelease(availableTag,false);
+                                if(checkingUpdate || ResumeView!=null || updateTip!=null || lastNotified!="")
                                     throw new Exception("simulated switch launched Setup in capture mode");
                                 updateResult=3;DrawUpdateStatus();stablePage();
-                                if(manualRelease.IsVisible || !updateStatus.IsVisible || updateStatus.ToolTip==null)
+                                if(!manualRelease.IsVisible || !updateInfo.IsVisible || updateInfo.ToolTip==null)
                                     throw new Exception("busy status or retry hint missing");
-                                supportsUpdates=false;autoUpdate=false;updateResult=-1;Build();stablePage();
+                                var nominalSettingsHeight=shell.ActualHeight;
+                                foreach(int state in new int[]{0,1,5,6,7}){
+                                    updateResult=state;availableTag=state>=5?"v0.1.0-beta.71":"";
+                                    DrawUpdateStatus();stablePage();
+                                    if(manualRelease.IsVisible!=(state>=5) || Math.Abs(shell.ActualHeight-nominalSettingsHeight)>1)
+                                        throw new Exception("status switch resized settings or hid manual release");
+                                }
+                                testWorkArea=new Rect(0,0,344,490);Build();_win.UpdateLayout();
+                                var pinnedY=headerRow.TranslatePoint(new Point(),shell).Y;
+                                if(panelScroll.ScrollableWidth>1 || panelScroll.ScrollableHeight<20 || shell.ActualWidth>329)
+                                    throw new Exception("small desktop did not constrain update settings");
+                                panelScroll.ScrollToBottom();_win.UpdateLayout();
+                                foreach(string cmd in new[]{"relay-journal","relay-hide-tray","relay-close-widget"}){
+                                    var command=settingAction(cmd);
+                                    double y=command.TranslatePoint(new Point(),panelScroll).Y;
+                                    if(y< -1 || y+command.ActualHeight>panelScroll.ActualHeight+1 ||
+                                       Math.Abs(headerRow.TranslatePoint(new Point(),shell).Y-pinnedY)>1)
+                                        throw new Exception("action clipped or header moved while scrolling "+cmd);
+                                }
+                                testWorkArea=null;
+                                supportsUpdates=false;autoUpdate=false;updateResult=-1;availableTag="";Build();stablePage();
                                 string nativeLang=_lang;
                                 click(settingAction(nativeLang=="ru"?"relay-language-en":"relay-language-ru"));stablePage();
                                 if(_lang==nativeLang)throw new Exception("switch language did not change settings");
