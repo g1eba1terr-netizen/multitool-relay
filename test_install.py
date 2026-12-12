@@ -400,12 +400,14 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
             patch.object(opencode_cli,'CLI_SHA256',opencode_cli.sha256(managed_cli)), \
             patch.object(opencode_cli,'desktop_cli_candidates',return_value=[new_cli]) as candidates:
         resolve=opencode_cli.resolve_opencode_cli
-        assert resolve(managed_root,previous=old_cli,explicit=path_cli)==path_cli
-        assert resolve(managed_root,previous=old_cli)==old_cli
-        assert resolve(managed_root)==new_cli
+        # Hosted Windows runners may expose TEMP through an alias; check
+        # file identity without requiring its display path to be identical.
+        assert resolve(managed_root,previous=old_cli,explicit=path_cli).samefile(path_cli)
+        assert resolve(managed_root,previous=old_cli).samefile(old_cli)
+        assert resolve(managed_root).samefile(new_cli)
         candidates.return_value=[]
-        assert resolve(managed_root)==managed_cli
-        assert resolve(managed_root,allow_download=False)==path_cli
+        assert resolve(managed_root).samefile(managed_cli)
+        assert resolve(managed_root,allow_download=False).samefile(path_cli)
         managed_cli.write_bytes(b'demo modified')
-        assert resolve(managed_root)==path_cli
+        assert resolve(managed_root).samefile(path_cli)
     print('PASS OpenCode priority: explicit, previous, Desktop, verified T3 runtime, PATH fallback',flush=True)
