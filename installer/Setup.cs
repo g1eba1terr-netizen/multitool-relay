@@ -22,6 +22,8 @@ using Proc=System.Diagnostics.Process;
 [assembly:AssemblyProduct("MultiTool Relay")]
 [assembly:AssemblyDescription("Personal installation and maintenance for MultiTool Relay")]
 [assembly:AssemblyVersion("1.0.0.0")]
+[assembly:AssemblyFileVersion("0.1.0.4")]
+[assembly:AssemblyInformationalVersion("0.1.0-beta.4")]
 
 internal sealed class Setup {
     static readonly Assembly App=Assembly.GetExecutingAssembly();
@@ -323,7 +325,7 @@ internal sealed class Setup {
             File.Copy(source,dest,true);
         }
         using(var k=Registry.CurrentUser.CreateSubKey(UninstallKey)){
-            k.SetValue("DisplayName","MultiTool Relay");k.SetValue("DisplayVersion","1.0");
+            k.SetValue("DisplayName","MultiTool Relay");k.SetValue("DisplayVersion",((AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(App,typeof(AssemblyInformationalVersionAttribute))).InformationalVersion);
             k.SetValue("DisplayIcon",Installed);k.SetValue("InstallLocation",Root);
             k.SetValue("UninstallString",Quote(Installed)+" --maintenance");
             k.SetValue("NoModify",1,RegistryValueKind.DWord);k.SetValue("NoRepair",1,RegistryValueKind.DWord);

@@ -276,7 +276,8 @@ namespace MultiToolRelayWidget
         private Dictionary<string,object> snap;
         private System.Windows.Forms.NotifyIcon _trayIcon;
         private EventWaitHandle _stopSignal;
-        private Border shell;
+        private FrameBorder shell;
+        private readonly Grid frameHost=new Grid();
         private StackPanel body;
         private TextBlock status, clock, model, metrics, extra, message, info;
         private Button stop, tabLive, tabHistory, tabQueue;
@@ -519,8 +520,152 @@ namespace MultiToolRelayWidget
             offset.BeginAnimation(TranslateTransform.XProperty,Ease(x,0,250,delay));
             offset.BeginAnimation(TranslateTransform.YProperty,Ease(y,0,250,delay));
         }
-        private Size collapsedSize=new Size(58,41);
         private const double ShellRadius=7;
+        // Keep the HWND, layout and mascot at their final coordinates. Only the
+        // painted frame and clip move; never scale the text or resize per tick.
+        private sealed class FrameBorder : Border
+        {
+            internal static readonly DependencyProperty ProgressProperty=DependencyProperty.Register(
+                "Progress",typeof(double),typeof(FrameBorder),new FrameworkPropertyMetadata(1.0,
+                    FrameworkPropertyMetadataOptions.AffectsRender,
+                    delegate(DependencyObject d,DependencyPropertyChangedEventArgs e){((FrameBorder)d).UpdateFrame();}));
+            internal double Progress {get{return (double)GetValue(ProgressProperty);}}
+            internal Rect Small;
+            internal bool Bare;
+            internal readonly List<UIElement> Fading=new List<UIElement>();
+            private FrameworkElement openingAvatar;
+            private Rect compactBounds,badgeBounds;
+            private VisualBrush badgeStrip;
+            // Keep only the compact source marks, not a screen grab or another mascot.
+            internal void SaveBadges(StackPanel compact,Button avatar)
+            {
+                badgeStrip=null;
+                var crop=Rect.Empty;
+                foreach(FrameworkElement item in compact.Children)
+                    if(item!=avatar)crop.Union(new Rect(item.TranslatePoint(new Point(),compact),item.RenderSize));
+                if(crop.IsEmpty)return;
+                badgeBounds=new Rect(compact.TranslatePoint(crop.TopLeft,this),crop.Size);
+                badgeStrip=new VisualBrush(compact){AutoLayoutContent=false,ViewboxUnits=BrushMappingMode.Absolute,Viewbox=crop};
+            }
+            internal void PrimeOpening(FrameworkElement avatar,Rect bounds,bool bare)
+            {
+                openingAvatar=avatar;compactBounds=bounds;Bare=bare;
+                SetValue(ProgressProperty,0.0);
+                Clip=new RectangleGeometry(Rect.Empty,ShellRadius,ShellRadius);
+                Child.Clip=new RectangleGeometry(Rect.Empty,ShellRadius-1,ShellRadius-1);
+                foreach(var item in Fading){item.Opacity=0;item.IsHitTestVisible=false;}
+            }
+            // A page has a different natural height from its neighbour. Allocate the
+            // larger rectangle only for the transition: grow the HWND once before
+            // revealing, or shrink it once after revealing. Never resize per frame.
+            private static readonly DependencyProperty PageProgressProperty=DependencyProperty.Register(
+                "PageProgress",typeof(double),typeof(FrameBorder),new FrameworkPropertyMetadata(0.0,
+                    FrameworkPropertyMetadataOptions.AffectsRender,
+                    delegate(DependencyObject d,DependencyPropertyChangedEventArgs e){((FrameBorder)d).PaintPage();}));
+            internal RectangleGeometry PageMask;
+            internal double PageHeight {get{return PageMask==null?ActualHeight:PageMask.Rect.Height;}}
+            private double pageFrom,pageTo;
+            private Size pageSurface;
+            private bool pageUp,pageStarted;
+            internal void StartPage(double from,bool up)
+            {
+                EndPage();
+                if(from<=0 || Clip!=null)return;
+                pageFrom=pageTo=from;pageUp=up;pageStarted=false;
+                pageSurface=RenderSize;
+                PageMask=new RectangleGeometry(new Rect(0,up?pageSurface.Height-from:0,pageSurface.Width,from),ShellRadius,ShellRadius);
+                Child.Clip=new RectangleGeometry(Rect.Empty,ShellRadius-1,ShellRadius-1);
+                InvalidateMeasure();
+            }
+            internal void EndPage()
+            {
+                if(PageMask==null)return;
+                PageMask=null;
+                if(Child!=null)Child.Clip=null;
+                BeginAnimation(PageProgressProperty,null);
+                InvalidateMeasure();InvalidateVisual();
+            }
+            protected override Size MeasureOverride(Size available)
+            {
+                var size=base.MeasureOverride(available);
+                if(PageMask!=null){
+                    pageTo=Math.Min(MaxHeight,size.Height);
+                    size.Height=Math.Max(pageFrom,pageTo);
+                }
+                return size;
+            }
+            private void PaintPage()
+            {
+                if(PageMask==null)return;
+                double t=(double)GetValue(PageProgressProperty);
+                // ActualHeight is still the preceding frame during ArrangeOverride.
+                double h=Math.Min(pageSurface.Height,pageFrom+(pageTo-pageFrom)*t);
+                var frame=new Rect(0,pageUp?pageSurface.Height-h:0,pageSurface.Width,h);
+                PageMask.Rect=frame;
+                var offset=VisualTreeHelper.GetOffset(Child);
+                frame.Offset(-offset.X,-offset.Y);
+                frame.Inflate(-1.5,-1.5);
+                ((RectangleGeometry)Child.Clip).Rect=frame;
+            }
+            private void ArrangePage()
+            {
+                PaintPage();
+                if(pageStarted)return;
+                pageStarted=true;
+                var token=PageMask;
+                var anim=new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(180)){
+                    EasingFunction=new QuadraticEase{EasingMode=EasingMode.EaseInOut}};
+                anim.Completed+=delegate{if(token==PageMask)EndPage();};
+                BeginAnimation(PageProgressProperty,anim);
+            }
+            protected override Size ArrangeOverride(Size finalSize)
+            {
+                var size=base.ArrangeOverride(finalSize);
+                if(PageMask!=null){pageSurface=finalSize;ArrangePage();}
+                // SizeToContent can present synchronously inside UpdateLayout. Arm
+                // before the first resize and locate the mascot in that very pass.
+                if(openingAvatar!=null){
+                    var a=openingAvatar;
+                    var center=a.TranslatePoint(new Point(a.ActualWidth/2,a.ActualHeight/2),this);
+                    Small=compactBounds;
+                    Small.Offset(center.X,center.Y);
+                    UpdateFrame();
+                }
+                return size;
+            }
+            internal void ReleaseOpening(){openingAvatar=null;badgeStrip=null;}
+            internal void UpdateFrame()
+            {
+                var mask=Clip as RectangleGeometry;
+                if(mask==null)return;
+                double t=Progress,u=1-t;
+                var r=new Rect(Small.X*u,Small.Y*u,Small.Width*u+ActualWidth*t,Small.Height*u+ActualHeight*t);
+                mask.Rect=r;
+                // Inset the foreground so that scrolling content cannot paint over the stroke.
+                var offset=VisualTreeHelper.GetOffset(Child);
+                r.Offset(-offset.X,-offset.Y);r.Inflate(-1.5,-1.5);
+                ((RectangleGeometry)Child.Clip).Rect=r;
+                foreach(var item in Fading)item.Opacity=Math.Max(0,(t-.1)/.9);
+            }
+            protected override void OnRender(DrawingContext dc)
+            {
+                var mask=Clip as RectangleGeometry;
+                if(mask==null)mask=PageMask;
+                if(mask==null){base.OnRender(dc);return;}
+                double stroke=BorderThickness.Left;
+                var r=mask.Rect;r.Inflate(-stroke/2,-stroke/2);
+                if(Bare)dc.PushOpacity(Math.Min(1,Progress*5));
+                dc.DrawRoundedRectangle(Background,new Pen(BorderBrush,stroke),r,ShellRadius-stroke/2,ShellRadius-stroke/2);
+                if(Bare)dc.Pop();
+                if(badgeStrip!=null && Progress<.2){
+                    var marks=badgeBounds;
+                    marks.Offset(Small.X,Small.Y);
+                    dc.PushOpacity(1-Progress*5);
+                    dc.DrawRectangle(badgeStrip,null,marks);
+                    dc.Pop();
+                }
+            }
+        }
         private FrameworkElement Orbit(double size,Brush tint)
         {
             var view=new Grid{Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center};
@@ -770,7 +915,18 @@ namespace MultiToolRelayWidget
         private void SearchMode()
         {
             if(!IsHome)return;
-            searching=!searching;filter="";savedOffset=0;Build();
+            // Opening a search is not a new window. Retain the header, viewport,
+            // status and scroll template, and keep the editor at the pinned edge.
+            if(quotaTip!=null)quotaTip.IsOpen=false;
+            shell.StartPage(PageStart(),opensUp);
+            searching=!searching;filter="";savedOffset=0;
+            if(searching){
+                searchRow=SearchRow();
+                body.Children.Insert(opensUp?1:0,searchRow);
+            } else {
+                body.Children.Remove(searchRow);searchRow=null;search=null;
+            }
+            DrawCards(true);sessionScroll.ScrollToTop();
             if(search!=null)search.Focus();
         }
         private void GoBack()
@@ -799,7 +955,15 @@ namespace MultiToolRelayWidget
         }
         private Button TabButton(int index)
         {
-            var b=ActionButton("",delegate{page=index; savedOffset=0;DrawCards(true);sessionScroll.ScrollToTop();},Soft,null,1);
+            var b=ActionButton("",delegate{
+                if(quotaTip!=null)quotaTip.IsOpen=false;
+                savedOffset=0;
+                if(page!=index){
+                    shell.StartPage(PageStart(),opensUp);
+                    page=index;DrawCards(true);
+                }
+                sessionScroll.ScrollToTop();
+            },Soft,null,1);
             b.Padding=new Thickness(10,0,10,0);
             return b;
         }
@@ -828,6 +992,9 @@ namespace MultiToolRelayWidget
                 heading=previous;
                 if(AtDetail && (GetStr(focused,"state","")!="ask" || GetDict(focused,"request")!=null))controls.Children.Add(LinkButton(focused,Layer,Ink));
             }
+            // The avatar is the pivot and remains fully visible in both directions.
+            shell.Fading.Add(heading);shell.Fading.Add(panelScroll);
+            foreach(UIElement button in controls.Children)shell.Fading.Add(button);
             headerAvatar=AvatarButton(true);
             if(openToRight)heading=Prefix(headerAvatar,heading,6);else controls.Children.Add(headerAvatar);
             headerRow=Line(heading,controls,45);
@@ -841,22 +1008,30 @@ namespace MultiToolRelayWidget
             b.Background=bg;b.Content=Prefix(Glyph("jump",fg,14),Label(T("В ","Go to ")+app,12,fg,true),4);
             b.Height=27;return b;
         }
-        private void Build()
+        private double PageStart()
         {
+            return _isExpanded && windowLayout!=null && _win.IsVisible && Motion &&
+                !moving && shell.Clip==null?shell.PageHeight:0;
+        }
+        private void Build(bool reveal=false)
+        {
+            var previousHeight=PageStart();
+            shell.EndPage();
+            StopTransition();shell.Fading.Clear();
             generation++;if(armed!="")feedback="";
             if(thoughtPopup!=null)thoughtPopup.IsOpen=false;
             thoughtPopup=null;thoughtInfo=null; relayFolds.Clear();
             relayAnchors.Clear(); answerHeaders.Clear(); chatOrigins.Clear(); transcriptHasReply=transcriptHasThoughts=false;
-            armed="";held=false;bars=null;detail=null;search=null;miniKey="";shell.Clip=null;timers.Clear();cachedTiles.Clear();tileVersions.Clear();livePreviews.Clear();
+            armed="";held=false;bars=null;detail=null;search=null;searchRow=null;miniKey="";shell.Clip=null;timers.Clear();cachedTiles.Clear();tileVersions.Clear();livePreviews.Clear();
             var work=WorkArea();
             var available=PanelWorkArea(work);
             var anchor=EffectiveAnchor(work);
-            openToRight=_isExpanded && OpensToRight(available,anchor,PreferredWidth);
+            openToRight=OpensToRight(available,anchor,PreferredWidth);
             opensUp=_isExpanded && OpensUp(available,anchor);
             narrowDisplay=available.Width<370;
             body=Stack(false);headerRow=null;panelScroll=null;windowLayout=null;
             if(_isExpanded) {
-                windowLayout=new DockPanel();
+                windowLayout=new DockPanel{VerticalAlignment=opensUp?VerticalAlignment.Bottom:VerticalAlignment.Top};
                 panelScroll=new ScrollViewer {Content=body, VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                     HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled, Focusable=false};
                 panelScroll.Resources.Add(typeof(ScrollBar),ScrollStyle()); shell.Child=windowLayout;
@@ -867,11 +1042,14 @@ namespace MultiToolRelayWidget
             if(_isExpanded){mini=null;miniAvatar=null;}
             headerAvatar=null;headerAvatarKey="";
             if(!AtDetail){chat=null;allowDecision=denyDecision=null;}
-            shell.Padding=IsHome?new Thickness(11,1,11,opensUp?0:10):_isExpanded?new Thickness(14,2,14,opensUp?0:10):new Thickness(10,0,6,0);
+            // The avatar keeps the same pivot on all pages. Extra inset belongs to
+            // the inner page, not to the movable edge of the window.
+            shell.Padding=_isExpanded?new Thickness(11,1,11,opensUp?0:10):new Thickness(10,0,6,0);
+            if(_isExpanded && !IsHome)panelScroll.Margin=new Thickness(3,1,3,0);
             shell.Width=Math.Min(_win.MaxWidth,_isExpanded?PreferredWidth:240);
             shell.CornerRadius=new CornerRadius(ShellRadius);
             shell.Background=IsHome || !_isExpanded?Black:Surface;Glow(false);
-            if(!_isExpanded)Compact();
+            if(!_isExpanded){archiveRows=null;archiveItems=null;archiveKey="";Compact();}
             else {
                 Header();
                 if(_showSettings) SettingsPanel();
@@ -882,6 +1060,8 @@ namespace MultiToolRelayWidget
             }
             message=Label("",12,Mint,true);message.Height=21;
             if(_isExpanded)body.Children.Add(message);
+            if(reveal)shell.PrimeOpening(headerAvatar,compactFrame,compactBadges==0);
+            else if(previousHeight>0)shell.StartPage(previousHeight,opensUp);
             Refresh();
         }
         private void Compact()
@@ -925,6 +1105,18 @@ namespace MultiToolRelayWidget
             button.FocusVisualStyle=null;
             button.Template=avatarTemplate??(avatarTemplate=CreateAvatarTemplate());
             System.Windows.Automation.AutomationProperties.SetAutomationId(button,expanded?"relay-collapse":"relay-expand");
+            var menu=new ContextMenu{Background=Layer,Foreground=Ink};
+            if(!_demoMode && _trayIcon!=null){
+                var hide=new MenuItem{Header=T("Скрыть в трей","Hide in tray")};
+                hide.Click+=delegate{_win.Hide();};
+                menu.Items.Add(hide);
+                menu.Items.Add(new Separator());
+            }
+            var exit=new MenuItem{Header=T("Закрыть виджет","Close widget")};
+            AutomationProperties.SetAutomationId(exit,"relay-close-widget-menu");
+            exit.Click+=delegate{CloseWidget();};
+            menu.Items.Add(exit);
+            button.ContextMenu=menu;
             return button;
         }
         private ControlTemplate avatarTemplate;
@@ -966,14 +1158,59 @@ namespace MultiToolRelayWidget
             avatarOwner=button;
             if(!ReferenceEquals(button.Content,sharedAvatar))button.Content=sharedAvatar;
         }
-        private void FadePanelIn()
+        private int transitionId,compactBadges=-1;
+        private bool folding,finishAfterRelease,compactOnLeft;
+        private Rect compactFrame;
+        private void StopTransition()
         {
-            if(!Motion || !_win.IsVisible || !_isExpanded)return;
-            // Animate content only: the mascot and its input target never scale or fade.
-            for(int k=0;k<body.Children.Count;k++){
-                body.Children[k].BeginAnimation(UIElement.OpacityProperty,new DoubleAnimation(.70,1,TimeSpan.FromMilliseconds(145)){
-                    EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut},FillBehavior=FillBehavior.Stop});
+            ReleaseOpeningGuard();
+            if(shell.Clip==null)return;
+            transitionId++;folding=finishAfterRelease=false;
+            shell.ReleaseOpening();
+            shell.Clip=null;shell.Child.Clip=null;
+            shell.BeginAnimation(FrameBorder.ProgressProperty,null);
+            shell.ClearValue(FrameBorder.ProgressProperty);
+            foreach(var item in shell.Fading){item.Opacity=1;item.IsHitTestVisible=true;}
+            shell.InvalidateVisual();
+        }
+        private void FinishTransition()
+        {
+            if(folding && moving){finishAfterRelease=true;return;}
+            bool collapse=folding;
+            StopTransition();
+            if(collapse)ShowCompact();
+        }
+        private void Transition(bool open)
+        {
+            if(shell.PageMask!=null){shell.EndPage();_win.UpdateLayout();}
+            bool reversing=shell.Clip!=null;
+            double start=reversing?shell.Progress:open?0:1;
+            double end=open?1:0;
+            int id=++transitionId;folding=!open;finishAfterRelease=false;
+            if(!reversing){
+                int badges=open?compactBadges:ClientSignals(GetList(board,"sessions")).Count;
+                var center=AvatarOnFrame();
+                // The active clients can change while expanded, or we can start expanded.
+                var small=compactFrame;
+                if(compactBadges!=badges || compactOnLeft!=openToRight){
+                    double width=58+31*badges;
+                    small=new Rect(openToRight?-30:28-width,-CompactAvatarTop,width,41);
+                }
+                small.Offset(center.X,center.Y);
+                shell.Small=small;shell.Bare=badges==0;
+                shell.Clip=new RectangleGeometry(small,ShellRadius,ShellRadius);
+                shell.Child.Clip=new RectangleGeometry(small,ShellRadius-1,ShellRadius-1);
+                foreach(var item in shell.Fading)item.IsHitTestVisible=false;
             }
+            if(Math.Abs(end-start)<.001){FinishTransition();return;}
+            // Reversals start exactly at the current frame, not at either endpoint.
+            var duration=Math.Max(65,(open?235:185)*Math.Sqrt(Math.Abs(end-start)));
+            var animation=new DoubleAnimation(start,end,TimeSpan.FromMilliseconds(duration)){
+                EasingFunction=new QuadraticEase{EasingMode=EasingMode.EaseInOut}};
+            animation.Completed+=delegate{if(id==transitionId && !_closing)FinishTransition();};
+            shell.SetValue(FrameBorder.ProgressProperty,start);
+            shell.BeginAnimation(FrameBorder.ProgressProperty,animation);
+            shell.UpdateFrame();
         }
         private void ResetStreamView()
         {
@@ -993,9 +1230,7 @@ namespace MultiToolRelayWidget
         private void OpenCompact()
         {
             if(!_demoMode)nextSync=0;
-            ResetHomeView();
-            expandedAnchor=CaptureCompactAnchor();
-            _isExpanded=true;Build();FadePanelIn();
+            SetExpanded(true);
         }
         private void CompactStatus(Dictionary<string,int> signals,int value)
         {
@@ -1015,11 +1250,11 @@ namespace MultiToolRelayWidget
                         HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,1,1)};
                     badge.Children.Add(mark);mini.Children.Add(badge);
                 }
-                miniAvatar=AvatarButton(false);PaintAvatar(miniAvatar,value,false);mini.Children.Add(miniAvatar);
+                miniAvatar=AvatarButton(false);PaintAvatar(miniAvatar,value,false);
+                mini.Children.Insert(openToRight?0:mini.Children.Count,miniAvatar);
             }
             mini.Measure(new Size(double.PositiveInfinity,mini.Height));
             shell.Width=Math.Min(_win.MaxWidth,Math.Ceiling(mini.DesiredSize.Width)+20);
-            collapsedSize=new Size(shell.Width,mini.Height+2);
         }
         private const double SessionRail=8, SessionInset=4;
         private ControlTemplate sessionViewportTemplate;
@@ -1041,29 +1276,50 @@ namespace MultiToolRelayWidget
             view.SetValue(ContentPresenter.ContentProperty,new TemplateBindingExtension(ContentControl.ContentProperty));
             view.SetValue(ScrollContentPresenter.CanContentScrollProperty,false);
             view.SetValue(UIElement.ClipToBoundsProperty,true);
-            layout.AppendChild(scrollbar);layout.AppendChild(view);
-            return sessionViewportTemplate=new ControlTemplate(typeof(ScrollViewer)){VisualTree=layout};
+            // Frame the viewport, not the long inner stack: the outline and rounded
+            // corners stay in place while the first and last rows scroll past them.
+            var frame=new FrameworkElementFactory(typeof(Border),"SessionFrame");
+            frame.AppendChild(view);layout.AppendChild(scrollbar);layout.AppendChild(frame);
+            var template=new ControlTemplate(typeof(ScrollViewer)){VisualTree=layout};
+            var history=new Trigger{Property=FrameworkElement.TagProperty,Value="archive"};
+            history.Setters.Add(new Setter(FrameworkElement.MarginProperty,new Thickness(SessionInset,8,SessionInset,0),"SessionFrame"));
+            history.Setters.Add(new Setter(Border.CornerRadiusProperty,new CornerRadius(12),"SessionFrame"));
+            history.Setters.Add(new Setter(Border.BackgroundProperty,BrushFromHex("#141518"),"SessionFrame"));
+            history.Setters.Add(new Setter(Border.BorderBrushProperty,BrushFromHex("#303237"),"SessionFrame"));
+            history.Setters.Add(new Setter(Border.BorderThicknessProperty,new Thickness(1),"SessionFrame"));
+            history.Setters.Add(new Setter(Border.PaddingProperty,new Thickness(3,7,5,7),"SessionFrame"));
+            template.Triggers.Add(history);
+            return sessionViewportTemplate=template;
+        }
+        private DockPanel searchRow;
+        private DockPanel SearchRow()
+        {
+            search=Field(34);search.TextWrapping=TextWrapping.NoWrap;search.Text=filter;
+            System.Windows.Automation.AutomationProperties.SetName(search,T("Поиск по задаче, проекту или модели","Search tasks, projects or models"));
+            search.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;
+            var hint=Label(T("Поиск по задаче, проекту или модели","Search tasks, projects or models"),13,Quiet);
+            hint.Margin=new Thickness(9,0,0,0);hint.IsHitTestVisible=false;hint.Visibility=Visible(filter=="");
+            var input=new Grid();input.Children.Add(search);input.Children.Add(hint);
+            var field=search;
+            field.TextChanged+=delegate{
+                if(field!=search || !IsHome)return;
+                shell.StartPage(PageStart(),opensUp);
+                filter=field.Text;hint.Visibility=Visible(filter=="");
+                savedOffset=0;DrawCards(true);sessionScroll.ScrollToTop();
+            };
+            search.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Enter && firstHit!=null){e.Handled=true;Inspect(firstHit);}};
+            return Line(input,Icon("close",T("Закрыть поиск","Close search"),SearchMode),42);
         }
         private void SessionPanel()
         {
-            if(searching) {
-                search=Field(34);search.TextWrapping=TextWrapping.NoWrap;search.Text=filter;
-                System.Windows.Automation.AutomationProperties.SetName(search,T("Поиск по задаче, проекту или модели","Search tasks, projects or models"));
-                search.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;
-                var hint=Label(T("Поиск по задаче, проекту или модели","Search tasks, projects or models"),13,Quiet);
-                hint.Margin=new Thickness(9,0,0,0);hint.IsHitTestVisible=false;hint.Visibility=Visible(filter=="");
-                var input=new Grid();input.Children.Add(search);input.Children.Add(hint);
-                search.TextChanged+=delegate{filter=search.Text;hint.Visibility=Visible(filter=="");savedOffset=0;DrawCards(true);sessionScroll.ScrollToTop();};
-                search.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Enter && firstHit!=null){e.Handled=true;Inspect(firstHit);}};
-                body.Children.Add(Line(input,Icon("close",T("Закрыть поиск","Close search"),SearchMode),42));
-            }
+            searchRow=searching?SearchRow():null;
+            if(searching && !opensUp)body.Children.Add(searchRow);
             cards=Stack(false);
-            // Keep card strokes inside the actual scroll viewport, including fractional DPI pixels.
-            cards.Margin=new Thickness(SessionInset,2,SessionInset,2);
             sessionScroll=new ScrollViewer{Content=cards,MaxHeight=Fit(449,172),VerticalScrollBarVisibility=ScrollBarVisibility.Visible,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Margin=new Thickness(0,0,-SessionRail,7),
                 Template=SessionViewportTemplate()};
             body.Children.Add(sessionScroll);
+            if(searching && opensUp)body.Children.Add(searchRow);
             sessionState=Label("",12,Ink,true);
             meterLogo=Stack(true);
             quotaBadge=QuotaBadge();
@@ -1080,7 +1336,15 @@ namespace MultiToolRelayWidget
             foot.Margin=new Thickness(SessionInset,0,SessionInset,0);body.Children.Add(foot);
             cardKey="";footKey="";DrawCards();
             var scroll=sessionScroll;scroll.ScrollToVerticalOffset(savedOffset);
-            scroll.ScrollChanged+=delegate{if(scroll==sessionScroll && IsHome && scroll.IsLoaded)savedOffset=scroll.VerticalOffset;};
+            scroll.ScrollChanged+=delegate{
+                if(scroll!=sessionScroll || !IsHome || !scroll.IsLoaded)return;
+                savedOffset=scroll.VerticalOffset;
+                if(archiveRows!=null && cards.IsAncestorOf(archiveRows)){
+                    // Results can follow a title, approval or running session.
+                    double top=archiveRows.TranslatePoint(new Point(),cards).Y;
+                    PopulateArchive(Math.Max(0,savedOffset-top),scroll.ViewportHeight);
+                }
+            };
             if(watch.ElapsedMilliseconds>=nextSync)Sync();
         }
         private string footKey="";
@@ -1271,7 +1535,7 @@ namespace MultiToolRelayWidget
                 nameText.Margin=new Thickness(0,0,13,0);
                 var percent=Label(QuotaText(value),12,QuotaColor(value),true);
                 percent.Margin=new Thickness(0,0,5,0);
-                quotaRows.Children.Add(Line(nameText,Stack(true,percent,QuotaRing(value,17)),24));
+                quotaRows.Children.Add(Line(Prefix(Logo(n,16),nameText,6),Stack(true,percent,QuotaRing(value,17)),24));
             }
             quotaRows.MinWidth=215;quotaRows.MaxWidth=245;
         }
@@ -1541,7 +1805,38 @@ namespace MultiToolRelayWidget
             row.Content=Line(Prefix(Logo(source,20),Stack(false,title,secondary),10),statusText,41);
             var toggle=ControlOn(restore?"restore":"hide",restore?T("Вернуть","Restore"):T("Скрыть","Hide"),Dim,delegate{HideRow(item);});
             if(state=="ask" && !restore)toggle.Visibility=Visibility.Collapsed;
-            return Line(row,Stack(true,SessionShortcut(item),toggle),47);
+            return Line(row,Stack(true,SessionShortcut(item),toggle),ArchiveRowHeight);
+        }
+        // The compact archive has fixed-height entries. Keep the scroll extent
+        // exact but instantiate only the visible buttons, logos and text plus
+        // a small overscan. No deferred work can outlive a tab switch.
+        private const double ArchiveRowHeight=47;
+        private StackPanel archiveRows;
+        private List<Dictionary<string,object>> archiveItems;
+        private string archiveKey="";
+        private StackPanel Archive(List<Dictionary<string,object>> items)
+        {
+            // A different search phrase matching exactly the same rows need not
+            // invalidate their visual tree. cardKey begins with the raw filter.
+            var key=_lang+"|"+cardKey.Substring(filter.Length);
+            if(archiveRows==null || archiveKey!=key) {
+                archiveRows=Stack(false);archiveItems=items;archiveKey=key;
+                foreach(var item in items)archiveRows.Children.Add(new Border{Height=ArchiveRowHeight});
+            } else {
+                var wrap=archiveRows.Parent as Border;
+                if(wrap!=null)wrap.Child=null;
+            }
+            PopulateArchive(savedOffset,sessionScroll.MaxHeight);
+            return archiveRows;
+        }
+        private void PopulateArchive(double offset,double viewport)
+        {
+            int first=Math.Max(0,(int)Math.Floor(offset/ArchiveRowHeight)-2);
+            int end=Math.Min(archiveItems.Count,(int)Math.Ceiling((offset+viewport)/ArchiveRowHeight)+2);
+            for(int i=first;i<end;i++){
+                var slot=(Border)archiveRows.Children[i];
+                if(slot.Child==null)slot.Child=HistoryRow(archiveItems[i]);
+            }
         }
         private void AddRow(FrameworkElement content,bool animate)
         {
@@ -1550,7 +1845,7 @@ namespace MultiToolRelayWidget
             if(animate && cards.Children.Count<=5)Enter(wrap,18*(cards.Children.Count-1),0,0);
         }
         private bool homeBusy,homeOffline;
-        private void DrawCards(bool animate=false)
+        private void DrawCards(bool force=false)
         {
             homeBusy=busy;homeOffline=connectionLost;
             var items=GetList(board,"sessions");
@@ -1604,7 +1899,13 @@ namespace MultiToolRelayWidget
             SetTab(hiddenTab,2,T("Скрытые","Hidden"),mutedCount);
             hiddenTab.Visibility=Visible(mutedCount>0 || page==2);
             clearButton.Visibility=Visible(canRead>0 && page==1 && filter.Trim()=="" && (!narrowDisplay || mutedCount==0));
-            if(cardKey==key.ToString() && !animate)return;
+            if(cardKey==key.ToString() && !force)return;
+            sessionScroll.VerticalAlignment=firstHit==null?VerticalAlignment.Center:VerticalAlignment.Stretch;
+            // History trades the previous row margins for a fixed inset of the same
+            // total height. Other tabs keep their individual card gutters.
+            bool framed=page==0;
+            sessionScroll.Tag=framed?"archive":null;
+            cards.Margin=framed?new Thickness(0):new Thickness(SessionInset,2,SessionInset,2);
             bool first=cardKey=="";
             bool atTop=sessionScroll.VerticalOffset<2;
             var used=new HashSet<string>();
@@ -1615,27 +1916,35 @@ namespace MultiToolRelayWidget
                     T("Часть статусов недоступна","Some statuses unavailable");
                 cards.Children.Add(Line(Label(text,12,Amber),Icon("sync",T("Повторить","Retry"),Sync),32));
             }
-            bool motion=animate || first;
-            foreach(var item in asks)AddRow(ReviewCard(item),motion || atTop && !previousRequests.Contains(Identity(item)));
+            // Keep live notifications animated, never replay staggered fades on navigation.
+            bool arrival=!force && !first && !searching && atTop;
+            foreach(var item in asks)AddRow(ReviewCard(item),arrival && !previousRequests.Contains(Identity(item)));
             previousRequests.Clear();
             foreach(var item in asks)previousRequests.Add(Identity(item));
-            foreach(var tile in tiles)AddRow(TileFor(tile,used),motion);
+            foreach(var tile in tiles)AddRow(TileFor(tile,used),false);
             foreach(string id in new List<string>(cachedTiles.Keys))if(!used.Contains(id)){
                 cachedTiles.Remove(id);tileVersions.Remove(id);livePreviews.Remove(id);
             }
             foreach(var clockText in new List<TextBlock>(timers.Keys))
                 if(!cards.IsAncestorOf(clockText))timers.Remove(clockText);
             if(past.Count>0) {
-                var older=Stack(false);
+                // Keep rich, variable-height "New" notices. Compact search and
+                // hidden results can share the same viewport as the archive.
+                bool archive=page==0 && !searching;
+                bool virtualResults=!archive && past.Count>10 && (page==2 || searching &&
+                    (page!=1 || !past.Exists(x=>IsResult(x) && Unread(x))));
+                var older=archive?Archive(past):Stack(false);
                 if(page!=0 || searching){
                     var sectionTitle=Label(page==2?T("Скрытые сессии","Hidden sessions"):
                         searching?T("Результаты поиска","Search results"):T("Новые результаты","New results"),12,Dim,true);
                     sectionTitle.Margin=new Thickness(9,3,0,3);older.Children.Add(sectionTitle);
                 }
-                foreach(var item in past)older.Children.Add(HistoryRow(item));
+                if(virtualResults)older.Children.Add(new Border{Child=Archive(past)});
+                else if(!archive)foreach(var item in past)older.Children.Add(HistoryRow(item));
                 if(page==1 && !searching)older.Margin=new Thickness(0,0,0,2);
-                AddRow(page==1 && !searching?(FrameworkElement)older:
-                    Box(older,BrushFromHex("#141518"),13,new Thickness(4,6,6,6)),motion);
+                if(framed)cards.Children.Add(Box(older,Clear,0,new Thickness(0)));
+                else AddRow(page==1 && !searching?(FrameworkElement)older:
+                    Box(older,BrushFromHex("#141518"),13,new Thickness(4,6,6,6)),false);
             }
             if(firstHit==null){
                 bool noData=board==null || syncFailed || issues!=null && issues.Count>0 || warnings!=null && warnings.Count>0;
@@ -1654,7 +1963,7 @@ namespace MultiToolRelayWidget
                         T("Пока нет сессий","No sessions yet");
                     var center=Paragraph(label,14,Dim);
                     center.FontWeight=FontWeights.SemiBold;center.TextAlignment=TextAlignment.Center;center.HorizontalAlignment=HorizontalAlignment.Center;
-                    center.Margin=new Thickness(0,27,0,25);cards.Children.Add(center);
+                    center.Margin=framed?new Thickness(0,16,0,16):new Thickness(0,27,0,25);cards.Children.Add(center);
                 }
             }
         }
@@ -1696,6 +2005,10 @@ namespace MultiToolRelayWidget
             journal.Content=Prefix(Glyph("stream",Soft,16),Label(T("Журнал Relay","Relay log"),13,Ink,true),6);
             body.Children.Add(Line(journal,Label("Ctrl + L",12,Soft),40));
             body.Children.Add(Line(Label("Ctrl + Shift + M",13,Soft),ActionButton(T("Скрыть в трей","Hide in tray"),delegate{_win.Hide();},Ink),43));
+            // Close only this WPF window; the provider, queue and history belong to the bridge.
+            var exit=ActionButton(T("Закрыть виджет","Close widget"),CloseWidget,Ink);
+            AutomationProperties.SetAutomationId(exit,"relay-close-widget");
+            body.Children.Add(Line(exit,Label(T("Мост продолжит работать","Relay stays running"),12,Soft),41));
         }
         private Button Switch(bool on,Action click,string name)
         {
@@ -2517,7 +2830,6 @@ namespace MultiToolRelayWidget
             return ActionButton(caption,delegate {
                 if(tab==index && opened==null)return;
                 tab=index; opened=null; held=false; readKey=cachedRows=""; chooseAnswer=follow=true; Refresh();
-                Enter(tab==0?(FrameworkElement)reader:list,0,0,8);
             },Soft,caption,1);
         }
         private Button Section(string title,int index)
@@ -2565,7 +2877,7 @@ namespace MultiToolRelayWidget
                 var title=Label(summary.Replace("\n"," ").Replace("\r"," "),14,Ink);
                 var row=ActionButton(heading,delegate {
                     opened=item; section=tab==2?0:GetStr(item,"reasoning","")!=""?1:2;
-                    chooseAnswer=false; readKey=""; Refresh();Enter(reader,0,10,0);
+                    chooseAnswer=false; readKey=""; Refresh();
                 },Ink,heading+thoughtTag+" · "+summary+" · "+ShortModel(GetStr(h,"model","")));
                 row.Height=61; row.HorizontalContentAlignment=HorizontalAlignment.Stretch;
                 row.Content=Stack(false,Line(left,right,22),title);
@@ -2851,7 +3163,13 @@ namespace MultiToolRelayWidget
             var safe=PanelWorkArea(area);
             _win.MaxWidth=Math.Max(1,safe.Width);
             _win.MaxHeight=_isExpanded?VerticalRoom(safe,EffectiveAnchor(area),opensUp):Math.Max(1,safe.Height);
-            if(shell!=null)shell.MaxHeight=_win.MaxHeight;
+            if(shell!=null){
+                shell.MaxHeight=_win.MaxHeight;
+                // The transparent, click-through area reserves space once per
+                // expansion, so WPF never moves a layered bitmap between pages.
+                frameHost.Height=_isExpanded && Motion?_win.MaxHeight:Double.NaN;
+                shell.VerticalAlignment=opensUp?VerticalAlignment.Bottom:VerticalAlignment.Top;
+            }
         }
         private static Point PlaceWindow(Rect area,Size windowSize,double right,double top)
         {
@@ -2869,6 +3187,7 @@ namespace MultiToolRelayWidget
                 return avatar.TranslatePoint(new Point(avatar.ActualWidth/2,avatar.ActualHeight/2),_win);
             return new Point(Math.Max(0,_win.ActualWidth-CompactAvatarRight),CompactAvatarTop);
         }
+        private Point AvatarOnFrame(){return _win.TranslatePoint(AvatarLocal(),shell);}
         private static Point PlaceAvatar(Rect area,Size windowSize,Point local,Point anchor)
         {
             return PlaceWindow(area,windowSize,anchor.X-local.X+windowSize.Width,anchor.Y-local.Y);
@@ -2902,6 +3221,71 @@ namespace MultiToolRelayWidget
             _win.UpdateLayout();
             return AvatarLocal()+new Vector(_win.Left,_win.Top);
         }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowPosition
+        {
+            public IntPtr hwnd, insertAfter;
+            public int x, y, width, height;
+            public uint flags;
+        }
+        [DllImport("gdi32.dll")] private static extern IntPtr CreateRectRgn(int x,int y,int right,int bottom);
+        [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+        [DllImport("user32.dll")] private static extern int SetWindowRgn(IntPtr hwnd,IntPtr region,bool redraw);
+        private DispatcherTimer guardTimer;
+        private IntPtr guardedWindow;
+        private void ReleaseOpeningGuard()
+        {
+            if(guardedWindow==IntPtr.Zero)return;
+            guardTimer.Stop();
+            var handle=guardedWindow;guardedWindow=IntPtr.Zero;
+            if(!_closing)SetWindowRgn(handle,IntPtr.Zero,true);
+        }
+        // A layered HWND can retain its previous compact surface at the new origin
+        // for one compositor frame, even with NOCOPYBITS. Exclude that corner until
+        // WPF has presented the anchored frame. Leave room for half of the reveal.
+        private void GuardOpeningSurface(IntPtr hwnd,WindowPosition p,Matrix scale)
+        {
+            if(guardedWindow!=IntPtr.Zero || !_isExpanded || folding || shell.Clip==null || shell.Progress!=0)return;
+            var start=shell.Clip.Bounds;
+            if(start.IsEmpty)return;
+            var origin=shell.TranslatePoint(new Point(),_win);
+            start.Offset(origin.X,origin.Y);
+            int x=Math.Max(0,(int)(start.Left*scale.M11/2)),y=Math.Max(0,(int)(start.Top*scale.M22/2));
+            if(x<start.Width*scale.M11 && y<start.Height*scale.M22)return;
+            var region=CreateRectRgn(x,y,p.width,p.height);
+            if(region==IntPtr.Zero)return;
+            // Windows owns the region only after a successful call.
+            if(SetWindowRgn(hwnd,region,false)==0){DeleteObject(region);return;}
+            guardedWindow=hwnd;
+            if(guardTimer==null){
+                guardTimer=new DispatcherTimer(DispatcherPriority.Render){Interval=TimeSpan.FromMilliseconds(50)};
+                guardTimer.Tick+=delegate{ReleaseOpeningGuard();};
+            }
+            guardTimer.Start();
+        }
+        // WPF SizeToContent normally grows the HWND at its OLD top-left before
+        // SizeChanged runs. Pin the already arranged avatar in that same resize.
+        private IntPtr AnchorResize(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled)
+        {
+            const int WM_WINDOWPOSCHANGING=0x0046;
+            const uint SWP_NOSIZE=1, SWP_NOMOVE=2, SWP_NOCOPYBITS=0x0100;
+            if(msg!=WM_WINDOWPOSCHANGING || moving || _closing || !_win.IsVisible)return IntPtr.Zero;
+            var p=(WindowPosition)Marshal.PtrToStructure(lParam,typeof(WindowPosition));
+            if((p.flags & (SWP_NOSIZE|SWP_NOMOVE))!=SWP_NOMOVE || p.width<=0 || p.height<=0)return IntPtr.Zero;
+            var avatar=_isExpanded?headerAvatar:miniAvatar;
+            if(avatar==null || !avatar.IsArrangeValid || !shell.IsAncestorOf(avatar))return IntPtr.Zero;
+            var scale=ToDevice(_win);
+            var work=WorkArea();
+            var size=new Size(p.width/scale.M11,p.height/scale.M22);
+            var position=scale.Transform(PlaceAvatar(PanelWorkArea(work),size,AvatarLocal(),EffectiveAnchor(work)));
+            p.x=(int)Math.Round(position.X);p.y=(int)Math.Round(position.Y);
+            p.flags&=~SWP_NOMOVE;
+            // Do not carry a copy of the old top-left corner into the new HWND area.
+            p.flags|=SWP_NOCOPYBITS;
+            GuardOpeningSurface(hwnd,p,scale);
+            Marshal.StructureToPtr(p,lParam,false);
+            return IntPtr.Zero; // Windows and WPF must still process the new bounds.
+        }
         private void QueuePositionCheck()
         {
             if(positionQueued || moving || _closing || !_win.IsVisible)return;
@@ -2915,6 +3299,15 @@ namespace MultiToolRelayWidget
         {
             if(moving || !_win.IsVisible)return;
             var work=WorkArea();
+            if(!_isExpanded && miniAvatar!=null){
+                bool left=OpensToRight(PanelWorkArea(work),DesiredAnchor(work),PreferredWidth);
+                if(openToRight!=left){
+                    // Keep source badges on the side into which the frame grows.
+                    openToRight=left;
+                    mini.Children.Remove(miniAvatar);
+                    mini.Children.Insert(left?0:mini.Children.Count,miniAvatar);
+                }
+            }
             ApplyWindowBounds(work);
             _win.UpdateLayout();
             var position=PlaceAvatar(PanelWorkArea(work),new Size(_win.ActualWidth,_win.ActualHeight),
@@ -2937,6 +3330,7 @@ namespace MultiToolRelayWidget
             var inverse=ToDevice(_win);inverse.Invert();
             var delta=inverse.Transform(pointer-dragStart);
             if(!dragChanged && delta.Length<5)return false;
+            if(!dragChanged && folding)Transition(true);
             dragChanged=true;
             _win.Left=dragLeft+delta.X;
             _win.Top=dragTop+delta.Y;
@@ -2963,10 +3357,11 @@ namespace MultiToolRelayWidget
                 RememberAvatarPosition();
                 SavePrefs();
             } else if(toggle) ToggleWidget();
+            else if(finishAfterRelease)FinishTransition();
         }
         private void ToggleWidget()
         {
-            if(_isExpanded)SetExpanded(false);
+            if(_isExpanded && !folding)SetExpanded(false);
             else OpenCompact();
         }
         private static DependencyObject ParentOf(DependencyObject obj)
@@ -2986,26 +3381,48 @@ namespace MultiToolRelayWidget
             }
             return !_isExpanded || (!opensUp && y<=44)?1:0;
         }
+        private void ShowCompact()
+        {
+            _isExpanded=false;_showSettings=false;expandedAnchor=null;
+            Build();
+        }
         private void SetExpanded(bool expand)
         {
-            bool opening=expand && !_isExpanded;
-            if(opening)expandedAnchor=CaptureCompactAnchor();
-            if(!expand)expandedAnchor=null;
-            _isExpanded=expand;
-            if(!expand)_showSettings=false;
-            else if(opening && !_showSettings)ResetHomeView();
-            Build();
-            if(opening)FadePanelIn();
+            bool animate=Motion && _win.IsVisible;
+            if(!expand){
+                if(!animate || !_isExpanded)ShowCompact();
+                else if(!folding)Transition(false);
+                return;
+            }
+            if(_isExpanded){
+                if(folding && animate)Transition(true);
+                else if(!animate)StopTransition();
+                return;
+            }
+            expandedAnchor=CaptureCompactAnchor();
+            if(expandedAnchor.HasValue){
+                var origin=shell.TranslatePoint(new Point(),_win);
+                var local=AvatarLocal();
+                compactFrame=new Rect(origin.X-local.X,origin.Y-local.Y,shell.ActualWidth,shell.ActualHeight);
+                compactBadges=mini.Children.Count-1;compactOnLeft=openToRight;
+                if(animate)shell.SaveBadges(mini,miniAvatar);
+            }
+            _isExpanded=true;
+            if(!_showSettings)ResetHomeView();
+            bool reveal=animate && expandedAnchor.HasValue;
+            Build(reveal);
+            if(reveal)Transition(true);
         }
         private void CloseWidget() { _win.Close(); }
         public void Run()
         {
             if (!_demoMode) LoadApiKey();
             var app=new Application { ShutdownMode=ShutdownMode.OnMainWindowClose };
-            shell=new Border { Background=Surface,BorderBrush=BrushFromHex("#38393B"), BorderThickness=new Thickness(1) };
+            shell=new FrameBorder { Background=Surface,BorderBrush=BrushFromHex("#38393B"), BorderThickness=new Thickness(1) };
+            frameHost.Children.Add(shell);
             _win=new Window { Title="MultiTool Relay", Background=Clear, AllowsTransparency=true, WindowStyle=WindowStyle.None,
                 ResizeMode=ResizeMode.NoResize, SizeToContent=SizeToContent.WidthAndHeight, ShowInTaskbar=false,
-                ShowActivated=false, Topmost=_isPinned, FontFamily=new FontFamily("Segoe UI"), Content=shell, UseLayoutRounding=true };
+                ShowActivated=false, Topmost=_isPinned, FontFamily=new FontFamily("Segoe UI"), Content=frameHost, UseLayoutRounding=true };
             bool capture=!String.IsNullOrEmpty(_capturePath);
             LoadLogos();
             var tick=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(500)};
@@ -3029,14 +3446,15 @@ namespace MultiToolRelayWidget
                 _win.IsVisibleChanged+=delegate{UpdateTrayVisibility();};
             }
             _win.SourceInitialized+=delegate {
-                if (capture || _demoMode) return;
                 var hwnd=new WindowInteropHelper(_win).Handle;
+                HwndSource.FromHwnd(hwnd).AddHook(AnchorResize);
+                if (capture || _demoMode) return;
                 if (NativeMethods.RegisterHotKey(hwnd,1,NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT,NativeMethods.VK_M)) {
                     HwndSource.FromHwnd(hwnd).AddHook(WndProc);
                     _win.Closing+=delegate { NativeMethods.UnregisterHotKey(hwnd,1); };
                 } else Notice(T("Ctrl+Shift+M уже занято","Ctrl+Shift+M is unavailable"));
             };
-            _win.Closing+=delegate{_closing=true;};
+            _win.Closing+=delegate{ReleaseOpeningGuard();_closing=true;};
             _win.Closed+=delegate {
                 tick.Stop();
                 DisposeTray();
@@ -3114,7 +3532,7 @@ namespace MultiToolRelayWidget
         private IntPtr WndProc(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled)
         {
             if(msg==NativeMethods.WM_HOTKEY && wParam.ToInt32()==1) {
-                bool expand=!_win.IsVisible || !_isExpanded;
+                bool expand=!_win.IsVisible || !_isExpanded || folding;
                 _win.Show(); SetExpanded(expand); if(expand) _win.Activate(); handled=true;
             }
             return IntPtr.Zero;
@@ -3160,7 +3578,7 @@ namespace MultiToolRelayWidget
                 if (e.Button == System.Windows.Forms.MouseButtons.Left)
                 {
                     if (!_win.IsVisible) { _trayIcon.Text="MultiTool Relay (Ctrl+Shift+M)"; _win.Show(); SetExpanded(true); }
-                    else SetExpanded(!_isExpanded);
+                    else ToggleWidget();
                     PositionWindow();
                 }
             };
@@ -3296,8 +3714,14 @@ namespace MultiToolRelayWidget
             try
             {
                 _win.UpdateLayout();
-                var rtb = new RenderTargetBitmap((int)Math.Ceiling(_win.ActualWidth), (int)Math.Ceiling(_win.ActualHeight), 96, 96, PixelFormats.Pbgra32);
-                rtb.Render(_win);
+                var rtb = new RenderTargetBitmap((int)Math.Ceiling(shell.ActualWidth), (int)Math.Ceiling(shell.ActualHeight), 96, 96, PixelFormats.Pbgra32);
+                // Exclude the transparent input-through margin, including in demo captures.
+                var drawn=new DrawingVisual();
+                var area=new Rect(shell.RenderSize);
+                var bounds=new Rect(shell.TranslatePoint(new Point(),_win),shell.RenderSize);
+                var image=new VisualBrush(_win){AutoLayoutContent=false,ViewboxUnits=BrushMappingMode.Absolute,Viewbox=bounds};
+                using(var context=drawn.RenderOpen())context.DrawRectangle(image,null,area);
+                rtb.Render(drawn);
                 var enc = new PngBitmapEncoder();
                 enc.Frames.Add(BitmapFrame.Create(rtb));
                 using (var fs = File.Create(path)) enc.Save(fs);

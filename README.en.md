@@ -24,7 +24,7 @@ The desktop companion shows which task needs approval, which is running and whic
 
 Install [MultiTool Desktop](https://multitool.works/) and sign in. Install [OpenCode 2](https://opencode.ai/download), [T3 Code](https://t3.codes/download), or both. Save your work and quit **MultiTool, OpenCode and T3 Code** fully, including any tray icons. Setup will not force-close your apps.
 
-1. **Open `MultiTool-Relay-Setup.exe`.** If the file is missing from your version's [release assets](https://github.com/g1eba1terr-netizen/multitool-relay/releases/tag/v0.1.0-beta.3), use the [source installer](docs/cli.md). You can [verify the EXE checksum](docs/cli.md#verify). The Windows EXE includes Python. You do not need a terminal or a separate Python installation to use it.
+1. **Open `MultiTool-Relay-Setup.exe`.** If the file is missing from your version's [release assets](https://github.com/g1eba1terr-netizen/multitool-relay/releases), use the [source installer](docs/cli.md). You can [verify the EXE checksum](docs/cli.md#verify). The Windows EXE includes Python. You do not need a terminal or a separate Python installation to use it.
 2. **Choose one or both apps** and click **Установить** (Install) or **Обновить** (Update). Setup is in Russian. OpenCode and dual-client setups require an existing OpenCode 2 CLI (2.0.18 or later in the 2.x series). T3-only setup uses a separate configuration and can download a SHA-256-verified CLI if needed. The desktop apps are not included.
 3. **Once setup finishes**, start MultiTool Desktop, sign in and open your selected clients. Click **Открыть виджет** (Open widget). Keep MultiTool running. You can minimize it.
 

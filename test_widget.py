@@ -10,6 +10,21 @@ import tempfile
 PROBE = r"""
                 int stage=0, waits=0;
                 double height=0,offset=0;
+                EventHandler sampleFrames=null;
+                var widths=new List<double>();
+                Point pivot=new Point();
+                double drift=0;
+                bool reversed=false,dragged=false;
+                bool bottomTabs=false,reversedTabs=false;
+                double idleHeight=0,historyHeight=0;
+                var pageFrames=new List<double>();
+                Action<bool> startTabs=null;
+                Action<double> verifyMask=null;
+                ScrollViewer searchViewport=null;
+                double editorPin=0,fromHeight=0;
+                StackPanel searchArchive=null;
+                HwndSourceHook onNavigationSize=null;
+                int navigationResizes=0;
                 Action<Button> click=delegate(Button b){b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));};
                 timer.Interval=TimeSpan.FromMilliseconds(350);
                 timer.Tick+=delegate {
@@ -51,10 +66,21 @@ PROBE = r"""
                                 windowQuotas=limits; DrawQuotas(null);
                                 if(!AutomationProperties.GetName(quotaBadge).Contains("76%") || quotaRows.Children.Count!=3)
                                     throw new Exception("quota ring or detail rows");
-                                if(NativeQuotaId("GigaChat 4 MoA")!="" ||
-                                   !(quotaRows.Children[1] is DockPanel) ||
-                                   !(((DockPanel)quotaRows.Children[1]).Children[1] is TextBlock) || ((TextBlock)((DockPanel)quotaRows.Children[1]).Children[1]).Text!="DeepSeek V4.1 Flash")
-                                    throw new Exception("unsupported model or incorrect order");
+                                if(NativeQuotaId("GigaChat 4 MoA")!="")throw new Exception("unsupported quota model");
+                                quotaRows.Measure(new Size(quotaRows.MinWidth,Double.PositiveInfinity));
+                                quotaRows.Arrange(new Rect(quotaRows.DesiredSize));
+                                for(int rowIndex=1;rowIndex<=2;rowIndex++){
+                                    var quotaRow=(DockPanel)quotaRows.Children[rowIndex];
+                                    var quotaModel=(DockPanel)quotaRow.Children[1];
+                                    var mark=quotaModel.Children[0] as Image;
+                                    var caption=(TextBlock)quotaModel.Children[1];
+                                    if(mark==null || mark.Source!=logos["deepseek"] || mark.ActualWidth<15 || mark.ActualHeight<15)
+                                        throw new Exception("missing or clipped DeepSeek quota icon");
+                                    if(caption.Text!=(rowIndex==1?"DeepSeek V4.1 Flash":"DeepSeek V4 Flash") ||
+                                       caption.TranslatePoint(new Point(caption.ActualWidth,0),quotaRow).X >
+                                       quotaRow.Children[0].TranslatePoint(new Point(0,0),quotaRow).X-4)
+                                        throw new Exception("incorrect quota label, order or spacing");
+                                }
                                 var meters=GetList(limits,"items");
                                 var oldQuotaCulture=Thread.CurrentThread.CurrentCulture;
                                 try {
@@ -170,12 +196,15 @@ PROBE = r"""
                                 DrawCards(true);
                                 if(cachedTiles[id]!=run || timers.Count!=1)throw new Exception("tile moved or timer lost");
                                 SetExpanded(false);
-                                if(_isExpanded || shell.Clip!=null)throw new Exception("collapse should be immediate");
+                                if(!_isExpanded || !folding || shell.Clip==null)
+                                    throw new Exception("collapse must shrink the visible frame before resizing the HWND");
                                 break;
                             case 2:
                                 if(_isExpanded && ++waits<10){stage--;return;}
                                 if(_isExpanded || miniAvatar==null || miniAvatar.Tag.ToString()!="avatar/expand" || mini.Children.Count!=3)
                                     throw new Exception("compact review target");
+                                // The following input/layout checks intentionally run synchronously.
+                                motionPreference=false;Build();
                                 items[1]["state"]="idle";ReadOne(items[2]);Refresh();
                                 if(mini.Children.Count!=2 || ((Grid)mini.Children[0]).Tag.ToString()!="source/OpenCode")
                                     throw new Exception("only source requesting attention must be shown");
@@ -218,13 +247,40 @@ PROBE = r"""
                                     throw new Exception("expanded gesture routing");
                                 if(!IsHome)throw new Exception("compact did not open home");
                                 SetExpanded(false);
-                                _customY=screen.Bottom-55;PositionWindow();
-                                var bottomAnchor=AvatarLocal()+new Vector(_win.Left,_win.Top);
-                                OpenCompact();_win.UpdateLayout();
-                                var bottomExpanded=AvatarLocal()+new Vector(_win.Left,_win.Top);
-                                if(!opensUp || (bottomExpanded-bottomAnchor).Length>2.5)
-                                    throw new Exception("bottom edge moved avatar: "+bottomAnchor+" -> "+bottomExpanded);
-                                SetExpanded(false);_customY=screen.Top+32;PositionWindow();OpenCompact();
+                                // Check the actual HWND at resize time, not just the final WPF layout:
+                                // a resize at the old top followed by a snap upwards used to pass.
+                                var sourceHwnd=HwndSource.FromHwnd(new WindowInteropHelper(_win).Handle);
+                                var resizeFrames=new List<Point>();
+                                HwndSourceHook recordResize=delegate(IntPtr hwnd,int msg,IntPtr wp,IntPtr lp,ref bool handled){
+                                    if(msg==0x0047){ // WM_WINDOWPOSCHANGED
+                                        var pos=(WindowPosition)Marshal.PtrToStructure(lp,typeof(WindowPosition));
+                                        if((pos.flags&1)==0){
+                                            var transform=ToDevice(_win);transform.Invert();
+                                            resizeFrames.Add(transform.Transform(new Point(pos.x,pos.y)));
+                                        }
+                                    }
+                                    return IntPtr.Zero;
+                                };
+                                foreach(double edgeX in new[]{screen.Right-28,screen.Left+67}){
+                                    _customX=edgeX;_customY=screen.Bottom-55;PositionWindow();
+                                    var bottomAnchor=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                    sourceHwnd.AddHook(recordResize);
+                                    try {
+                                        foreach(bool openingAtBottom in new[]{true,false}){
+                                            resizeFrames.Clear();
+                                            if(openingAtBottom)OpenCompact();else SetExpanded(false);
+                                            _win.UpdateLayout();
+                                            var finalOrigin=new Point(_win.Left,_win.Top);
+                                            var center=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                            if(opensUp!=openingAtBottom || (center-bottomAnchor).Length>2.5 || resizeFrames.Count==0)
+                                                throw new Exception("bottom resize missing or avatar moved: "+bottomAnchor+" -> "+center);
+                                            foreach(var origin in resizeFrames)
+                                                if((origin-finalOrigin).Length>1.5)
+                                                    throw new Exception("intermediate HWND jump: "+origin+" -> "+finalOrigin);
+                                        }
+                                    } finally {sourceHwnd.RemoveHook(recordResize);}
+                                }
+                                _customX=screen.Right-28;_customY=screen.Top+32;PositionWindow();OpenCompact();
                                 Home();Inspect(items[0]);
                                 if(!AtDetail || focused!=items[0] || detail==null || String.IsNullOrEmpty(AutomationProperties.GetName(detail)) || !detail.IsReadOnly || detail.Text=="")
                                     throw new Exception("permission preview");
@@ -488,7 +544,7 @@ PROBE = r"""
                                 Receive(settled);DrawCards(true);_win.UpdateLayout();
                                 if(firstHit!=null || cachedTiles.Count!=0 || cards.Children.Count!=1 ||
                                    !Object.Equals((cards.Children[0] as FrameworkElement).Tag,"relay-empty-new") ||
-                                   sessionScroll.ActualHeight>160)
+                                   sessionScroll.ActualHeight>160 || _win.ActualHeight>235)
                                     throw new Exception("quiet view inflated or contains stale sessions");
                                 var idleAvatar=(Canvas)((Viewbox)((StackPanel)cards.Children[0]).Children[0]).Child;
                                 var face=(Canvas)idleAvatar.Children[1];
@@ -503,8 +559,50 @@ PROBE = r"""
                                 click(allTab);_win.UpdateLayout();
                                 if(page!=0 || cachedTiles.Count!=0 || firstHit==null || cards.Children.Count!=1)
                                     throw new Exception("history did not show compact entries");
-                                click(newsTab);
-                                _showSettings=true;Build();OpenRelayJournal(true);
+                                // Views retain their natural heights; navigation keeps the screen pivot.
+                                var navWidth=_win.ActualWidth;
+                                var navPivot=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                Action stablePage=delegate{
+                                    _win.UpdateLayout();
+                                    var tabScreenAvatar=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                    if(Math.Abs(_win.ActualWidth-navWidth)>1 ||
+                                       (tabScreenAvatar-navPivot).Length>1.5 || shell.Clip!=null || panelScroll.Opacity<1)
+                                        throw new Exception("navigation shifted the mascot or flashed the frame");
+                                };
+                                click(newsTab);stablePage();
+                                var originalBoard=board;
+                                var bulk=new List<Dictionary<string,object>>();
+                                for(int q=0;q<59;q++)bulk.Add(new Dictionary<string,object>{
+                                    {"id","archive-"+q},{"title","Archive "+q},{"client","T3"},{"state","idle"},{"updated",NowMs-q*1000}});
+                                board=new Dictionary<string,object>{{"sessions",bulk}};
+                                motionPreference=true;
+                                click(allTab);stablePage();
+                                var initialArchive=archiveRows;
+                                var framedHistory=sessionScroll.Template.FindName("SessionFrame",sessionScroll) as Border;
+                                if(framedHistory==null || framedHistory.BorderBrush==null ||
+                                   framedHistory.BorderThickness.Top<=0 ||
+                                   framedHistory.CornerRadius.TopLeft<=0 || framedHistory.ActualHeight<=0)
+                                    throw new Exception("history top stroke missing or invisible");
+                                var frameOrigin=framedHistory.TranslatePoint(new Point(),shell);
+
+                                if(initialArchive.Children.Count!=59 || ((Border)initialArchive.Children[0]).Child==null ||
+                                   ((Border)initialArchive.Children[58]).Child!=null || cards.Children[0].Opacity!=1 ||
+                                   sessionScroll.ScrollableHeight<1000)
+                                    throw new Exception("archive mounted offscreen buttons, faded, or lost full extent");
+                                sessionScroll.ScrollToEnd();stablePage();
+                                if((framedHistory.TranslatePoint(new Point(),shell)-frameOrigin).Length>1)
+                                    throw new Exception("history frame moved with the list");
+
+                                if(((Border)initialArchive.Children[58]).Child==null)
+                                    throw new Exception("scrolling to the end left blank history slots");
+                                click(newsTab);stablePage();click(allTab);stablePage();
+                                if(archiveRows!=initialArchive || sessionScroll.VerticalOffset>1)
+                                    throw new Exception("unchanged History rebuilt or failed to scroll up");
+                                bulk[0]["title"]="Edited";DrawCards();stablePage();
+                                if(archiveRows==initialArchive)throw new Exception("archive cache swallowed changed title");
+                                board=originalBoard;motionPreference=false;
+                                click(newsTab);stablePage();
+                                _showSettings=true;Build();stablePage();OpenRelayJournal(true);stablePage();
                                 if(!streamView || !reader.IsReadOnly || !journalFromSettings)throw new Exception("fallback journal inaccessible");
                                 GoBack();
                                 if(!_showSettings || streamView)throw new Exception("journal did not return to settings");
@@ -582,6 +680,27 @@ PROBE = r"""
                                 if(!tray.Visible)throw new Exception("hidden widget could not be restored from tray");
                                 _win.Show();UpdateTrayVisibility();
                                 if(tray.Visible)throw new Exception("showing widget left a tray icon");
+                                var avatarMenu=AvatarButton(false).ContextMenu;
+                                bool compactExit=false;
+                                if(avatarMenu!=null)foreach(var x in avatarMenu.Items){
+                                    var menuItem=x as MenuItem;
+                                    if(menuItem!=null && AutomationProperties.GetAutomationId(menuItem)=="relay-close-widget-menu")
+                                        compactExit=true;
+                                }
+                                if(!compactExit)throw new Exception("compact widget has no accessible close action");
+                                _showSettings=true;Build();
+                                Button settingsExit=null;
+                                foreach(var line in body.Children){
+                                    var row=line as Panel;if(row==null)continue;
+                                    foreach(var child in row.Children){
+                                        var action=child as Button;
+                                        if(action!=null && AutomationProperties.GetAutomationId(action)=="relay-close-widget")
+                                            settingsExit=action;
+                                    }
+                                }
+                                if(settingsExit==null || !settingsExit.IsEnabled)
+                                    throw new Exception("settings has no enabled close action");
+                                _showSettings=false;
                                 DisposeTray();DisposeTray();
                                 if(_trayIcon!=null)throw new Exception("tray icon not cleared on shutdown");
                                 ReturnToStream();
@@ -598,7 +717,9 @@ PROBE = r"""
                                     throw new Exception("reconnect changed job/section");
                                 motionPreference=false;SetExpanded(false);
                                 if(_isExpanded || shell.Clip!=null)throw new Exception("motion disabled");
-                                SetExpanded(true);ShowMainScreen();Inspect(items[2]);
+                                SetExpanded(true);
+                                if(!_isExpanded || shell.Clip!=null)throw new Exception("opening ignored disabled motion");
+                                ShowMainScreen();Inspect(items[2]);
                                 var prior=(Paragraph)chat.Document.Blocks.LastBlock;
                                 chat.Selection.Select(prior.ContentStart,prior.ContentEnd);
                                 var selection=chat.Selection.Text;
@@ -649,7 +770,236 @@ PROBE = r"""
                                 if(Math.Abs(shell.ActualWidth-404)>1 || Math.Abs(denyDecision.ActualWidth-130)>1 ||
                                    Math.Abs(allowDecision.ActualWidth-205)>1)
                                     throw new Exception("standard approval dimensions changed");
-                                timer.Stop();File.WriteAllText(_capturePath,"PASS");CloseWidget();
+                                testWorkArea=null;
+                                var bounds=WorkArea();
+                                _customX=bounds.Right-35;_customY=bounds.Bottom-62;
+                                SetExpanded(false);motionPreference=true;Build();
+                                pivot=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                var tiny=shell.RenderSize;
+                                // Observe real WPF render frames, including an interrupted close.
+                                sampleFrames=delegate{
+                                    var mask=shell.Clip as RectangleGeometry;
+                                    if(mask==null || shell.Progress<=0 || shell.Progress>=1)return;
+                                    widths.Add(mask.Rect.Width);
+                                    var pin=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                    drift=Math.Max(drift,(pin-pivot).Length);
+                                    if(stage==13 && folding && !reversed){
+                                        reversed=true;
+                                        ToggleWidget();
+                                    } else if(stage==14 && folding && !dragged){
+                                        dragged=true;
+                                        dragLeft=_win.Left;dragTop=_win.Top;dragStart=new Point();dragChanged=false;
+                                        startedOnAvatar=moving=true;
+                                        MoveWithPointer(new Point(-20,-10));EndPointerMove(true);
+                                    }
+                                };
+                                CompositionTarget.Rendering+=sampleFrames;
+                                // SizeToContent can paint inside Build(). Checking the mask
+                                // only after the click misses a one-frame full-window flash.
+                                bool firstResizeSeen=false,maskedAtResize=false;
+                                var frameSource=HwndSource.FromHwnd(new WindowInteropHelper(_win).Handle);
+                                HwndSourceHook watchOpen=delegate(IntPtr handle,int messageId,IntPtr w,IntPtr data,ref bool consumed){
+                                    if(messageId!=0x0047 || firstResizeSeen)return IntPtr.Zero;
+                                    var boundsChange=(WindowPosition)Marshal.PtrToStructure(data,typeof(WindowPosition));
+                                    if((boundsChange.flags&1)!=0)return IntPtr.Zero;
+                                    firstResizeSeen=true;
+                                    var initial=shell.Clip as RectangleGeometry;
+                                    maskedAtResize=guardedWindow==handle && initial!=null && initial.Rect.Size==tiny && initial.Rect.Contains(AvatarOnFrame()) &&
+                                        shell.Progress==0 && panelScroll.Opacity==0;
+                                    return IntPtr.Zero;
+                                };
+                                frameSource.AddHook(watchOpen);
+                                try {waits=0;click(miniAvatar);} finally {frameSource.RemoveHook(watchOpen);}
+                                if(!firstResizeSeen || !maskedAtResize)
+                                    throw new Exception("first native resize exposed unmasked expanded content");
+                                var firstFrame=shell.Clip as RectangleGeometry;
+                                if(!opensUp || firstFrame==null || firstFrame.Rect.Size!=tiny || panelScroll.Opacity>.01)
+                                    throw new Exception("reveal must start at the compact frame");
+                                break;
+                            case 12:
+                            case 13:
+                            case 14:
+                            case 15:
+                                if(shell.Clip!=null && ++waits<12){stage--;return;}
+                                if(shell.Clip!=null || guardedWindow!=IntPtr.Zero || widths.Count==0 || folding || stage<=13 && drift>1.5)
+                                    throw new Exception("missing transition, stuck clip, or moving avatar: "+widths.Count+" / "+drift);
+                                if(stage==12 || stage==13){
+                                    for(int j=1;j<widths.Count;j++)
+                                        if(stage==12?widths[j]<widths[j-1]:widths[j]>widths[j-1])
+                                            throw new Exception("frame changed direction unexpectedly");
+                                }
+                                widths.Clear();waits=0;
+                                if(stage==12){click(headerAvatar);break;}
+                                if(stage==13){
+                                    if(_isExpanded || miniAvatar==null)throw new Exception("compact state not restored");
+                                    SetExpanded(true);StopTransition();click(headerAvatar);break;
+                                }
+                                if(!_isExpanded || shell.Child.Clip!=null || panelScroll.Opacity!=1 || !panelScroll.IsHitTestVisible)
+                                    throw new Exception("interruption left content hidden");
+                                if(stage==14){
+                                    if(!reversed)throw new Exception("rapid reversal was not exercised");
+                                    click(headerAvatar);break;
+                                }
+                                CompositionTarget.Rendering-=sampleFrames;
+                                if(!dragged || moving)throw new Exception("dragging interrupted the widget");
+                                // Real render frames, two vertical directions and an interrupted reversal.
+                                // Idle must return to the exact native measured height, not a fixed tall viewport.
+                                var archiveSet=new List<Dictionary<string,object>>();
+                                for(int n=0;n<59;n++)archiveSet.Add(new Dictionary<string,object>{
+                                    {"id","page-"+n},{"title","Task "+n},{"client","T3"},{"state","idle"},{"updated",NowMs-n*1000}});
+                                board=new Dictionary<string,object>{{"sessions",archiveSet}};
+                                motionPreference=false;SetExpanded(false);
+                                var resting=BuildDemoSnapshot();resting["active"]=null;resting["active_jobs"]=new object[]{};
+                                Receive(resting);feedback="";
+                                verifyMask=delegate(double initial){
+                                    _win.UpdateLayout();
+                                    if(shell.PageMask==null || Math.Abs(shell.PageHeight-initial)>1 ||
+                                       !shell.PageMask.Rect.Contains(AvatarOnFrame()) ||
+                                       Math.Abs(bottomTabs?shell.PageMask.Rect.Bottom-shell.ActualHeight:shell.PageMask.Rect.Top)>1)
+                                        throw new Exception("page reveal exposed its destination before the first frame");
+                                };
+                                startTabs=delegate(bool atBottom){
+                                    bottomTabs=atBottom;
+                                    motionPreference=false;SetExpanded(false);
+                                    var monitor=WorkArea();
+                                    _customX=monitor.Right-35;_customY=atBottom?monitor.Bottom-62:monitor.Top+32;
+                                    PositionWindow();OpenCompact();_win.UpdateLayout();
+                                    idleHeight=shell.ActualHeight;
+                                    pivot=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                    click(allTab);_win.UpdateLayout();
+                                    historyHeight=shell.ActualHeight;
+                                    if(opensUp!=atBottom || historyHeight<idleHeight+20 || shell.PageMask!=null)
+                                        throw new Exception("wrong direction, fixed height or disabled-motion leak");
+                                    click(newsTab);_win.UpdateLayout();
+                                    if(shell.PageMask!=null || Math.Abs(shell.ActualHeight-idleHeight)>1)
+                                        throw new Exception("disabled-motion idle height changed");
+                                    motionPreference=true;drift=0;reversedTabs=false;pageFrames.Clear();
+                                    click(allTab);verifyMask(idleHeight);
+                                };
+                                sampleFrames=delegate{
+                                    if(shell.PageMask==null || stage<15 || stage>17)return;
+                                    var centerNow=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                    drift=Math.Max(drift,(centerNow-pivot).Length);
+                                    var h=shell.PageHeight;
+                                    if(h<=idleHeight+1 || h>=historyHeight-1)return;
+                                    pageFrames.Add(h);
+                                    if(stage==17 && !reversedTabs && h>idleHeight+5){
+                                        reversedTabs=true;
+                                        click(newsTab);_win.UpdateLayout();
+                                        if(Math.Abs(shell.PageHeight-h)>1)drift=100;
+                                    }
+                                };
+                                CompositionTarget.Rendering+=sampleFrames;
+                                startTabs(false);
+                                break;
+                            case 16:
+                            case 17:
+                            case 18:
+                                if(shell.PageMask!=null && ++waits<12){stage--;return;}
+                                _win.UpdateLayout();
+                                var finishedAt=AvatarLocal()+new Vector(_win.Left,_win.Top);
+                                if(shell.PageMask!=null || shell.Child.Clip!=null || pageFrames.Count==0 ||
+                                   drift>1.5 || (finishedAt-pivot).Length>1.5 ||
+                                   Math.Abs(shell.ActualHeight-(stage==16?historyHeight:idleHeight))>1)
+                                    throw new Exception("tab geometry, frames, pivot or end height: "+pageFrames.Count+" / "+drift+" / "+shell.ActualHeight);
+                                for(int n=1;n<pageFrames.Count;n++){
+                                    if(stage==16 && pageFrames[n]<pageFrames[n-1] || stage==17 && pageFrames[n]>pageFrames[n-1])
+                                        throw new Exception("page bounced mid-transition");
+                                }
+                                pageFrames.Clear();waits=0;
+                                if(stage==16){click(newsTab);verifyMask(historyHeight);break;}
+                                if(stage==17){click(allTab);verifyMask(idleHeight);break;}
+                                if(!reversedTabs || page!=1)throw new Exception("interrupted tab switch did not return home");
+                                if(!bottomTabs){stage=15;startTabs(true);break;}
+                                CompositionTarget.Rendering-=sampleFrames;
+                                // A long history first exercised from the bottom edge. Search
+                                // must not rebuild the viewport, animate a whole new popup,
+                                // move the editor while typing or eagerly mount every row.
+                                motionPreference=false;click(allTab);_win.UpdateLayout();
+                                searchViewport=sessionScroll;searchArchive=archiveRows;
+                                motionPreference=true;PositionWindow();
+                                // A stale layered bitmap can be presented at the new HWND
+                                // origin even with a perfectly smooth managed animation.
+                                onNavigationSize=delegate(IntPtr h,int m,IntPtr w,IntPtr l,ref bool handled){
+                                    if(m==0x0047){
+                                        var eventBounds=(WindowPosition)Marshal.PtrToStructure(l,typeof(WindowPosition));
+                                        if((eventBounds.flags&1)==0)navigationResizes++;
+                                    }
+                                    return IntPtr.Zero;
+                                };
+                                HwndSource.FromHwnd(new WindowInteropHelper(_win).Handle).AddHook(onNavigationSize);
+                                sampleFrames=delegate{
+                                    if(shell.PageMask==null)return;
+                                    // During WM_WINDOWPOSCHANGED, Window.Top/Left still
+                                    // expose the old origin. Use real screen coordinates.
+                                    var inverse=ToDevice(_win);inverse.Invert();
+                                    var currentPin=inverse.Transform(headerAvatar.PointToScreen(new Point(
+                                        headerAvatar.ActualWidth/2,headerAvatar.ActualHeight/2)));
+                                    drift=Math.Max(drift,(currentPin-pivot).Length);
+                                    if(search!=null && editorPin>0){
+                                        var y=inverse.Transform(search.PointToScreen(new Point())).Y;
+                                        drift=Math.Max(drift,Math.Abs(y-editorPin));
+                                    }
+                                    pageFrames.Add(shell.PageHeight);
+                                };
+                                CompositionTarget.Rendering+=sampleFrames;
+                                fromHeight=shell.PageHeight;SearchMode();verifyMask(fromHeight);
+                                break;
+                            case 19: case 20: case 21: case 22: case 23: case 24:
+                                if(shell.PageMask!=null && ++waits<12){stage--;return;}
+                                _win.UpdateLayout();
+                                double targetHeight=shell.ActualHeight;
+                                bool movedSmoothly=false;
+                                double previousSample=fromHeight;
+                                foreach(double value in pageFrames){
+                                    if(targetHeight>fromHeight?value<previousSample-1:value>previousSample+1)
+                                        throw new Exception("navigation bounced in stage "+stage);
+                                    if(value>Math.Min(fromHeight,targetHeight)+1 && value<Math.Max(fromHeight,targetHeight)-1)
+                                        movedSmoothly=true;
+                                    previousSample=value;
+                                }
+                                if(shell.PageMask!=null || shell.Child.Clip!=null || drift>1.5 ||
+                                   Math.Abs(targetHeight-fromHeight)>4 && !movedSmoothly)
+                                    throw new Exception("search/settings jumped: "+stage+" frames="+pageFrames.Count+" drift="+drift);
+                                if(stage<=22 && sessionScroll!=searchViewport)
+                                    throw new Exception("search replaced the session viewport");
+                                if((stage==19 || stage==21) && (archiveRows!=searchArchive ||
+                                    !cards.IsAncestorOf(archiveRows) || ((Border)archiveRows.Children[58]).Child!=null))
+                                    throw new Exception("search mounted an offscreen row or lost the original archive");
+                                pageFrames.Clear();waits=0;fromHeight=targetHeight;
+                                if(stage==19){
+                                    editorPin=search.TranslatePoint(new Point(),_win).Y+_win.Top;
+                                    search.Text="Task 58";verifyMask(fromHeight);break;
+                                }
+                                if(stage==20){
+                                    if(firstHit==null || TitleOf(firstHit)!="Task 58")throw new Exception("narrowed search result lost");
+                                    search.Clear();verifyMask(fromHeight);break;
+                                }
+                                if(stage==21){editorPin=0;GoBack();verifyMask(fromHeight);break;}
+                                if(stage==22){_showSettings=true;Build();verifyMask(fromHeight);break;}
+                                if(stage==23){GoBack();verifyMask(fromHeight);break;}
+                                HwndSource.FromHwnd(new WindowInteropHelper(_win).Handle).RemoveHook(onNavigationSize);
+                                if(navigationResizes!=0)throw new Exception("layered HWND resized while navigating: "+navigationResizes);
+                                if(!IsHome || page!=0 || searching || Math.Abs(targetHeight-historyHeight)>1)
+                                    throw new Exception("back from settings did not restore history");
+                                CompositionTarget.Rendering-=sampleFrames;
+                                timer.Stop();
+                                var exitInvoked=false;
+                                _win.Closed+=delegate { exitInvoked=true; };
+                                _showSettings=true;Build();
+                                Button closingAction=null;
+                                foreach(var line in body.Children){
+                                    var row=line as Panel;if(row==null)continue;
+                                    foreach(var child in row.Children){
+                                        var action=child as Button;
+                                        if(action!=null && AutomationProperties.GetAutomationId(action)=="relay-close-widget")
+                                            closingAction=action;
+                                    }
+                                }
+                                if(closingAction==null)throw new Exception("settings close action missing");
+                                click(closingAction);
+                                if(!exitInvoked)throw new Exception("close action did not close the widget");
+                                File.WriteAllText(_capturePath,"PASS");
                                 break;
                         }
                     } catch(Exception ex) {

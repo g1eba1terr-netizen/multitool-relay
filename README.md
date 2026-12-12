@@ -26,7 +26,7 @@
 
 **Перед запуском.** Установите [MultiTool Desktop](https://multitool.works/), войдите в аккаунт и подготовьте [OpenCode 2](https://opencode.ai/download), [T3 Code](https://t3.codes/download) или оба приложения. Сохраните работу и полностью закройте **MultiTool, OpenCode и T3 Code**, в том числе в трее рядом с часами. Мастер сам их не завершает.
 
-1. **Откройте `MultiTool-Relay-Setup.exe`.** Если в [Releases](https://github.com/g1eba1terr-netizen/multitool-relay/releases/tag/v0.1.0-beta.3) у нужной версии нет этого файла, используйте [установку из исходников](docs/cli.md). Для EXE не нужны терминал и отдельная установка Python.
+1. **Откройте `MultiTool-Relay-Setup.exe`.** Если в [Releases](https://github.com/g1eba1terr-netizen/multitool-relay/releases) у нужной версии нет этого файла, используйте [установку из исходников](docs/cli.md). Для EXE не нужны терминал и отдельная установка Python.
 2. **Отметьте OpenCode, T3 Code или оба приложения** и нажмите **«Установить»**. Если Relay уже подключён, кнопка называется **«Обновить»**. Для OpenCode нужна установленная командная версия OpenCode 2. Если нужен только T3 Code, мастер при необходимости скачает её сам и проверит контрольную сумму.
 3. **Дождитесь сообщения «MultiTool Relay установлен».** Запустите MultiTool Desktop, проверьте вход в аккаунт и откройте выбранные приложения. В мастере нажмите **«Открыть виджет»**. MultiTool можно свернуть, но не закрывать.
 

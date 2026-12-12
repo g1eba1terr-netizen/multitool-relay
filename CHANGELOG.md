@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.0-beta.4 · 2026-12-12
+
+- Smooth widget expansion and transitions between History, Search and Settings, including when the widget is docked at the bottom of the screen.
+- Virtualize long history and search lists and keep a visible frame around History while scrolling.
+- Add an explicit Exit action and show the tray icon only while the widget is hidden. Exiting the widget leaves Relay running.
+- Add model icons to the MultiTool quota panel.
+
+## 0.1.0-beta.3 · 2026-12-12
+
+- Use the Relay icon for the Windows installer and shortcuts.
+
 ## 0.1.0-beta.2 · 2026-12-12
 
 - Ship a Windows x64 graphical setup EXE with bundled Python, automatic client detection, maintenance, and an illustrated offline guide.
