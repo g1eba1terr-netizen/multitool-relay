@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.8 · 2026-12-13
+
+- Select DeepSeek V4.1 or V4 for the main quota indicator. Relay remembers the choice.
+- Remove hover tooltips, round the quota popover, and use separate hover styles for buttons and list rows. Use the Relay computer icon in the Windows tray.
+- Keep reasoning before the matching answer; ambiguous entries stay in the Relay log. Move application icons to the OpenCode and T3 actions and add space before the mascot.
+
 ## 0.1.0-beta.7 · 2026-12-13
 
 - Use the same mint-eyed desktop companion in the widget, Setup, Windows shortcuts and repository cover.

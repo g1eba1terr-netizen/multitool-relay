@@ -109,7 +109,7 @@ namespace MultiToolRelayWidget
 
     internal sealed class StateButton : Button
     {
-        internal int Role; // 1: selected section, 2: toggle.
+        internal int Role; // 1: selected section, 2: toggle, 3: exclusive choice.
         internal bool Active;
         protected override AutomationPeer OnCreateAutomationPeer(){return new StateButtonPeer(this);}
         internal void UpdateActive(bool value)
@@ -118,7 +118,7 @@ namespace MultiToolRelayWidget
             if(old==value)return;
             var peer=UIElementAutomationPeer.FromElement(this);
             if(peer==null)return;
-            if(Role==1)peer.RaisePropertyChangedEvent(SelectionItemPatternIdentifiers.IsSelectedProperty,old,value);
+            if(Role==1 || Role==3)peer.RaisePropertyChangedEvent(SelectionItemPatternIdentifiers.IsSelectedProperty,old,value);
             if(Role==2)peer.RaisePropertyChangedEvent(TogglePatternIdentifiers.ToggleStateProperty,
                 old?ToggleState.On:ToggleState.Off,value?ToggleState.On:ToggleState.Off);
         }
@@ -129,11 +129,13 @@ namespace MultiToolRelayWidget
         internal StateButtonPeer(StateButton button):base(button){this.button=button;}
         public override object GetPattern(PatternInterface p)
         {
-            if(p==PatternInterface.SelectionItem && button.Role==1 || p==PatternInterface.Toggle && button.Role==2)return this;
+            if(p==PatternInterface.SelectionItem && (button.Role==1 || button.Role==3) ||
+               p==PatternInterface.Toggle && button.Role==2)return this;
             return base.GetPattern(p);
         }
         protected override AutomationControlType GetAutomationControlTypeCore()
         {
+            if(button.Role==3)return AutomationControlType.RadioButton;
             return button.Role==1?AutomationControlType.TabItem:AutomationControlType.Button;
         }
         public bool IsSelected {get{return button.Active;}}
@@ -213,6 +215,7 @@ namespace MultiToolRelayWidget
                     var d = _json.DeserializeObject(File.ReadAllText(pf, Encoding.UTF8)) as Dictionary<string, object>;
                     if (d != null)
                     {
+                        primaryQuota=GetStr(d,"quotaModel","")==Quota4?Quota4:Quota41;
                         if(d.ContainsKey("autoUpdate"))autoUpdate=true.Equals(d["autoUpdate"]);
                         if(d.ContainsKey("notifyUpdates"))notifyUpdates=true.Equals(d["notifyUpdates"]);
                         lastNotified=GetStr(d,"lastUpdateNotification","");
@@ -248,6 +251,7 @@ namespace MultiToolRelayWidget
             {
                 Directory.CreateDirectory(_rootDir);
                 var d = new Dictionary<string, object>();
+                d["quotaModel"]=primaryQuota;
                 d["autoUpdate"]=autoUpdate;
                 d["notifyUpdates"]=notifyUpdates;
                 if(ReleaseVersion(lastNotified)!=null)d["lastUpdateNotification"]=lastNotified;
@@ -290,7 +294,7 @@ namespace MultiToolRelayWidget
         private FrameBorder shell;
         private readonly Grid frameHost=new Grid();
         private StackPanel body;
-        private TextBlock status, clock, model, metrics, extra, message, info, queueTitle;
+        private TextBlock status, clock, model, metrics, extra, message, queueTitle;
         private Button stop, tabLive, tabHistory, tabQueue;
         private Button[] times;
         private StackPanel feed;
@@ -343,7 +347,7 @@ namespace MultiToolRelayWidget
             b.FontSize=12;b.Height=30;b.Padding=new Thickness(9,0,9,0);b.Cursor=Cursors.Hand;
             b.HorizontalContentAlignment=HorizontalAlignment.Center;b.VerticalAlignment=VerticalAlignment.Center;
             AutomationProperties.SetName(b,tip??caption);
-            if(!String.IsNullOrEmpty(tip) && (String.IsNullOrEmpty(caption) || tip!=caption))b.ToolTip=tip;
+            ToolTipService.SetIsEnabled(b,false);
             b.Template=buttonStyle ?? (buttonStyle=CreateButtonTemplate());
             b.Click += delegate { action(); };
             b.RenderTransformOrigin=new Point(.5,.5);
@@ -357,26 +361,35 @@ namespace MultiToolRelayWidget
             };
             return b;
         }
-        private ControlTemplate buttonStyle,cardStyle;
-        private ControlTemplate CreateButtonTemplate(int radius=8)
+        private ControlTemplate buttonStyle,rowStyle,cardStyle;
+        private Button ListButton(string caption,Action action,Brush color,string tip=null)
         {
+            var b=ActionButton(caption,action,color,tip);
+            b.Template=rowStyle ?? (rowStyle=CreateButtonTemplate(8,false));
+            return b;
+        }
+        private ControlTemplate CreateButtonTemplate(int radius=9,bool outline=true)
+        {
+            // Keep the selected/semantic background beneath the hover tint. The
+            // reserved 1 DIP never moves content; list surfaces never draw a stroke.
+            var face=new FrameworkElementFactory(typeof(Border),"buttonFace");
+            face.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
+            face.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
             var frame = new FrameworkElementFactory(typeof(Border));
             frame.SetValue(Border.CornerRadiusProperty,new CornerRadius(radius));
-            frame.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));
             frame.SetValue(Border.PaddingProperty,new TemplateBindingExtension(Control.PaddingProperty));
             var host = new FrameworkElementFactory(typeof(ContentPresenter));
             host.SetValue(FrameworkElement.HorizontalAlignmentProperty,new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
             host.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
             frame.Name="frame"; frame.SetValue(Border.BorderThicknessProperty,new Thickness(1)); frame.AppendChild(host);
-            var template = new ControlTemplate(typeof(Button)) { VisualTree = frame };
+            face.AppendChild(frame);
+            var template = new ControlTemplate(typeof(Button)) { VisualTree = face };
             var hover=new Trigger{Property=UIElement.IsMouseOverProperty,Value=true};
-
-            hover.Setters.Add(new Setter(Border.BorderBrushProperty,BrushFromHex("#48FFFFFF"),"frame"));
+            hover.Setters.Add(new Setter(Border.BackgroundProperty,BrushFromHex(outline?"#15FFFFFF":"#0DFFFFFF"),"frame"));
+            if(outline)hover.Setters.Add(new Setter(Border.BorderBrushProperty,BrushFromHex("#26FFFFFF"),"frame"));
             template.Triggers.Add(hover);
-
-            var focus=new Trigger{Property=UIElement.IsKeyboardFocusedProperty,Value=true};
-            focus.Setters.Add(new Setter(Border.BorderBrushProperty,Sky,"frame"));
-            template.Triggers.Add(focus);
+            // WPF's FocusVisualStyle already indicates keyboard navigation; a
+            // separate IsKeyboardFocused trigger also lingered after mouse clicks.
             var disabled=new Trigger{Property=UIElement.IsEnabledProperty,Value=false};
             disabled.Setters.Add(new Setter(UIElement.OpacityProperty,.46));
             template.Triggers.Add(disabled);
@@ -707,7 +720,7 @@ namespace MultiToolRelayWidget
             }
             return grid;
         }
-        private FrameworkElement Beacon(bool enabled,bool attention)
+        private FrameworkElement Beacon(bool enabled,bool attention,bool animate=true)
         {
             var view=new Canvas{Width=30,Height=30,VerticalAlignment=VerticalAlignment.Center};
             var graphite=BrushFromHex("#777F89");
@@ -727,7 +740,7 @@ namespace MultiToolRelayWidget
             }
             face.Children.Add(eyes);Canvas.SetLeft(eyes,(face.Width-eyes.Width)/2);Canvas.SetTop(eyes,(face.Height-eyes.Height)/2);
             view.Children.Add(face);Canvas.SetTop(face,2);Canvas.SetLeft(face,2);
-            if(enabled && Motion) {
+            if(enabled && animate && Motion) {
                 var motion=new TransformGroup();
                 var blink=new ScaleTransform();var gaze=new TranslateTransform();
                 motion.Children.Add(blink);motion.Children.Add(gaze);eyes.RenderTransform=motion;
@@ -928,7 +941,7 @@ namespace MultiToolRelayWidget
             if(!IsHome)return;
             // Opening a search is not a new window. Retain the header, viewport,
             // status and scroll template, and keep the editor at the pinned edge.
-            if(quotaTip!=null)quotaTip.IsOpen=false;
+            DismissQuota();
             shell.StartPage(PageStart(),opensUp);
             searching=!searching;filter="";savedOffset=0;
             if(searching){
@@ -967,7 +980,7 @@ namespace MultiToolRelayWidget
         private Button TabButton(int index)
         {
             var b=ActionButton("",delegate{
-                if(quotaTip!=null)quotaTip.IsOpen=false;
+                DismissQuota();
                 savedOffset=0;
                 if(page!=index){
                     shell.StartPage(PageStart(),opensUp);
@@ -1020,10 +1033,15 @@ namespace MultiToolRelayWidget
                 var titleText=Label(AtDetail?T("К сессиям","Sessions"):title,15,Ink,true);
                 var previous=ActionButton("",GoBack,Ink,T("К сессиям","Sessions"));
                 previous.Padding=new Thickness(4,0,8,0);
-                previous.Content=Prefix(Glyph("back",Soft,17),AtDetail?(FrameworkElement)Prefix(Logo(title,21),titleText,8):titleText,8);
+                previous.Content=Prefix(Glyph("back",Soft,17),titleText,8);
+                AutomationProperties.SetAutomationId(previous,"relay-session-back");
                 previous.HorizontalAlignment=HorizontalAlignment.Left;
                 heading=previous;
-                if(AtDetail && (GetStr(focused,"state","")!="ask" || GetDict(focused,"request")!=null))controls.Children.Add(LinkButton(focused,Layer,Ink));
+                if(AtDetail && (GetStr(focused,"state","")!="ask" || GetDict(focused,"request")!=null)){
+                    var launch=LinkButton(focused,Layer,Ink,true);
+                    if(!openToRight)launch.Margin=new Thickness(0,0,8,0);
+                    controls.Children.Add(launch);
+                }
             }
             // The avatar is the pivot and remains fully visible in both directions.
             shell.Fading.Add(heading);shell.Fading.Add(panelScroll);
@@ -1034,11 +1052,13 @@ namespace MultiToolRelayWidget
             DockPanel.SetDock(headerRow,opensUp?Dock.Bottom:Dock.Top);
             windowLayout.Children.Add(headerRow);
         }
-        private Button LinkButton(Dictionary<string,object> item,Brush bg,Brush fg)
+        private Button LinkButton(Dictionary<string,object> item,Brush bg,Brush fg,bool withLogo=false)
         {
             var app=GetStr(item,"client","");
             var b=ActionButton("",delegate{JumpSession(item);},fg,T("Перейти в ","Switch to ")+app);
-            b.Background=bg;b.Content=Prefix(Glyph("jump",fg,14),Label(T("В ","Go to ")+app,12,fg,true),4);
+            var icon=withLogo?Logo(app,17):(FrameworkElement)Glyph("jump",fg,14);
+            if(withLogo)AutomationProperties.SetAutomationId(b,"relay-session-open");
+            b.Background=bg;b.Content=Prefix(icon,Label(T("В ","Go to ")+app,12,fg,true),withLogo?6:4);
             b.Height=27;return b;
         }
         private double PageStart()
@@ -1071,8 +1091,8 @@ namespace MultiToolRelayWidget
                 panelScroll.Resources.Add(typeof(ScrollBar),ScrollStyle()); shell.Child=windowLayout;
             } else shell.Child=body;
             ApplyWindowBounds(WorkArea());
-            if(quotaTip!=null)quotaTip.IsOpen=false;
-            if(!IsHome){cards=null;sessionScroll=null;meterLogo=null;queueBadge=null;queueCount=null;quotaBadge=null;quotaTip=null;quotaRows=null;}
+            DismissQuota();
+            if(!IsHome){cards=null;sessionScroll=null;meterLogo=null;queueBadge=null;queueCount=null;quotaBadge=null;quotaRows=null;quotaOptions=null;quotaHint=null;}
             if(_isExpanded){mini=null;miniAvatar=null;}
             headerAvatar=null;headerAvatarKey="";
             if(!AtDetail){chat=null;allowDecision=denyDecision=null;}
@@ -1221,7 +1241,7 @@ namespace MultiToolRelayWidget
             bool enabled=value>=0,attention=value==1 || value==3;
             var tint=!enabled?Dim:attention?Amber:Green;
             var title=(expanded?T("Свернуть · ","Collapse · "):T("Развернуть · ","Expand · "))+SignalText(value);
-            button.ToolTip=title+"\n"+T("Потяни, чтобы передвинуть виджет","Drag to move the widget");
+            AutomationProperties.SetHelpText(button,T("Потяни, чтобы передвинуть виджет","Drag to move the widget"));
             System.Windows.Automation.AutomationProperties.SetName(button,title);
             var look=companion+"|"+enabled+"|"+attention+"|"+Motion;
             if(avatarLook!=look || sharedAvatar==null){
@@ -1318,7 +1338,7 @@ namespace MultiToolRelayWidget
                 foreach(var client in CompactClients){
                     int level;if(!signals.TryGetValue(client,out level))continue;
                     var badge=new Grid {Width=29,Height=29,Margin=new Thickness(0,0,2,0),VerticalAlignment=VerticalAlignment.Center,
-                        Tag="source/"+client,ToolTip=client+" · "+SignalText(level)};
+                        Tag="source/"+client};
                     System.Windows.Automation.AutomationProperties.SetName(badge,client+" · "+SignalText(level));
                     var image=Logo(client,22);image.HorizontalAlignment=HorizontalAlignment.Center;badge.Children.Add(image);
                     var mark=new Ellipse{Width=9,Height=9,Stroke=Black,StrokeThickness=1.4,Fill=SignalColor(level),
@@ -1425,13 +1445,17 @@ namespace MultiToolRelayWidget
         }
         private string footKey="";
         private Button quotaBadge;
-        private ToolTip quotaTip;
+        private Popup quotaPopup;
         private StackPanel quotaRows;
         private string quotaKey="";
         private Dictionary<string,object> windowQuotas;
         private bool quotaReading;
         private long nextQuotaRead;
-        private static readonly string PrimaryQuota="deepseek-v4.1-flash";
+        private const string Quota41="deepseek-v4.1-flash",Quota4="deepseek-v4-flash";
+        private string primaryQuota=Quota41;
+        private StateButton[] quotaOptions;
+        private TextBlock quotaHint;
+        private int quotaCursor=-1;
         private FrameworkElement MultiToolFooterLogo()
         {
             if(multiToolFooterMark==null)return Logo("multitool",25);
@@ -1457,14 +1481,8 @@ namespace MultiToolRelayWidget
             object raw;
             return row!=null && row.TryGetValue("remaining_pct",out raw)?QuotaValue(raw):null;
         }
-        private static string QuotaModel(string id)
-        {
-            switch(id){
-             case "deepseek-v4.1-flash":return "DeepSeek V4.1 Flash";
-             case "deepseek-v4-flash":return "DeepSeek V4 Flash";
-             default:return id;
-            }
-        }
+        private static string QuotaLabel(string id){return id==Quota4?"V4":"V4.1";}
+        private static string QuotaModel(string id){return "DeepSeek "+QuotaLabel(id)+" Flash";}
         private Brush QuotaColor(double? pct)
         {
             return !pct.HasValue?Dim:pct.Value<=10?Rose:pct.Value<=25?Amber:Mint;
@@ -1492,25 +1510,78 @@ namespace MultiToolRelayWidget
                 StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round});
             return canvas;
         }
+        // Explicit details only. A capturing popup would close on mouse-down
+        // over the anchor and immediately re-open on the button's mouse-up.
+        private bool DismissQuota(DependencyObject except=null)
+        {
+            if(quotaPopup==null)return false;
+            for(var p=except;p!=null;p=ParentOf(p))
+                if(p==quotaPopup.PlacementTarget || p==quotaPopup.Child)return false;
+            var popup=quotaPopup;quotaPopup=null;quotaCursor=-1;popup.IsOpen=false;
+            return true;
+        }
+        private void ChooseQuota(string id)
+        {
+            DismissQuota();
+            if(primaryQuota!=id){
+                primaryQuota=id;
+                SavePrefs();
+            }
+            DrawQuotas(snap);
+        }
         private Button QuotaBadge()
         {
-            quotaRows=Stack(false);
-            quotaTip=new ToolTip{Content=quotaRows,Placement=PlacementMode.Top,Padding=new Thickness(11,8,11,9),
-                Background=Paper,Foreground=Ink,BorderBrush=Edge,BorderThickness=new Thickness(1),StaysOpen=true};
-            var b=ActionButton("",delegate {
-                if(quotaTip!=null){quotaTip.PlacementTarget=quotaBadge;quotaTip.IsOpen=!quotaTip.IsOpen;}
-            },Soft);
-            b.ToolTip=quotaTip; b.Padding=new Thickness(5,0,4,0);
-            ToolTipService.SetInitialShowDelay(b,200);
-            ToolTipService.SetShowDuration(b,15000);
+            var title=Label(T("Остаток лимита MultiTool","MultiTool quota remaining"),13,Ink,true);
+            title.Margin=new Thickness(5,0,5,5);
+            quotaRows=Stack(false,title);
+            quotaRows.MinWidth=215;quotaRows.MaxWidth=245;
+            quotaOptions=new StateButton[2];
+            for(int i=0;i<quotaOptions.Length;i++){
+                string id=i==0?Quota41:Quota4;
+                var option=(StateButton)ActionButton("",delegate{ChooseQuota(id);},Ink,QuotaModel(id),3);
+                // Keep focus on the anchor across the popup's non-activating HWND.
+                // A mouse press must not fire LostKeyboardFocus before the click.
+                option.Focusable=false;option.IsTabStop=false;
+                option.Template=rowStyle??(rowStyle=CreateButtonTemplate(8,false));
+                option.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+                option.Padding=new Thickness(6,0,6,0);option.Height=32;
+                AutomationProperties.SetAutomationId(option,"relay-quota-"+id);
+                AutomationProperties.SetHelpText(option,T("Показывать этот лимит на панели","Show this quota on the bar"));
+                quotaOptions[i]=option;quotaRows.Children.Add(option);
+            }
+            quotaHint=Paragraph(T("Откройте «Лимиты и рефералка» в MultiTool, чтобы обновить значения.",
+                "Open Limits in MultiTool to refresh the values."),12,Soft);
+            quotaHint.Margin=new Thickness(5,5,5,0);quotaRows.Children.Add(quotaHint);
+            var card=Box(quotaRows,Paper,12,new Thickness(7,8,7,7));
+            card.BorderBrush=Edge;card.BorderThickness=new Thickness(1);
+            card.SnapsToDevicePixels=true;card.UseLayoutRounding=true;
+            var pop=new Popup{Child=card,Placement=PlacementMode.Top,VerticalOffset=-5,
+                AllowsTransparency=true,StaysOpen=true,Focusable=false};
+            var b=ActionButton("",delegate{
+                if(!DismissQuota()){DrawQuotas(snap);quotaPopup=pop;pop.IsOpen=true;}
+            },Soft,T("Лимиты MultiTool","MultiTool limits"));
+            pop.PlacementTarget=b;
+            b.LostKeyboardFocus+=delegate{if(quotaPopup==pop)DismissQuota();};
+            b.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){
+                if(e.Key==Key.Down || e.Key==Key.Up){
+                    int current=primaryQuota==Quota41?0:1;
+                    quotaCursor=pop.IsOpen?1-(quotaCursor<0?current:quotaCursor):current;
+                    DrawQuotas(snap);quotaPopup=pop;pop.IsOpen=true;e.Handled=true;
+                } else if(pop.IsOpen && (e.Key==Key.Enter || e.Key==Key.Space)){
+                    if(quotaCursor<0)DismissQuota();else ChooseQuota(quotaCursor==0?Quota41:Quota4);
+                    e.Handled=true;
+                }
+            };
+            b.Padding=new Thickness(5,0,4,0);
+            AutomationProperties.SetHelpText(b,T("Выбрать лимит DeepSeek на панели: ↑/↓, Enter","Choose the DeepSeek quota on the bar: ↑/↓, Enter"));
             quotaKey="";
             return b;
         }
         private static string NativeQuotaId(string name)
         {
             switch((name??"").Trim().ToLowerInvariant()){
-             case "deepseek flash 4.1":case "deepseek v4.1 flash":return "deepseek-v4.1-flash";
-             case "deepseek flash 4":case "deepseek v4 flash":return "deepseek-v4-flash";
+             case "deepseek flash 4.1":case "deepseek v4.1 flash":return Quota41;
+             case "deepseek flash 4":case "deepseek v4 flash":return Quota4;
              default:return "";
             }
         }
@@ -1580,42 +1651,38 @@ namespace MultiToolRelayWidget
             long.TryParse(GetStr(data,"observed_ms","0"),out ms);
             long age=NowMs-ms;
             bool expired=ms<=0 || age>4000 || age< -1000;
-            var rows=GetList(data,"items").FindAll(x=>{
-                var id=GetStr(x,"id","");
-                return id==PrimaryQuota || id=="deepseek-v4-flash";
-            });
-            // Stable order: the 4.1 ring first, the 4.0 allowance second.
-            rows.Sort((left,right)=>String.CompareOrdinal(GetStr(right,"id",""),GetStr(left,"id","")));
-            var selectedQuota=rows.Find(x=>GetStr(x,"id","")==PrimaryQuota);
-            double? pct=expired?null:Percent(selectedQuota);
-            var key=new StringBuilder(expired?"missing":"live");
-            foreach(var item in rows)
-                key.Append('|').Append(GetStr(item,"id","")).Append(':').Append(QuotaText(Percent(item)));
-            if(quotaKey==key.ToString())return;
-            quotaKey=key.ToString();
-            var text=Label("4.1  "+QuotaText(pct),12,QuotaColor(pct),true);text.Margin=new Thickness(0,0,4,0);
-            var whale=Logo(PrimaryQuota,16);
-            whale.Margin=new Thickness(0,0,4,0);
+            // Pin by model ID, not by native order. A stale/missing selected
+            // meter stays unknown even if the other model still has a value.
+            var rows=GetList(data,"items");
+            double? v41=expired?null:Percent(rows.Find(x=>GetStr(x,"id","")==Quota41));
+            double? v4=expired?null:Percent(rows.Find(x=>GetStr(x,"id","")==Quota4));
+            string key=primaryQuota+"|"+quotaCursor+"|"+v41+"|"+v4;
+            if(quotaKey==key)return;
+            quotaKey=key;
+            double? pct=primaryQuota==Quota4?v4:v41;
+            var text=Label(QuotaLabel(primaryQuota)+"  "+QuotaText(pct),12,QuotaColor(pct),true);
+            text.Margin=new Thickness(0,0,4,0);
+            var whale=Logo(primaryQuota,16);whale.Margin=new Thickness(0,0,4,0);
             quotaBadge.Content=Stack(true,whale,text,QuotaRing(pct,23));
-            AutomationProperties.SetName(quotaBadge,"DeepSeek V4.1 Flash · "+QuotaText(pct)+" · "+T("Лимиты MultiTool","MultiTool limits"));
-            quotaRows.Children.Clear();
-            var title=Label(T("Остаток лимита MultiTool","MultiTool quota remaining"),13,Ink,true);
-            title.Margin=new Thickness(0,0,0,5);quotaRows.Children.Add(title);
-            if(expired || rows.Count==0){
-                quotaRows.Children.Add(Paragraph(T("Откройте «Лимиты и рефералка» в MultiTool, чтобы обновить значения.",
-                    "Open Limits in MultiTool to refresh the values."),12,Soft));quotaRows.MaxWidth=245;
-                return;
-            }
-            foreach(var item in rows){
-                var n=GetStr(item,"id","");if(n=="")continue;
-                var value=Percent(item);
-                var nameText=Label(QuotaModel(n),12,n==PrimaryQuota?Ink:Soft,n==PrimaryQuota);
-                nameText.Margin=new Thickness(0,0,13,0);
+            AutomationProperties.SetName(quotaBadge,QuotaModel(primaryQuota)+" · "+QuotaText(pct)+" · "+T("Лимиты MultiTool","MultiTool limits"));
+            // Refresh content in place: keep both hit targets stable during a
+            // native polling tick between mouse-down and mouse-up.
+            for(int i=0;i<quotaOptions.Length;i++){
+                var option=quotaOptions[i];
+                string id=i==0?Quota41:Quota4;
+                double? value=i==0?v41:v4;
+                bool active=id==primaryQuota;
+                option.UpdateActive(active);
+                option.Background=(quotaCursor<0?active:i==quotaCursor)?Layer:Clear;
+                var tick=Glyph("ok",Mint,16);tick.Margin=new Thickness(7,0,0,0);tick.Visibility=Visible(active);
+                var name=Stack(true,Label(QuotaLabel(id),13,active?Ink:Soft,active),tick);
                 var percent=Label(QuotaText(value),12,QuotaColor(value),true);
                 percent.Margin=new Thickness(0,0,5,0);
-                quotaRows.Children.Add(Line(Prefix(Logo(n,16),nameText,6),Stack(true,percent,QuotaRing(value,17)),24));
+                option.Content=Line(Prefix(Logo(id,16),name,7),Stack(true,percent,QuotaRing(value,17)),28);
+                AutomationProperties.SetName(option,QuotaModel(id)+" · "+QuotaText(value));
+                AutomationProperties.SetItemStatus(option,active?T("На панели","On bar"):"");
             }
-            quotaRows.MinWidth=215;quotaRows.MaxWidth=245;
+            quotaHint.Visibility=Visible(!v41.HasValue && !v4.HasValue);
         }
         private void Footer(string state,Brush tint,string name,string timer,int queued)
         {
@@ -1635,7 +1702,7 @@ namespace MultiToolRelayWidget
             queueCount.Text=unknown?"—":queued.ToString(CultureInfo.InvariantCulture);
             queueCount.Foreground=!unknown && queued>0?Amber:Dim;
             string hint=unknown?T("Очередь недоступна","Queue unavailable"):T("В очереди: ","Queued: ")+queueCount.Text;
-            queueBadge.ToolTip=hint;
+            AutomationProperties.SetHelpText(queueBadge,hint);
             AutomationProperties.SetName(queueCount,hint);
         }
 
@@ -1679,7 +1746,7 @@ namespace MultiToolRelayWidget
         private Grid Clickable(Dictionary<string,object> item,FrameworkElement content,Brush color,string label)
         {
             var button=ActionButton("",delegate{Inspect(item);},Ink,label+" "+TitleOf(item));
-            button.Template=cardStyle ?? (cardStyle=CreateButtonTemplate(16));
+            button.Template=cardStyle ?? (cardStyle=CreateButtonTemplate(16,false));
             button.Height=double.NaN;button.Padding=new Thickness(0);button.Tag=Identity(item);
             button.VerticalAlignment=VerticalAlignment.Stretch;
             var card=Box(content,color,16,new Thickness(14,11,14,11));
@@ -1843,14 +1910,14 @@ namespace MultiToolRelayWidget
                 preview.Margin=new Thickness(0,2,0,0);
                 bodyText.Children.Add(preview);
             }
-            var inspect=ActionButton("",delegate{Inspect(item);},primary,state+" · "+TitleOf(item));
+            var inspect=ListButton("",delegate{Inspect(item);},primary,state+" · "+TitleOf(item));
             inspect.FontSize=13;inspect.Height=Double.NaN;inspect.Padding=new Thickness(0,2,0,2);
             inspect.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             inspect.Content=bodyText;
 
             string project=Project(item),model=GetStr(item,"model","")==""?"":ModelName(item);
             var meta=Label(project+(model==""?"":" · "+model),11,secondary);
-            meta.ToolTip=meta.Text;
+            AutomationProperties.SetHelpText(meta,meta.Text);
             var open=ControlOn("jump",T("Открыть в ","Open in ")+source,primary,delegate{JumpSession(item);});
             var mark=ActionButton("",delegate{ReadOne(item);SavePrefs();DrawCards(true);},primary,T("Отметить прочитанным","Mark as read"));
             mark.Content=Prefix(Glyph("ok",primary,13),Label(T("Прочитано","Mark read"),11,primary,true),4);
@@ -1874,7 +1941,7 @@ namespace MultiToolRelayWidget
             if(page==1 && IsResult(item) && Unread(item) && !hidden.Contains(Identity(item)))return ResultNotice(item);
             string source=GetStr(item,"client",""),state=GetStr(item,"state","");
             bool restore=hidden.Contains(Identity(item));
-            var row=ActionButton(TitleOf(item),delegate{Inspect(item);},Ink);
+            var row=ListButton(TitleOf(item),delegate{Inspect(item);},Ink);
             row.Padding=new Thickness(8,0,6,0);row.Height=46;row.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             var title=Label(TitleOf(item),13,Ink,true);
             var secondary=Label(Project(item),12,Dim);
@@ -2048,7 +2115,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.7";
+        private const string WidgetVersion="0.1.0-beta.8";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
@@ -2313,8 +2380,8 @@ namespace MultiToolRelayWidget
                 newer && updateResult!=1?T("Доступна версия","Update available"):
                 T("Установлено","Installed");
             updateInfo.Visibility=Visible(link);
-            updateInfo.ToolTip=updateResult==3?T("Закройте MultiTool, OpenCode и T3. Повтор каждые 5 минут.",
-                "Close MultiTool, OpenCode and T3. Retrying every 5 minutes."):null;
+            AutomationProperties.SetHelpText(updateInfo,updateResult==3?T("Закройте MultiTool, OpenCode и T3. Повтор каждые 5 минут.",
+                "Close MultiTool, OpenCode and T3. Retrying every 5 minutes."):"");
             if(!link && !checkingUpdate && updateResult<0 && !notifyUpdates && !(autoUpdate && supportsUpdates))
                 updateStatus.Text=T("Только ручная проверка","Manual checks only");
         }
@@ -2337,19 +2404,19 @@ namespace MultiToolRelayWidget
             var toggle=Switch(install?autoUpdate && supportsUpdates:notifyUpdates,delegate{ToggleUpdates(install);},
                 install?T("Автоустановка Relay","Relay auto-install"):T("Уведомлять об обновлениях","Notify about updates"));
             AutomationProperties.SetAutomationId(toggle,install?"relay-auto-update":"relay-update-notify");
-            AutomationProperties.SetHelpText(toggle,help);toggle.ToolTip=null;
+            AutomationProperties.SetHelpText(toggle,help);
             toggle.IsEnabled=LiveUpdates && (!install || supportsUpdates);
             var row=Line(Label(caption,narrowDisplay?11.5:13,install && !supportsUpdates?Dim:Ink),toggle,32);
             row.Margin=narrowDisplay?new Thickness(0):install?new Thickness(9,0,0,0):new Thickness(0,0,9,0);
-            row.ToolTip=new TextBlock{Text=help,MaxWidth=310,TextWrapping=TextWrapping.Wrap};
+            AutomationProperties.SetHelpText(row,help);
             return row;
         }
         private Border UpdateSettings()
         {
             var heading=Label(T("Обновления","Updates"),13,Ink,true);
             var version=Label(installedTag.Substring(1),12,Dim);
-            version.ToolTip=installedTag=="v"+WidgetVersion?T("Установленная версия Relay","Installed Relay version"):
-                "Setup: "+installedTag+"\n"+T("Виджет: ","Widget: ")+WidgetVersion;
+            AutomationProperties.SetHelpText(version,installedTag=="v"+WidgetVersion?T("Установленная версия Relay","Installed Relay version"):
+                "Setup: "+installedTag+"\n"+T("Виджет: ","Widget: ")+WidgetVersion);
             checkRelease=ActionButton(T("Проверить","Check"),delegate{CheckUpdates(true);},Mint);
             checkRelease.Background=Layer;checkRelease.Height=26;
             AutomationProperties.SetAutomationId(checkRelease,"relay-check-release");
@@ -2395,7 +2462,7 @@ namespace MultiToolRelayWidget
         }
         private Button SettingsCommand(string id,string icon,string title,string hint,Action action,bool key=true)
         {
-            var b=ActionButton(title,action,Ink);
+            var b=ListButton(title,action,Ink);
             b.Height=32;b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.Padding=new Thickness(1,0,3,0);
             var text=Label(hint,key?11:12,Dim);
             FrameworkElement extra=key?(FrameworkElement)Box(text,Layer,6,new Thickness(7,2,7,2)):text;
@@ -2442,12 +2509,7 @@ namespace MultiToolRelayWidget
 
             var bridge=Stack(false);
             settingsHealth=Label("",12,Soft,true);
-            info=Paragraph("",12,Soft);
-            var summary=Stack(true,settingsHealth,Glyph("info",Soft,15));
-            settingsHealth.Margin=new Thickness(0,0,6,0);
-            summary.VerticalAlignment=VerticalAlignment.Center;
-            summary.ToolTip=new ToolTip{Content=info,Background=Paper,Foreground=Ink,BorderBrush=Edge,Padding=new Thickness(10,6,10,6)};
-            bridge.Children.Add(Line(Label(T(narrowDisplay?"Тайм-аут":"Тайм-аут без активности","Idle timeout"),13,Ink),summary,34));
+            bridge.Children.Add(Line(Label(T(narrowDisplay?"Тайм-аут":"Тайм-аут без активности","Idle timeout"),13,Ink),settingsHealth,34));
             times=new Button[4];int k=0;
             var opts=new UniformGrid{Rows=1,Columns=4};
             foreach(int n in new int[]{60,180,300,600}) {
@@ -2478,7 +2540,8 @@ namespace MultiToolRelayWidget
         [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
         private System.Drawing.Icon TrayMark()
         {
-            var logo=Logo("multitool",30);logo.Measure(new Size(30,30));logo.Arrange(new Rect(0,0,30,30));
+            // Rasterize the same green mascot with centered eyes and no WPF clock.
+            var logo=Beacon(true,false,false);logo.Measure(new Size(30,30));logo.Arrange(new Rect(0,0,30,30));
             var bitmap=new RenderTargetBitmap(60,60,192,192,PixelFormats.Pbgra32);
             bitmap.Render(logo);
             var enc=new PngBitmapEncoder(); enc.Frames.Add(BitmapFrame.Create(bitmap));
@@ -2658,7 +2721,10 @@ namespace MultiToolRelayWidget
                     var msg=Paragraph(T("Откройте "+source+", чтобы проверить действие и дать ответ.",
                         "Open "+source+" to review and answer this request."),14,Ink);
                     msg.Margin=new Thickness(0,6,0,18); body.Children.Add(msg);
-                    body.Children.Add(Primary(T("Открыть ","Go to ")+source+"  ↗",delegate{JumpSession(s);}));
+                    var openLabel=T("Открыть ","Go to ")+source+"  ↗";
+                    var openApp=Primary(openLabel,delegate{JumpSession(s);});
+                    openApp.Content=Prefix(Logo(source,17),Label(openLabel,13,Paper,true),6);
+                    AutomationProperties.SetAutomationId(openApp,"relay-session-open");body.Children.Add(openApp);
                     return;
                 }
                 var content=new StringBuilder();
@@ -2791,29 +2857,19 @@ namespace MultiToolRelayWidget
             if(h.Stats.Text!=(stats==""?"":"· "+stats))h.Stats.Text=stats==""?"":"· "+stats;
             h.Stats.Visibility=Visible(stats!="");
             h.Branch.Visibility=Visible(stats=="" && h.Branch.Text!="");
-            h.Stats.ToolTip=stats==""?null:(spent==""?"":T("Время выполнения: ","Execution time: ")+spent)+
+            AutomationProperties.SetHelpText(h.Stats,stats==""?"":(spent==""?"":T("Время выполнения: ","Execution time: ")+spent)+
                 (tokens==""?"":(spent==""?"":"\n")+T("Токенов всего: ","Total tokens: ")+TokenCount(total)+
-                 (input>=0 && output>=0?"\n"+T("Вход: ","Input: ")+TokenCount(input)+"  ·  "+T("Выход: ","Output: ")+TokenCount(output):""));
+                 (input>=0 && output>=0?"\n"+T("Вход: ","Input: ")+TokenCount(input)+"  ·  "+T("Выход: ","Output: ")+TokenCount(output):"")));
         }
         private string TokenCount(int value)
         {
             return value.ToString("N0",System.Globalization.CultureInfo.GetCultureInfo(T("ru-RU","en-US")));
         }
-        private void UpdateAnswerHeaders()
+        private void UpdateAnswerHeaders(Dictionary<Block,Dictionary<string,object>> paired)
         {
             foreach(var h in answerHeaders){
-                Block anchor;
                 Dictionary<string,object> found=null;
-                if(h.Question!="" && h.Question.Length<4096 && h.Answer!="" && h.Answer.Length<=8192 &&
-                    relayAnchors.TryGetValue(h.Question,out anchor) && anchor!=null && ReferenceEquals(anchor,h.QuestionTail)){
-                    foreach(var e in history){
-                        if(!OwnsRelayRecord(e) || GetStr(e,"kind","")!="answer" ||
-                            NormalizeRelayPrompt(GetStr(e,"prompt_full",""))!=h.Question ||
-                            NormalizeRelayPrompt(GetStr(e,"output_full",""))!=h.Answer)continue;
-                        if(found!=null){found=null;break;}
-                        found=e;
-                    }
-                }
+                if(h.QuestionTail!=null)paired.TryGetValue(h.QuestionTail,out found);
                 SetAnswerHeader(h,found);
                 // Hide only an exact, already displayed copy on a uniquely paired, completed turn.
                 // Keep both when pairing is ambiguous, content differs, or the user opened the original.
@@ -2822,7 +2878,7 @@ namespace MultiToolRelayWidget
                     bool duplicate=found!=null && !h.NativeReasoning.IsExpanded &&
                         relayFolds.TryGetValue(RelayStepKey(found),out mirror) && !mirror.Live &&
                         mirror.Prompt.Visibility==Visibility.Collapsed && chat.Document.Blocks.Contains(mirror.Block) &&
-                        mirror.Text.Text.Trim()==((TextBlock)h.NativeReasoning.Content).Text;
+                        NormalizeRelayPrompt(mirror.Text.Text)==((TextBlock)h.NativeReasoning.Content).Text;
                     h.NativeReasoning.Visibility=Visible(!duplicate);
                 }
             }
@@ -2833,9 +2889,6 @@ namespace MultiToolRelayWidget
             var b=ActionButton("",delegate{if(thoughtPopup!=null)thoughtPopup.IsOpen=!thoughtPopup.IsOpen;},Dim,name);
             b.Width=29;b.Height=29;b.Padding=new Thickness(0);b.Visibility=Visibility.Collapsed;
             b.Margin=new Thickness(8,0,0,0);
-            // This control already opens an explanation on click.
-            // Its accessible name is retained without a second hover tooltip.
-            b.ToolTip=null;
             b.Content=Glyph("info",Dim,18);
             var note=new TextBlock {Text=T("Для этого чата пока нет связанных рассуждений Relay. Запросы без привязки можно посмотреть в журнале Relay в настройках.",
                     "No Relay reasoning is linked to this chat yet. Unlinked requests are available in the Relay log in Settings."),
@@ -2845,13 +2898,13 @@ namespace MultiToolRelayWidget
                     BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(7),Padding=new Thickness(10,8,10,8),Child=note}};
             return b;
         }
-        private Paragraph ChatReasoning(string summary,AnswerHeader owner)
+        private BlockUIContainer ChatReasoning(string summary,AnswerHeader owner)
         {
-            var item=new Expander {Header=T("Рассуждения","Reasoning"), Foreground=Soft, FontSize=12, Margin=new Thickness(0,0,0,5)};
+            var item=new Expander {IsExpanded=false,Header=T("Рассуждения","Reasoning"), Foreground=Soft, FontSize=12, Margin=new Thickness(0,0,0,5)};
             item.Content=new TextBlock {Text=summary,TextWrapping=TextWrapping.Wrap,Foreground=Dim,
                 Margin=new Thickness(17,4,6,4),FontSize=13};
             if(owner!=null)owner.NativeReasoning=item;
-            return new Paragraph(new InlineUIContainer(item)){Margin=new Thickness(0)};
+            return new BlockUIContainer(item){Margin=new Thickness(0)};
         }
         // Coalesce polls while a transcript is selected or a previous read is still in flight.
         // Use the latest session after release, never an old callback or a different conversation.
@@ -2890,46 +2943,7 @@ namespace MultiToolRelayWidget
                 double offset=chat.VerticalOffset;
                 bool end=rendered=="" || offset+chat.ViewportHeight>=chat.ExtentHeight-6;
                 rendered=key;
-                if(thoughtPopup!=null)thoughtPopup.IsOpen=false;
-                thoughtPopup=null;thoughtInfo=null;
-                relayAnchors.Clear();answerHeaders.Clear();
-                chat.Document.Blocks.Clear();
-                if(msgs.Count==0)chat.Document.Blocks.Add(new Paragraph(new Run(T("Нет доступных сообщений","No messages available"))){Foreground=Soft});
-                bool hasAssistant=false,hasReasoning=false;
-                string question="";Block questionTail=null;
-                int lastReply=msgs.FindLastIndex(x=>GetStr(x,"role","")=="assistant");
-                for(int i=0;i<msgs.Count;i++){
-                    var msg=msgs[i];
-                    bool user=GetStr(msg,"role","")=="user";
-                    bool hasHeader=i==lastReply || (!user && i+1<msgs.Count && GetStr(msgs[i+1],"role","")=="user");
-                    if(hasHeader)
-                        chat.Document.Blocks.Add(ChatModelHeader(s,question,questionTail,GetStr(msg,"text",""),i==lastReply));
-                    else if(user || i==0 || GetStr(msgs[i-1],"role","")=="user")
-                        chat.Document.Blocks.Add(new Paragraph(new Run(user?T("Вы","You"):T("Ответ","Reply"))){
-                            FontSize=12,FontWeight=FontWeights.SemiBold,Foreground=user?Sky:Soft,
-                            TextAlignment=user?TextAlignment.Right:TextAlignment.Left,Margin=new Thickness(0,10,0,6)});
-                    if(!user){
-                        hasAssistant=true;
-                        string summary=GetStr(msg,"reasoning","").Trim();
-                        if(summary!=""){hasReasoning=true;chat.Document.Blocks.Add(ChatReasoning(summary,hasHeader?answerHeaders[answerHeaders.Count-1]:null));}
-                    }
-                    string text=GetStr(msg,"text","").Trim();
-                    bool code=false;
-                    foreach(var part in text.Split(new string[]{"\u0060\u0060\u0060"},StringSplitOptions.None)) {
-                        if(part.Trim()!="")chat.Document.Blocks.Add(new Paragraph(new Run(part.Trim('\n','\r'))){
-                            FontFamily=code?Mono:_win.FontFamily,FontSize=code?13:15,LineHeight=code?19:22,
-                            Background=code?Paper:user?Layer:Clear,Padding=new Thickness(code||user?10:0),
-                            Margin=new Thickness(user?42:0,0,0,8)});
-                        code=!code;
-                    }
-                    if(user){
-                        question=NormalizeRelayPrompt(GetStr(msg,"text",""));
-                        questionTail=chat.Document.Blocks.LastBlock;
-                        if(question!="")relayAnchors[question]=relayAnchors.ContainsKey(question)?null:questionTail;
-                    }
-                }
-                transcriptHasReply=hasAssistant;transcriptHasThoughts=hasReasoning;
-                UpdateRelayThoughts();
+                RenderTurns(s,msgs);
                 chat.UpdateLayout();
                 if(end)chat.ScrollToEnd();else chat.ScrollToVerticalOffset(offset);
                 if(AcknowledgeOpenedResult(s,result))Refresh();
@@ -2945,6 +2959,62 @@ namespace MultiToolRelayWidget
                 }
                 done(_json.DeserializeObject(@"{""messages"":[{""role"":""user"",""text"":""Сгладь движение камеры при рывке героя.""},{""role"":""assistant"",""text"":""Добавил плавное ускорение. Камера теперь замедляется у границы уровня и не теряет героя при резкой смене направления.\n\nПроверяю, как это выглядит при 30 и 60 кадрах в секунду.""}]}") as Dictionary<string,object>);
             } else Adapter(new Dictionary<string,object>{{"op","read"},{"client",s["client"]},{"id",s["id"]},{"relay",true}},done);
+        }
+        private void RenderTurns(Dictionary<string,object> s,List<Dictionary<string,object>> msgs)
+        {
+            if(thoughtPopup!=null)thoughtPopup.IsOpen=false;
+            thoughtPopup=null;thoughtInfo=null;
+            relayAnchors.Clear();answerHeaders.Clear();
+            chat.Document.Blocks.Clear();
+            if(msgs.Count==0)chat.Document.Blocks.Add(new Paragraph(new Run(T("Нет доступных сообщений","No messages available"))){Foreground=Soft});
+            bool hasAssistant=false,hasReasoning=false;
+            string question="";Block questionTail=null;
+            int lastReply=msgs.FindLastIndex(x=>GetStr(x,"role","")=="assistant");
+            for(int i=0;i<msgs.Count;i++){
+                var msg=msgs[i];
+                var role=GetStr(msg,"role","");
+                bool user=role=="user";
+                string text=GetStr(msg,"text","").Trim();
+                if(user){
+                    chat.Document.Blocks.Add(new Paragraph(new Run(T("Вы","You"))){
+                        FontSize=12,FontWeight=FontWeights.SemiBold,Foreground=Sky,
+                        TextAlignment=TextAlignment.Right,Margin=new Thickness(0,10,0,6)});
+                }else if(role=="assistant"){
+                    // Some harnesses emit answer chunks and a final reasoning-only
+                    // packet. Do not let it become another reply below the answer.
+                    var parts=new List<string>();var notes=new List<string>();
+                    while(true){
+                        string piece=GetStr(msgs[i],"text","").Trim();
+                        string note=NormalizeRelayPrompt(GetStr(msgs[i],"reasoning",""));
+                        if(piece!="")parts.Add(piece);
+                        if(note!="" && !notes.Contains(note))notes.Add(note);
+                        if(i+1>=msgs.Count || GetStr(msgs[i+1],"role","")!="assistant")break;
+                        i++;
+                    }
+                    hasAssistant=true;text=String.Join("\n\n",parts);
+                    var heading=ChatModelHeader(s,question,questionTail,text,i==lastReply);
+                    if(notes.Count>0){
+                        hasReasoning=true;
+                        chat.Document.Blocks.Add(ChatReasoning(String.Join("\n\n",notes),answerHeaders[answerHeaders.Count-1]));
+                    }
+                    chat.Document.Blocks.Add(heading);
+                }else continue;
+                bool code=false;
+                foreach(var part in text.Split(new string[]{"\u0060\u0060\u0060"},StringSplitOptions.None)) {
+                    if(part.Trim()!="")chat.Document.Blocks.Add(new Paragraph(new Run(part.Trim('\n','\r'))){
+                        FontFamily=code?Mono:_win.FontFamily,FontSize=code?13:15,LineHeight=code?19:22,
+                        Background=code?Paper:user?Layer:Clear,Padding=new Thickness(code||user?10:0),
+                        Margin=new Thickness(user?42:0,0,0,8)});
+                    code=!code;
+                }
+                if(user){
+                    question=NormalizeRelayPrompt(GetStr(msg,"text",""));
+                    questionTail=chat.Document.Blocks.LastBlock;
+                    if(question!="")relayAnchors[question]=relayAnchors.ContainsKey(question)?null:questionTail;
+                }
+            }
+            transcriptHasReply=hasAssistant;transcriptHasThoughts=hasReasoning;
+            UpdateRelayThoughts();
         }
         private sealed class RelayFold
         {
@@ -3024,8 +3094,8 @@ namespace MultiToolRelayWidget
             arrow.RenderTransform=new RotateTransform(live?90:0);
             fold.Caption=Label("",12,Soft,true);
             fold.Clock=Label("",11,Sky,true);
-            fold.Clock.ToolTip=T("Время выполнения запроса в MultiTool; без ожидания в очереди",
-                "Time executing in MultiTool, excluding the queue");
+            AutomationProperties.SetHelpText(fold.Clock,T("Время выполнения запроса в MultiTool; без ожидания в очереди",
+                "Time executing in MultiTool, excluding the queue"));
             fold.Clock.Visibility=Visibility.Collapsed;
             fold.Toggle=new Expander{IsExpanded=live,Foreground=Soft,FontSize=12,
                 Template=foldStyle??(foldStyle=FoldTemplate()),
@@ -3050,22 +3120,65 @@ namespace MultiToolRelayWidget
         }
         private bool OwnsRelayRecord(Dictionary<string,object> item)
         {
-            return focused!=null && GetStr(item,"origin_harness","")==GetStr(focused,"client","")
-                && chatOrigins.Contains(GetStr(item,"origin_session",""));
+            var source=GetStr(item,"origin_harness","");var origin=GetStr(item,"origin_session","");
+            return (source=="OpenCode" || source=="T3") && source==GetStr(focused,"client","")
+                && origin!="" && chatOrigins.Contains(origin);
         }
         private string RelayStepKey(Dictionary<string,object> item)
         {
             var id=GetStr(item,"job_id","");
             return id!=""?id:GetStr(item,"id","");
         }
+        private static string FullRelayAnswer(Dictionary<string,object> entry)
+        {
+            if(GetStr(entry,"kind","")!="answer" || GetStr(entry,"phase","")=="running")return "";
+            var raw=GetStr(entry,"output_full","");
+            // At the 8192-character journal boundary a middle section may be replaced by an ellipsis.
+            return raw.Length<8192?NormalizeRelayPrompt(raw):"";
+        }
         private void UpdateRelayThoughts()
         {
             if(chat==null || !AtDetail)return;
             var entries=new List<Dictionary<string,object>>();
             var positions=new Dictionary<string,int>(StringComparer.Ordinal);
+            var anchors=new Dictionary<string,Block>(StringComparer.Ordinal);
+            var paired=new Dictionary<Block,Dictionary<string,object>>();
+            // Ownership always comes from the adapter, never from text. Inside that
+            // chat, a complete answer may identify a turn if the harness decorated
+            // the prompt. It must be unique on both sides and agree with known IDs.
+            var byOutput=new Dictionary<string,AnswerHeader>(StringComparer.Ordinal);
+            var byTail=new Dictionary<Block,AnswerHeader>();
+            foreach(var h in answerHeaders){
+                if(h.QuestionTail!=null)byTail[h.QuestionTail]=h;
+                if(h.Answer!="" && h.Answer.Length<8192)
+                    byOutput[h.Answer]=byOutput.ContainsKey(h.Answer)?null:h;
+            }
+            var outputs=new HashSet<string>(StringComparer.Ordinal);
+            var repeated=new HashSet<string>(StringComparer.Ordinal);
+            foreach(var record in history){
+                if(!OwnsRelayRecord(record))continue;
+                string answerText=FullRelayAnswer(record);
+                if(answerText!="" && !outputs.Add(answerText))repeated.Add(answerText);
+            }
             Action<Dictionary<string,object>> include=delegate(Dictionary<string,object> e) {
+                if(!OwnsRelayRecord(e))return;
+                string raw=GetStr(e,"prompt_full",""), request=NormalizeRelayPrompt(raw);
+                Block anchor=null;
+                bool known=raw.Length<4096 && request!="" && relayAnchors.TryGetValue(request,out anchor);
+                var output=FullRelayAnswer(e);
+                AnswerHeader exact;
+                if(output!="" && byOutput.TryGetValue(output,out exact) && exact!=null){
+                    if(known && !ReferenceEquals(anchor,exact.QuestionTail) && request!=exact.Question)return;
+                    if(anchor==null && !repeated.Contains(output) && exact.Question!="")anchor=exact.QuestionTail;
+                }
+                if(anchor!=null && output!="" && byTail.TryGetValue(anchor,out exact) && exact.Answer==output)
+                    paired[anchor]=paired.ContainsKey(anchor)?null:e;
+                // Unresolved completed records are still in the Relay log, not
+                // appended to a different answer. Only live work gets a separate tail.
+                if(anchor==null && GetStr(e,"phase","")!="running")return;
                 string id=RelayStepKey(e);
-                if(id=="" || !OwnsRelayRecord(e) || String.IsNullOrWhiteSpace(GetStr(e,"reasoning","")))return;
+                if(id=="" || String.IsNullOrWhiteSpace(GetStr(e,"reasoning","")))return;
+                anchors[id]=anchor;
                 int position;
                 if(positions.TryGetValue(id,out position))entries[position]=e;
                 else {positions[id]=entries.Count;entries.Add(e);}
@@ -3103,10 +3216,9 @@ namespace MultiToolRelayWidget
                 string label=T("Рассуждения","Reasoning");
                 if(live)label+=connectionLost?T(" · нет связи"," · offline"):T(" · сейчас"," · live");
                 string request=NormalizeRelayPrompt(GetStr(e,"prompt_full",""));
-                Block anchor=null, after=null;
-                // Exact unique prompt only. Ambiguous and clipped prompts stay separate.
-                bool match=request!="" && request.Length<4096 && relayAnchors.TryGetValue(request,out anchor) && anchor!=null;
-                if(!match && !live && request=="")label+=T(" · без привязки"," · unlinked");
+                Block anchor=anchors[id],after=null;
+                bool match=anchor!=null;
+                if(!match)label+=T(" · без привязки"," · unlinked");
                 if(fold.Caption.Text!=label)fold.Caption.Text=label;
                 AutomationProperties.SetName(fold.Toggle,label);
                 fold.Prompt.Visibility=Visible(!match && request!="");
@@ -3141,7 +3253,7 @@ namespace MultiToolRelayWidget
                     lastUnmatched=fold.Block;
                 }
             }
-            UpdateAnswerHeaders();
+            UpdateAnswerHeaders(paired);
             UpdateReasoningClocks();
             if(appendedLive && atEnd && chat.Selection.IsEmpty){chat.UpdateLayout();chat.ScrollToEnd();}
         }
@@ -3331,7 +3443,7 @@ namespace MultiToolRelayWidget
                 string summary=GetStr(h,"title","");
                 if (summary=="" || tab==1 && GetStr(h,"kind","")=="tool") summary=GetStr(h,"detail",Output(h)).Replace(GetStr(h,"model","")+": ","");
                 var title=Label(summary.Replace("\n"," ").Replace("\r"," "),14,Ink);
-                var row=ActionButton(heading,delegate {
+                var row=ListButton(heading,delegate {
                     opened=item; section=tab==2?0:GetStr(item,"reasoning","")!=""?1:2;
                     chooseAnswer=false; readKey=""; Refresh();
                 },Ink,heading+thoughtTag+" · "+summary+" · "+ShortModel(GetStr(h,"model","")));
@@ -3489,8 +3601,9 @@ namespace MultiToolRelayWidget
                 int timeout=GetInt(config,"idle_timeout",0);
                 settingsHealth.Text="Relay  ·  "+(offline?T("Нет связи","Offline"):T("Подключён","Online"));
                 settingsHealth.Foreground=offline?Coral:Mint;
-                info.Text="Relay  "+(offline?"—":"OK")+"    /    Desktop  "+(desktop?"OK":"—")+"    /    Worker  "+GetStr(GetDict(snap,"worker"),"stage","—")
+                var diagnostics="Relay  "+(offline?"—":"OK")+"    /    Desktop  "+(desktop?"OK":"—")+"    /    Worker  "+GetStr(GetDict(snap,"worker"),"stage","—")
                     +"\n127.0.0.1:"+_port+"    ·    "+T("Тайм-аут ","Timeout ")+(timeout==0?"—":timeout+T(" с","s"));
+                AutomationProperties.SetHelpText(settingsHealth,diagnostics);
                 int i=0;
                 foreach(int seconds in new int[]{60,180,300,600}) {
                     var b=(StateButton)times[i++]; b.UpdateActive(timeout==seconds); b.Background=timeout==seconds?Layer:Clear;
@@ -3848,6 +3961,7 @@ namespace MultiToolRelayWidget
         {
             bool animate=Motion && _win.IsVisible;
             if(!expand){
+                DismissQuota();
                 if(!animate || !_isExpanded)ShowCompact();
                 else if(!folding)Transition(false);
                 return;
@@ -3916,7 +4030,13 @@ namespace MultiToolRelayWidget
                     _win.Closing+=delegate { NativeMethods.UnregisterHotKey(hwnd,1); };
                 } else Notice(T("Ctrl+Shift+M уже занято","Ctrl+Shift+M is unavailable"));
             };
-            _win.Closing+=delegate{ReleaseOpeningGuard();_closing=true;CloseUpdateTip();};
+            _win.Deactivated+=delegate{DismissQuota();};
+            _win.IsVisibleChanged+=delegate{if(!_win.IsVisible)DismissQuota();};
+            _win.PreviewMouseDown+=delegate(object sender,MouseButtonEventArgs e){
+                DismissQuota(e.ChangedButton==MouseButton.Left?e.OriginalSource as DependencyObject:null);
+            };
+            _win.PreviewMouseWheel+=delegate{DismissQuota();};
+            _win.Closing+=delegate{ReleaseOpeningGuard();_closing=true;DismissQuota();CloseUpdateTip();};
             _win.Closed+=delegate {
                 tick.Stop();
                 DisposeTray();
@@ -3925,7 +4045,7 @@ namespace MultiToolRelayWidget
             TextOptions.SetTextFormattingMode(_win,TextFormattingMode.Display);
             _win.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
                 if(e.Key==Key.Escape) {
-                    GoBack();e.Handled=true;
+                    if(!DismissQuota())GoBack();e.Handled=true;
                 } else if(Keyboard.Modifiers==ModifierKeys.Control) {
                     if(e.Key==Key.F || e.Key==Key.K) {
                         if(searching && search!=null){search.Focus();search.SelectAll();}else SearchMode();
@@ -4121,7 +4241,7 @@ namespace MultiToolRelayWidget
                 string label=T("Открыть в ","Open in ")+client;
                 if(AutomationProperties.GetName(originButton)!=label){
                     originButton.Content=Prefix(Logo(client,16),Label(label,12,Ink,true),6);
-                    originButton.ToolTip=T("Открыть исходную сессию","Open the original session");
+                    AutomationProperties.SetHelpText(originButton,T("Открыть исходную сессию","Open the original session"));
                     AutomationProperties.SetName(originButton,label);
                 }
                 originButton.Visibility=Visibility.Visible;

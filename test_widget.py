@@ -1,5 +1,6 @@
 """Offline Windows regression test. Instrument a temporary copy of the demo only."""
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,6 +53,72 @@ PROBE = r"""
                         throw new Exception("settings title crowded or off center: "+destination);
                     return previous;
                 };
+                // Exercise the real templates on detached buttons. Mirror the read-only
+                // hover condition onto a writable bool, without sending pointer events.
+                Action<ControlTemplate,bool,bool> hoverProbe=delegate(ControlTemplate template,bool outline,bool avatar){
+                    int count=0;
+                    foreach(Trigger condition in template.Triggers){
+                        if(!avatar && condition.Property==UIElement.IsKeyboardFocusedProperty)
+                            throw new Exception("mouse click would leave a focus outline");
+                        if(condition.Property==UIElement.IsMouseOverProperty){
+                            condition.Property=UIElement.AllowDropProperty;count++;
+                        }
+                    }
+                    var demoButton=new Button{Template=template,Background=Layer,Width=144,Height=32};
+                    Action arrange=delegate{
+                        demoButton.Measure(new Size(144,32));demoButton.Arrange(new Rect(0,0,144,32));demoButton.UpdateLayout();
+                    };
+                    arrange();
+                    var frame=(Border)template.FindName(avatar?"avatarSurface":"frame",demoButton);
+                    var baseFace=avatar?null:(Border)template.FindName("buttonFace",demoButton);
+                    var origin=frame.RenderSize;var resting=frame.Background;
+                    if(count!=1 || frame.BorderBrush!=null)throw new Exception("unexpected permanent outline");
+                    demoButton.AllowDrop=true;arrange();
+                    var tint=frame.Background as SolidColorBrush;
+                    var stroke=frame.BorderBrush as SolidColorBrush;
+                    if(frame.RenderSize!=origin || tint==null || tint.Color.A!=(outline || avatar?21:13) ||
+                       (outline?(stroke==null || stroke.Color.A!=38 || frame.BorderThickness.Top!=1 ||
+                         frame.CornerRadius.TopLeft<8 || frame.CornerRadius.TopLeft>10):stroke!=null) ||
+                       (!avatar && baseFace.Background!=Layer))
+                        throw new Exception("hover changed bounds, selection or surface; button="+outline+", avatar="+avatar);
+                    demoButton.AllowDrop=false;arrange();
+                    if(frame.Background!=resting || frame.BorderBrush!=null || frame.RenderSize!=origin)
+                        throw new Exception("hover failed to clear");
+                };
+                Action<StackPanel> checkArchiveChrome=delegate(StackPanel archive){
+                    var line=(DockPanel)((Border)archive.Children[0]).Child;
+                    var shortcuts=(StackPanel)line.Children[0];
+                    var entry=(Button)line.Children[1];
+                    if(entry.Template!=rowStyle || entry.FocusVisualStyle==null ||
+                       ((Button)shortcuts.Children[0]).Template!=buttonStyle || ((Button)shortcuts.Children[1]).Template!=buttonStyle)
+                        throw new Exception("history row and action icons must have distinct hover styles");
+                };
+                Action<Button> noHover=delegate(Button b){
+                    if(b.ToolTip!=null || ToolTipService.GetIsEnabled(b) || String.IsNullOrEmpty(AutomationProperties.GetName(b)))
+                        throw new Exception("unexpected hover tooltip or missing accessible label");
+                };
+                Action<UIElement> previewDown=delegate(UIElement target){
+                    target.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left){
+                        RoutedEvent=Mouse.PreviewMouseDownEvent});
+                };
+                Action<string> sessionBrand=delegate(string client){
+                    _win.UpdateLayout();
+                    var returnButton=(Button)widgetPart(headerRow,"relay-session-back");
+                    var enterApp=(Button)widgetPart(headerRow,"relay-session-open");
+                    if(!openToRight){
+                        double gap=headerAvatar.TranslatePoint(new Point(),headerRow).X-
+                            enterApp.TranslatePoint(new Point(enterApp.ActualWidth,0),headerRow).X;
+                        if(Math.Abs(gap-8)>.85)throw new Exception("mascot gap: "+client+" "+gap);
+                    }
+                    var go=(DockPanel)enterApp.Content;var leave=(DockPanel)returnButton.Content;
+                    var image=go.Children[0] as Image;
+                    var backText=leave.Children[1] as TextBlock;
+                    if(image==null || image.Source!=logos[client.ToLowerInvariant()] || image.ActualWidth<16 ||
+                       backText==null || backText.Text!=T("К сессиям","Sessions") || leave.Children.Count!=2 ||
+                       !(leave.Children[0] is Canvas) || !((TextBlock)go.Children[1]).Text.EndsWith(client) ||
+                       !AutomationProperties.GetName(enterApp).EndsWith(client))
+                        throw new Exception("source logo not on the app action: "+client);
+                };
                 timer.Interval=TimeSpan.FromMilliseconds(350);
                 timer.Tick+=delegate {
                     try {
@@ -60,6 +127,16 @@ PROBE = r"""
                         switch(++stage) {
                             case 1:
                                 if(!_demoMode || !IsHome || page!=1)throw new Exception("opening must land on session home");
+                                hoverProbe(CreateButtonTemplate(),true,false);
+                                hoverProbe(CreateButtonTemplate(8,false),false,false);
+                                hoverProbe(CreateButtonTemplate(16,false),false,false);
+                                hoverProbe(CreateAvatarTemplate(),false,true);
+                                if(headerAvatar.Template!=avatarTemplate || newsTab.Template!=buttonStyle ||
+                                   quotaBadge.Template!=buttonStyle || newsTab.FocusVisualStyle==null)
+                                    throw new Exception("avatar or button hover/focus style changed");
+                                noHover(headerAvatar);noHover(newsTab);noHover(allTab);
+                                if(String.IsNullOrEmpty(AutomationProperties.GetHelpText(headerAvatar)))
+                                    throw new Exception("mascot drag help missing");
                                 OpenRelayJournal(false);
                                 if(!streamView || section!=1 || !reader.Text.Contains("src/auth.ts"))
                                     throw new Exception("opening must show Relay reasoning first");
@@ -90,17 +167,119 @@ PROBE = r"""
                                     new Dictionary<string,object>{{"id","deepseek-v4-flash"},{"remaining_pct",100}},
                                     new Dictionary<string,object>{{"id","gigachat-4-moa"},{"remaining_pct",0}}}}};
                                 windowQuotas=limits; DrawQuotas(null);
-                                if(!AutomationProperties.GetName(quotaBadge).Contains("76%") || quotaRows.Children.Count!=3)
+                                if(primaryQuota!=Quota41 || !AutomationProperties.GetName(quotaBadge).Contains("76%") ||
+                                   quotaOptions.Length!=2 || quotaHint.Visibility!=Visibility.Collapsed)
                                     throw new Exception("quota ring or detail rows");
                                 _win.UpdateLayout();
                                 var quotaLine=quotaBadge.Content as StackPanel;
                                 var whale=quotaLine==null?null:quotaLine.Children[0] as Image;
                                 if(whale==null || whale.Source!=logos["deepseek"] || whale.ActualWidth<15 ||
                                    whale.ActualHeight<15 || quotaLine.Children.Count!=3 ||
-                                   !((TextBlock)quotaLine.Children[1]).Text.StartsWith("4.1") ||
+                                   !((TextBlock)quotaLine.Children[1]).Text.StartsWith("V4.1") ||
                                    whale.TranslatePoint(new Point(whale.ActualWidth,0),quotaLine).X+3>
                                        quotaLine.Children[1].TranslatePoint(new Point(),quotaLine).X)
                                     throw new Exception("main quota needs the packaged DeepSeek mark before 4.1");
+                                noHover(quotaBadge);
+                                if(quotaPopup!=null || String.IsNullOrEmpty(AutomationProperties.GetHelpText(quotaBadge)))
+                                    throw new Exception("quota appeared without a click or lost help");
+                                var beforeQuota=shell.RenderSize;
+                                click(quotaBadge);_win.UpdateLayout();
+                                var popup=quotaPopup;
+                                var popupCard=popup==null?null:popup.Child as Border;
+                                if(popupCard==null || !popup.IsOpen || !popup.AllowsTransparency || popup.PlacementTarget!=quotaBadge ||
+                                   popupCard.Child!=quotaRows || popupCard.CornerRadius!=new CornerRadius(12) ||
+                                   popupCard.BorderThickness.Top!=1 || popupCard.BorderBrush!=Edge || shell.RenderSize!=beforeQuota)
+                                    throw new Exception("clicked quota lost its rounded frame or resized the widget");
+                                previewDown(whale);
+                                if(!popup.IsOpen)throw new Exception("quota closes too early on repeat click");
+                                click(quotaBadge);
+                                if(popup.IsOpen || quotaPopup!=null)throw new Exception("repeat click did not toggle the popup off");
+                                click(quotaBadge);previewDown(newsTab);
+                                if(popup.IsOpen || quotaPopup!=null)throw new Exception("outside click did not dismiss quota");
+                                click(quotaBadge);
+                                var escape=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(_win),Environment.TickCount,Key.Escape){
+                                    RoutedEvent=Keyboard.PreviewKeyDownEvent};
+                                quotaBadge.RaiseEvent(escape);
+                                if(!escape.Handled || popup.IsOpen || quotaPopup!=null || !IsHome || page!=1)
+                                    throw new Exception("Escape should only close the quota");
+                                // Hit-test the real popup without desktop input. A refresh
+                                // between mouse-down and click must not detach the button.
+                                click(quotaBadge);popupCard.UpdateLayout();
+                                var v4Button=quotaOptions[1];
+                                noHover(v4Button);
+                                var rowHit=v4Button.InputHitTest(new Point(10,10)) as UIElement;
+                                if(rowHit==null || v4Button.Focusable || v4Button.IsTabStop ||
+                                   !v4Button.IsHitTestVisible || !v4Button.IsEnabled || v4Button.Template!=rowStyle)
+                                    throw new Exception("quota option cannot be clicked without losing focus");
+                                previewDown(rowHit);
+                                if(!popup.IsOpen || DismissQuota(rowHit))throw new Exception("quota mouse-down dismissed the popup");
+                                var meter4=GetList(limits,"items")[1];
+                                meter4["remaining_pct"]=99;limits["observed_ms"]=NowMs;DrawQuotas(null);
+                                if(!popup.IsOpen || v4Button!=quotaOptions[1])throw new Exception("quota refresh replaced pressed button");
+                                click(v4Button);_win.UpdateLayout();
+                                Action<string,string> pinnedQuota=delegate(string modelId,string expected){
+                                    var display=(StackPanel)quotaBadge.Content;
+                                    var label=((TextBlock)display.Children[1]).Text;
+                                    if(primaryQuota!=modelId || label!=QuotaLabel(modelId)+"  "+expected ||
+                                       AutomationProperties.GetName(quotaBadge)!=QuotaModel(modelId)+" · "+expected+" · "+T("Лимиты MultiTool","MultiTool limits") ||
+                                       ((Image)display.Children[0]).Source!=logos["deepseek"] || shell.RenderSize!=beforeQuota)
+                                        throw new Exception("wrong model, stale percentage or changed widget geometry: "+label);
+                                    for(int k=0;k<2;k++){
+                                        var choice=quotaOptions[k];
+                                        bool chosen=modelId==(k==0?Quota41:Quota4);
+                                        var peer=UIElementAutomationPeer.CreatePeerForElement(choice);
+                                        var selectedItem=peer.GetPattern(PatternInterface.SelectionItem) as ISelectionItemProvider;
+                                        if(peer.GetAutomationControlType()!=AutomationControlType.RadioButton ||
+                                           selectedItem==null || selectedItem.IsSelected!=chosen || choice.Active!=chosen ||
+                                           chosen!=(choice.Background==Layer) ||
+                                           chosen!=(!String.IsNullOrEmpty(AutomationProperties.GetItemStatus(choice))))
+                                            throw new Exception("missing selected quota state");
+                                    }
+                                };
+                                if(popup.IsOpen || quotaPopup!=null)throw new Exception("click did not close the quota menu");
+                                pinnedQuota(Quota4,"99%");
+                                meter4["remaining_pct"]=50;limits["observed_ms"]=NowMs;DrawQuotas(null);
+                                pinnedQuota(Quota4,"50%");
+                                var pinnedRing=(Canvas)((StackPanel)quotaBadge.Content).Children[2];
+                                var pinnedArc=(ArcSegment)((PathGeometry)((System.Windows.Shapes.Path)pinnedRing.Children[1]).Data).Figures[0].Segments[0];
+                                if(pinnedArc.IsLargeArc || Math.Abs(pinnedArc.Point.Y-20.5)>.01)
+                                    throw new Exception("quota ring still tracks the wrong model");
+                                meter4.Remove("remaining_pct");DrawQuotas(null);pinnedQuota(Quota4,"—");
+                                meter4["remaining_pct"]=100;DrawQuotas(null);pinnedQuota(Quota4,"100%");
+                                if(((Ellipse)((Canvas)((StackPanel)quotaBadge.Content).Children[2]).Children[0]).Stroke!=Mint)
+                                    throw new Exception("full quota is not rendered on pinned model");
+                                Action<Key> quotaKeyEvent=delegate(Key key){
+                                    var evt=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(_win),Environment.TickCount,key){
+                                        RoutedEvent=Keyboard.PreviewKeyDownEvent};
+                                    quotaBadge.RaiseEvent(evt);
+                                    if(!evt.Handled)throw new Exception("unhandled quota navigation: "+key);
+                                };
+                                click(quotaBadge);quotaKeyEvent(Key.Up);
+                                if(!popup.IsOpen || quotaCursor!=0 || primaryQuota!=Quota4)throw new Exception("arrow changed quota before confirmation");
+                                quotaKeyEvent(Key.Escape);click(quotaBadge);pinnedQuota(Quota4,"100%");
+                                quotaKeyEvent(Key.Down);quotaKeyEvent(Key.Enter);pinnedQuota(Quota41,"76%");
+                                if(popup.IsOpen)throw new Exception("keyboard choice left quota open");
+                                // Real preferences in the per-language temp folder only. Do
+                                // not call Run: no tray, polling, updater or desktop hooks.
+                                var tempPrefs=System.IO.Path.Combine(_rootDir,"test-quota-"+_lang);
+                                Func<WidgetApp> prefsInstance=delegate{
+                                    return new WidgetApp(tempPrefs,0,false,false,false,false,_lang,null);
+                                };
+                                var firstPrefs=prefsInstance();
+                                firstPrefs.notifyUpdates=false;
+                                firstPrefs.quotaBadge=firstPrefs.QuotaBadge();
+                                firstPrefs.DrawQuotas(null);
+                                click(firstPrefs.quotaOptions[1]);
+                                var nextPrefs=prefsInstance();
+                                if(nextPrefs.primaryQuota!=Quota4 || nextPrefs.notifyUpdates)
+                                    throw new Exception("pinned quota lost on restart or other preferences reset");
+                                nextPrefs.ChooseQuota(Quota41);
+                                if(prefsInstance().primaryQuota!=Quota41)throw new Exception("failed to change saved model");
+                                File.WriteAllText(System.IO.Path.Combine(tempPrefs,"widget-prefs.json"),"{\"quotaModel\":\"gigachat-4\"}");
+                                if(prefsInstance().primaryQuota!=Quota41)throw new Exception("invalid quota model accepted");
+                                click(quotaBadge);click(newsTab);
+                                if(popup.IsOpen || quotaPopup!=null)throw new Exception("tab navigation left a quota popup");
+                                limits["observed_ms"]=NowMs;
                                 Footer(T("Генерация","Generating"),Mint,"","",2);
                                 _win.UpdateLayout();
                                 if(queueTitle.Visibility!=Visibility.Collapsed || queueCount.ActualWidth<5 ||
@@ -110,13 +289,18 @@ PROBE = r"""
                                 quotaRows.Measure(new Size(quotaRows.MinWidth,Double.PositiveInfinity));
                                 quotaRows.Arrange(new Rect(quotaRows.DesiredSize));
                                 for(int rowIndex=1;rowIndex<=2;rowIndex++){
-                                    var quotaRow=(DockPanel)quotaRows.Children[rowIndex];
+                                    var option=(StateButton)quotaRows.Children[rowIndex];
+                                    var quotaRow=(DockPanel)option.Content;
                                     var quotaModel=(DockPanel)quotaRow.Children[1];
                                     var mark=quotaModel.Children[0] as Image;
-                                    var caption=(TextBlock)quotaModel.Children[1];
+                                    var nameGroup=(StackPanel)quotaModel.Children[1];
+                                    var caption=(TextBlock)nameGroup.Children[0];
+                                    if((nameGroup.Children[1].Visibility==Visibility.Visible)!=(rowIndex==1) ||
+                                       !AutomationProperties.GetName(option).StartsWith(rowIndex==1?"DeepSeek V4.1 Flash":"DeepSeek V4 Flash"))
+                                        throw new Exception("missing selected check or full accessible model name");
                                     if(mark==null || mark.Source!=logos["deepseek"] || mark.ActualWidth<15 || mark.ActualHeight<15)
                                         throw new Exception("missing or clipped DeepSeek quota icon");
-                                    if(caption.Text!=(rowIndex==1?"DeepSeek V4.1 Flash":"DeepSeek V4 Flash") ||
+                                    if(caption.Text!=(rowIndex==1?"V4.1":"V4") ||
                                        caption.TranslatePoint(new Point(caption.ActualWidth,0),quotaRow).X >
                                        quotaRow.Children[0].TranslatePoint(new Point(0,0),quotaRow).X-4)
                                         throw new Exception("incorrect quota label, order or spacing");
@@ -147,12 +331,14 @@ PROBE = r"""
                                     }
                                 } finally {Thread.CurrentThread.CurrentCulture=oldQuotaCulture;}
                                 meters[0]["remaining_pct"]=73;limits["observed_ms"]=NowMs;DrawQuotas(null);
-                                if(!AutomationProperties.GetName(quotaBadge).Contains("73%") || quotaRows.Children.Count!=3)
+                                if(!AutomationProperties.GetName(quotaBadge).Contains("73%") || quotaOptions.Length!=2 || quotaHint.Visibility!=Visibility.Collapsed)
                                     throw new Exception("live quota did not update or a timestamp row is visible");
                                 limits["observed_ms"]=NowMs-5000;DrawQuotas(null);
-                                if(AutomationProperties.GetName(quotaBadge).Contains("73%") || quotaRows.Children.Count!=2)
+                                if(AutomationProperties.GetName(quotaBadge).Contains("73%") || quotaOptions.Length!=2 || quotaHint.Visibility!=Visibility.Visible)
                                     throw new Exception("old quota shown as live");
                                 windowQuotas=null;DrawQuotas(null);
+                                click(quotaBadge);click(quotaOptions[1]);pinnedQuota(Quota4,"—");
+                                click(quotaBadge);click(quotaOptions[0]);pinnedQuota(Quota41,"—");
                                 Footer("Ready",Mint,"","",2);
                                 if(((Run)sessionState.Inlines.FirstInline).Text!="MultiTool" ||
                                    !Object.ReferenceEquals(sessionState.Inlines.FirstInline.Foreground,Brushes.White) ||
@@ -165,7 +351,8 @@ PROBE = r"""
                                    Math.Abs(arc.Point.X-11.5)>.001 || Math.Abs(arc.Point.Y-20.5)>.001 ||
                                    !Object.ReferenceEquals(((Ellipse)fullRing.Children[0]).Stroke,Mint))
                                     throw new Exception("quota ring is not proportional");
-                                if(queueCount.Text!="2" || !AutomationProperties.GetName(queueCount).EndsWith("2") || queueBadge.ToolTip==null)
+                                if(queueCount.Text!="2" || !AutomationProperties.GetName(queueCount).EndsWith("2") || queueBadge.ToolTip!=null ||
+                                   AutomationProperties.GetHelpText(queueBadge)!=AutomationProperties.GetName(queueCount))
                                     throw new Exception("queue count missing");
                                 Receive(null);
                                 if(queueCount.Text!="—")throw new Exception("offline queue incorrectly shown as zero");
@@ -212,6 +399,8 @@ PROBE = r"""
                                     throw new Exception("brief gaze rest");
                                 var id=Identity(items[1]);
                                 var run=cachedTiles[id];
+                                if(((Button)run.Children[1]).Template!=cardStyle || ((Button)run.Children[2]).Template!=buttonStyle)
+                                    throw new Exception("live card and action share a hover outline");
                                 _win.UpdateLayout();
                                 var viewport=sessionScroll.Template.FindName("PART_ScrollContentPresenter",sessionScroll) as ScrollContentPresenter;
                                 if(viewport==null)throw new Exception("missing card viewport");
@@ -243,6 +432,9 @@ PROBE = r"""
                                 if(_isExpanded && ++waits<10){stage--;return;}
                                 if(_isExpanded || miniAvatar==null || miniAvatar.Tag.ToString()!="avatar/expand" || mini.Children.Count!=3)
                                     throw new Exception("compact review target");
+                                noHover(miniAvatar);
+                                if(String.IsNullOrEmpty(AutomationProperties.GetHelpText(miniAvatar)))
+                                    throw new Exception("compact mascot lost drag help");
                                 // The following input/layout checks intentionally run synchronously.
                                 motionPreference=false;Build();
                                 items[1]["state"]="idle";ReadOne(items[2]);Refresh();
@@ -321,7 +513,7 @@ PROBE = r"""
                                     } finally {sourceHwnd.RemoveHook(recordResize);}
                                 }
                                 _customX=screen.Right-28;_customY=screen.Top+32;PositionWindow();OpenCompact();
-                                Home();Inspect(items[0]);
+                                Home();Inspect(items[0]);sessionBrand("OpenCode");
                                 if(!AtDetail || focused!=items[0] || detail==null || String.IsNullOrEmpty(AutomationProperties.GetName(detail)) || !detail.IsReadOnly || detail.Text=="")
                                     throw new Exception("permission preview");
                                 Decide("once");
@@ -331,7 +523,7 @@ PROBE = r"""
                             case 3:
                                 if(shell.Clip!=null && ++waits<15){stage--;return;}
                                 if(shell.Clip!=null)throw new Exception("reveal did not finish");
-                                Home();Inspect(items[2]);
+                                Home();Inspect(items[2]);sessionBrand("T3");
                                 if(String.IsNullOrEmpty(AutomationProperties.GetName(chat)) || !chat.IsReadOnly || chat.Document.Blocks.Count<2 || Unread(items[2]))
                                     throw new Exception("read-only transcript and mark read");
                                 // An opening can acknowledge exactly the displayed result, never a newer one.
@@ -356,18 +548,11 @@ PROBE = r"""
                                 openA["updated"]=st+6000;
                                 if(Unread(openA))throw new Exception("rename on a completed run sent a second result");
                                 openA.Remove("ended");openA["updated"]=st;
-                                bool hasThinking=false;
-                                foreach(var block in chat.Document.Blocks){
-                                    var paragraph=block as Paragraph;
-                                    if(paragraph==null)continue;
-                                    foreach(var inline in paragraph.Inlines){
-                                        var container=inline as InlineUIContainer;
-                                        var fold=container==null?null:container.Child as Expander;
-                                        if(fold!=null && fold.Content is TextBlock && ((TextBlock)fold.Content).Text==
-                                           T("Проверяю структуру ответа.","Checking the response structure."))hasThinking=true;
-                                    }
-                                }
-                                if(!hasThinking)throw new Exception("thinking is missing from chat");
+                                var nativeBlock=answerHeaders[0].QuestionTail.NextBlock as BlockUIContainer;
+                                var nativeFold=nativeBlock==null?null:nativeBlock.Child as Expander;
+                                if(nativeFold==null || nativeFold.IsExpanded || !(nativeFold.Content is TextBlock) ||
+                                   ((TextBlock)nativeFold.Content).Text!=T("Проверяю структуру ответа.","Checking the response structure."))
+                                    throw new Exception("collapsed native reasoning is not between question and reply");
                                 if(thoughtInfo.Visibility!=Visibility.Collapsed)throw new Exception("unneeded thinking hint");
                                 var isolated=BuildDemoSnapshot();
                                 var fixturePrompt=TitleOf(items[2]);
@@ -394,6 +579,7 @@ PROBE = r"""
                                     throw new Exception("Relay reasoning must be between matched request and reply without repeating it");
                                 running["prompt_full"]="A different question not yet in the transcript";Receive(isolated);
                                 if(chat.Document.Blocks.LastBlock!=first.Block || first.Prompt.Visibility!=Visibility.Visible ||
+                                   !first.Caption.Text.Contains(T("без привязки","unlinked")) ||
                                    !first.Prompt.Text.Contains("A different question"))throw new Exception("unmatched request was attached to a wrong turn");
                                 running["prompt_full"]=fixturePrompt;Receive(isolated);
                                 running["reasoning"]="Mind A update";Receive(isolated);
@@ -446,12 +632,72 @@ PROBE = r"""
                                 expand.Collapse();
                                 if(first.Toggle.IsExpanded)throw new Exception("manual collapse failed");
                                 relayAnchors["Question B"]=null;Receive(isolated);
-                                if(chat.Document.Blocks.LastBlock!=second.Block || second.Prompt.Visibility!=Visibility.Visible)
-                                    throw new Exception("ambiguous duplicate prompt must not attach to an arbitrary turn");
+                                if(chat.Document.Blocks.LastBlock!=secondReply || chat.Document.Blocks.Contains(second.Block) ||
+                                   relayFolds.ContainsKey("live_relay_B"))
+                                    throw new Exception("ambiguous completed prompt must stay in the log");
                                 isolated["history"]=new object[]{savedA,new Dictionary<string,object>(savedA),savedB};
                                 Receive(isolated);
                                 if(answerHeaders[0].Stats.Visibility!=Visibility.Collapsed)
                                     throw new Exception("ambiguous telemetry must not be attributed");
+                                // Real turn renderer, synthetic messages only: late native summaries belong
+                                // above their own answers, even across multiple chunks and another user.
+                                var packets=new List<Dictionary<string,object>>{
+                                    new Dictionary<string,object>{{"role","user"},{"text","Question Alpha"}},
+                                    new Dictionary<string,object>{{"role","assistant"},{"text","Part A"}},
+                                    new Dictionary<string,object>{{"role","assistant"},{"text","Part B"}},
+                                    new Dictionary<string,object>{{"role","assistant"},{"reasoning","Late summary"}},
+                                    new Dictionary<string,object>{{"role","assistant"},{"reasoning","Late summary"}},
+                                    new Dictionary<string,object>{{"role","user"},{"text","Question Beta"}},
+                                    new Dictionary<string,object>{{"role","assistant"},{"text","Answer Beta"}},
+                                    new Dictionary<string,object>{{"role","assistant"},{"reasoning","Beta note"}}};
+                                isolated["active_jobs"]=new object[0];isolated["history"]=new object[0];Receive(isolated);
+                                RenderTurns(openA,packets);
+                                var alpha=answerHeaders[0];var beta=answerHeaders[1];
+                                if(answerHeaders.Count!=2 || alpha.Answer!="Part A\n\nPart B" || beta.Answer!="Answer Beta" ||
+                                   ((TextBlock)alpha.NativeReasoning.Content).Text!="Late summary" ||
+                                   ((TextBlock)beta.NativeReasoning.Content).Text!="Beta note" ||
+                                   ((BlockUIContainer)alpha.QuestionTail.NextBlock).Child!=alpha.NativeReasoning ||
+                                   ((BlockUIContainer)beta.QuestionTail.NextBlock).Child!=beta.NativeReasoning ||
+                                   beta.QuestionTail.NextBlock.NextBlock.NextBlock!=chat.Document.Blocks.LastBlock ||
+                                   alpha.NativeReasoning.IsExpanded || beta.NativeReasoning.IsExpanded)
+                                    throw new Exception("late native reasoning crossed questions or followed the reply");
+                                var wrappedRecord=new Dictionary<string,object>(savedA);
+                                wrappedRecord["prompt_full"]="[additional harness context]\nQuestion Beta";
+                                wrappedRecord["output_full"]="Answer Beta";wrappedRecord["reasoning"]="Beta note";
+                                var otherSession=new Dictionary<string,object>(wrappedRecord);otherSession["origin_session"]="ses_other";
+                                var foreignClient=new Dictionary<string,object>(wrappedRecord);foreignClient["origin_harness"]="OpenCode";
+                                isolated["history"]=new object[]{wrappedRecord,otherSession,foreignClient};Receive(isolated);
+                                var recovered=relayFolds["live_relay_1"];
+                                if(relayFolds.Count!=1 || recovered.Toggle.IsExpanded || beta.QuestionTail.NextBlock!=recovered.Block ||
+                                   recovered.Prompt.Visibility!=Visibility.Collapsed || beta.NativeReasoning.Visibility!=Visibility.Collapsed ||
+                                   beta.Stats.Visibility!=Visibility.Visible || alpha.Stats.Visibility!=Visibility.Collapsed ||
+                                   !(chat.Document.Blocks.LastBlock is Paragraph))
+                                    throw new Exception("unique final output did not recover a decorated prompt safely");
+                                Action noLink=delegate{
+                                    Receive(isolated);
+                                    if(relayFolds.Count!=0 || !(chat.Document.Blocks.LastBlock is Paragraph) ||
+                                       beta.NativeReasoning.Visibility!=Visibility.Visible || beta.Stats.Visibility!=Visibility.Collapsed)
+                                        throw new Exception("unverified or ambiguous answer leaked into the conversation");
+                                };
+                                isolated["history"]=new object[]{foreignClient,otherSession};noLink();
+                                isolated["history"]=new object[]{wrappedRecord,new Dictionary<string,object>(wrappedRecord)};noLink();
+                                isolated["history"]=new object[]{wrappedRecord};
+                                wrappedRecord["prompt_full"]="Question Alpha";noLink();
+                                wrappedRecord["prompt_full"]="[context]";wrappedRecord["output_full"]="Answer";noLink();
+                                wrappedRecord["output_full"]="Answer Beta";wrappedRecord["kind"]="tool";noLink();
+                                wrappedRecord["kind"]="answer";
+                                packets.Add(new Dictionary<string,object>{{"role","user"},{"text","Question Gamma"}});
+                                packets.Add(new Dictionary<string,object>{{"role","assistant"},{"text","Answer Beta"}});
+                                RenderTurns(openA,packets);
+                                if(relayFolds.Count!=0 || answerHeaders.Count!=3)
+                                    throw new Exception("identical native answers guessed a turn");
+                                packets[8]["text"]="Question Beta";packets[9]["text"]="Distinct reply";
+                                RenderTurns(openA,packets);
+                                if(relayFolds.Count!=1 || answerHeaders[1].QuestionTail.NextBlock!=relayFolds["live_relay_1"].Block)
+                                    throw new Exception("unique reply failed to disambiguate a repeated question");
+                                packets[6]["text"]=wrappedRecord["output_full"]=new string('a',8192);
+                                RenderTurns(openA,packets);
+                                if(relayFolds.Count!=0)throw new Exception("journal clipping boundary matched as a complete answer");
                                 Receive(BuildDemoSnapshot());
                                 Inspect(items[3]);
                                 if(relayFolds.Count!=0)throw new Exception("reasoning leaked across conversations");
@@ -533,6 +779,7 @@ PROBE = r"""
                                     var notice=resultRow as Border;
                                     if(notice==null || (string)notice.Tag!="relay-result/done")continue;
                                     var inspectNotice=(Button)((StackPanel)notice.Child).Children[2];
+                                    if(inspectNotice.Template!=rowStyle)throw new Exception("preview gained a hover outline");
                                     var noticeText=(StackPanel)inspectNotice.Content;
                                     if(noticeText.Children.Count>1 && ((TextBlock)noticeText.Children[1]).Text=="Late final preview")updatedPreview=true;
                                 }
@@ -617,7 +864,7 @@ PROBE = r"""
                                 board=new Dictionary<string,object>{{"sessions",bulk}};
                                 motionPreference=true;
                                 click(allTab);stablePage();
-                                var initialArchive=archiveRows;
+                                var initialArchive=archiveRows;checkArchiveChrome(initialArchive);
                                 var framedHistory=sessionScroll.Template.FindName("SessionFrame",sessionScroll) as Border;
                                 if(framedHistory==null || framedHistory.BorderBrush==null ||
                                    framedHistory.BorderThickness.Top<=0 ||
@@ -694,7 +941,11 @@ PROBE = r"""
                                 if(checkingUpdate || ResumeView!=null || updateTip!=null || lastNotified!="")
                                     throw new Exception("simulated switch launched Setup in capture mode");
                                 updateResult=3;DrawUpdateStatus();stablePage();
-                                if(!manualRelease.IsVisible || !updateInfo.IsVisible || updateInfo.ToolTip==null)
+                                noHover(checkRelease);noHover(manualRelease);noHover(updater);noHover(settingAction("relay-journal"));
+                                if(settingsHealth.ToolTip!=null || !AutomationProperties.GetHelpText(settingsHealth).Contains("Worker"))
+                                    throw new Exception("settings diagnostics lost");
+                                if(!manualRelease.IsVisible || !updateInfo.IsVisible || updateInfo.ToolTip!=null ||
+                                   !AutomationProperties.GetHelpText(updateInfo).Contains("5"))
                                     throw new Exception("busy status or retry hint missing");
                                 var nominalSettingsHeight=shell.ActualHeight;
                                 foreach(int state in new int[]{0,1,5,6,7}){
@@ -764,7 +1015,10 @@ PROBE = r"""
                                     throw new Exception("queue inherited live stop");
                                 Cancel();
                                 if(!busy || armed!="")throw new Exception("queue accepted live cancel");
-                                click(tabLive);click(stop);click(tabHistory);click((Button)feed.Children[0]);
+                                click(tabLive);click(stop);click(tabHistory);
+                                if(((Button)feed.Children[0]).Template!=rowStyle || tabHistory.Template!=buttonStyle)
+                                    throw new Exception("relay journal row outline");
+                                click((Button)feed.Children[0]);
                                 if(stop.Visibility!=Visibility.Collapsed || stop.IsEnabled || armed!="")
                                     throw new Exception("archive inherited live stop");
                                 Cancel();
@@ -798,6 +1052,17 @@ PROBE = r"""
                                 SetupTray();
                                 var tray=_trayIcon;
                                 if(tray==null || tray.Visible)throw new Exception("visible widget should not register a tray icon");
+                                if(Beacon(true,false,false).Tag!=null)throw new Exception("tray mascot still runs a gaze/animation clock");
+                                using(var trayBitmap=tray.Icon.ToBitmap()){
+                                    foreach(int eyeX in new[]{11,19}){
+                                        var trayEye=trayBitmap.GetPixel(trayBitmap.Width*eyeX/30,trayBitmap.Height*12/30);
+                                        if(trayEye.A<200 || trayEye.G<150 || trayEye.G<=trayEye.B || trayEye.R>80)
+                                            throw new Exception("expected green eyes in tray: "+eyeX+" "+trayEye);
+                                    }
+                                    if(trayBitmap.GetPixel(0,0).A!=0 || trayBitmap.GetPixel(trayBitmap.Width/2,trayBitmap.Height*12/30).G>80 ||
+                                       trayBitmap.GetPixel(trayBitmap.Width/2,trayBitmap.Height*25/30).A<200)
+                                        throw new Exception("tray needs a transparent background, dark screen and monitor stand");
+                                }
                                 SetupTray();
                                 if(!ReferenceEquals(tray,_trayIcon))throw new Exception("tray setup registered a second icon");
                                 if(tray.ContextMenuStrip.ShowImageMargin || tray.ContextMenuStrip.ShowCheckMargin ||
@@ -895,6 +1160,7 @@ PROBE = r"""
                                 }
                                 if(stage==10){
                                     if(Math.Abs(shell.ActualWidth-328)>1)throw new Exception("narrow fixture not applied");
+                                    sessionBrand("OpenCode");
                                     testWorkArea=new Rect(0,0,1100,720);_customX=1060;expandedAnchor=null;Inspect(items[0]);
                                     break;
                                 }
@@ -1005,6 +1271,7 @@ PROBE = r"""
                                     var before=historyBorder.TranslatePoint(new Point(),shell);
                                     foreach(var candidate in archiveSet)hidden.Add(Identity(candidate));
                                     DrawCards(true);click(hiddenTab);_win.UpdateLayout();
+                                    checkArchiveChrome(archiveRows);
                                     var hiddenBorder=(Border)sessionScroll.Template.FindName("SessionFrame",sessionScroll);
                                     if(hiddenBorder.BorderThickness.Top!=1 || hiddenBorder.BorderBrush==null ||
                                        hiddenBorder.Margin.Top!=8 || hiddenBorder.Padding.Top!=7 || hiddenBorder.Padding.Bottom!=7 ||
@@ -1160,6 +1427,9 @@ def run():
     root = Path(__file__).parent
     source = (root / "widget.ps1").read_text(encoding="utf-8-sig")
     assert all(token not in source for token in ('{"op","launch"}', "void Composer(", "void StartNew(", 'Icon("layout"', "One or two columns"))
+    # Only explicit release alerts may instantiate ToolTip, never attach one to a control.
+    assert not re.search(r"\bToolTip\s*=|ToolTipService\.SetToolTip\(", source)
+    assert source.count("new ToolTip{") == 1 and "updateTip=new ToolTip{" in source
     # Simulated work areas affect the temporary demo only, never the desktop settings.
     source = source.replace("private Rect WorkArea()", "private Rect? testWorkArea; private Rect WorkArea()")
     source = source.replace("var primary=SystemParameters.WorkArea;",
