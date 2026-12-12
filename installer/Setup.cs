@@ -152,6 +152,7 @@ internal sealed class Setup {
     void Visible(string name,bool yes){Get<FrameworkElement>(name).Visibility=yes?Visibility.Visible:Visibility.Collapsed;}
     void Init(){
         using(var m=new MemoryStream(Resource("Wizard.xaml")))w=(Window)XamlReader.Load(m);
+        w.Icon=ImageData(Resource("RelayIcon.png"));
         w.MaxHeight=SystemParameters.WorkArea.Height;
         w.MaxWidth=SystemParameters.WorkArea.Width;
         Get<Image>("Hero").Source=ImageData(Resource("Hero.png"));

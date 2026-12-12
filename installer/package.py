@@ -1,7 +1,7 @@
 """Build with 64-bit Windows, Python 3.11+ and the Windows .NET Framework 4 compiler."""
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile, ZIP_DEFLATED
-import base64, struct, hashlib, json, os, re, subprocess, sys, tempfile
+import base64, hashlib, json, os, re, subprocess, sys, tempfile
 from io import BytesIO
 
 BASE=Path(__file__).resolve().parent
@@ -76,13 +76,9 @@ def main(archive,out):
         refs += [str(compiler.parent/'WPF'/ref) for ref in ('WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll')]
         flags=[str(compiler),'/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/out:'+str(tmp_exe),
                '/win32manifest:'+str(BASE/'app.manifest'),'/resource:'+str(zpath)+',Payload.zip',
-               '/resource:'+str(BASE/'Wizard.xaml')+',Wizard.xaml','/resource:'+str(REPO/'assets'/'relay-windows-hero.png')+',Hero.png']
-        # Match the existing widget tray logo. ICO can carry PNG images directly.
-        png=base64.b64decode(json.loads((REPO/'widget-icons.json').read_bytes())['multitool'],validate=True)
-        width,height=struct.unpack('>II',png[16:24])
-        ico=tmp/'relay.ico'
-        ico.write_bytes(struct.pack('<HHHBBBBHHII',0,1,1,width,height,0,0,1,32,len(png),22)+png)
-        flags.append('/win32icon:'+str(ico))
+               '/resource:'+str(BASE/'Wizard.xaml')+',Wizard.xaml','/resource:'+str(REPO/'assets'/'relay-windows-hero.png')+',Hero.png',
+               '/resource:'+str(REPO/'assets'/'relay-logo.png')+',RelayIcon.png',
+               '/win32icon:'+str(REPO/'assets'/'relay-setup.ico')]
         subprocess.run(flags+['/reference:'+v for v in refs]+[str(tmp/'BuildInfo.cs'),str(BASE/'Setup.cs')],check=True)
         os.replace(tmp_exe,exe)
         result={'exe':exe.name,'bytes':exe.stat().st_size,'sha256':digest(exe.read_bytes()),'payload':payload_sha,'files':hashes,
