@@ -26,6 +26,18 @@ PROBE = r"""
                 HwndSourceHook onNavigationSize=null;
                 int navigationResizes=0;
                 Action<Button> click=delegate(Button b){b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));};
+                Func<string,Button> settingAction=delegate(string id){
+                    var pending=new Queue<DependencyObject>();
+                    pending.Enqueue(body);
+                    while(pending.Count!=0){
+                        var v=pending.Dequeue();
+                        var action=v as Button;
+                        if(action!=null && AutomationProperties.GetAutomationId(action)==id)return action;
+                        foreach(object child in LogicalTreeHelper.GetChildren(v))
+                            if(child is DependencyObject)pending.Enqueue((DependencyObject)child);
+                    }
+                    return null;
+                };
                 timer.Interval=TimeSpan.FromMilliseconds(350);
                 timer.Tick+=delegate {
                     try {
@@ -66,6 +78,20 @@ PROBE = r"""
                                 windowQuotas=limits; DrawQuotas(null);
                                 if(!AutomationProperties.GetName(quotaBadge).Contains("76%") || quotaRows.Children.Count!=3)
                                     throw new Exception("quota ring or detail rows");
+                                _win.UpdateLayout();
+                                var quotaLine=quotaBadge.Content as StackPanel;
+                                var whale=quotaLine==null?null:quotaLine.Children[0] as Image;
+                                if(whale==null || whale.Source!=logos["deepseek"] || whale.ActualWidth<15 ||
+                                   whale.ActualHeight<15 || quotaLine.Children.Count!=3 ||
+                                   !((TextBlock)quotaLine.Children[1]).Text.StartsWith("4.1") ||
+                                   whale.TranslatePoint(new Point(whale.ActualWidth,0),quotaLine).X+3>
+                                       quotaLine.Children[1].TranslatePoint(new Point(),quotaLine).X)
+                                    throw new Exception("main quota needs the packaged DeepSeek mark before 4.1");
+                                Footer(T("Генерация","Generating"),Mint,"","",2);
+                                _win.UpdateLayout();
+                                if(queueTitle.Visibility!=Visibility.Collapsed || queueCount.ActualWidth<5 ||
+                                   queueCount.TranslatePoint(new Point(),queueBadge).X-((StackPanel)queueBadge).Children[0].TranslatePoint(new Point(16,0),queueBadge).X<3)
+                                    throw new Exception("queue text clips active status or touches its glyph");
                                 if(NativeQuotaId("GigaChat 4 MoA")!="")throw new Exception("unsupported quota model");
                                 quotaRows.Measure(new Size(quotaRows.MinWidth,Double.PositiveInfinity));
                                 quotaRows.Arrange(new Rect(quotaRows.DesiredSize));
@@ -602,7 +628,47 @@ PROBE = r"""
                                 if(archiveRows==initialArchive)throw new Exception("archive cache swallowed changed title");
                                 board=originalBoard;motionPreference=false;
                                 click(newsTab);stablePage();
-                                _showSettings=true;Build();stablePage();OpenRelayJournal(true);stablePage();
+                                _showSettings=true;Build();stablePage();
+                                for(int g=0;g<3;g++){
+                                    var group=body.Children[g] as Border;
+                                    if(group==null || group.BorderThickness.Top!=1 || group.CornerRadius.TopLeft!=12 ||
+                                       group.ActualWidth<300 || group.Margin.Top!=8)
+                                        throw new Exception("settings groups must match archive frame and spacing");
+                                }
+                                var actionsA=settingAction("relay-journal");var actionsB=settingAction("relay-hide-tray");
+                                var actionsC=settingAction("relay-close-widget");
+                                if(actionsA==null || actionsB==null || actionsC==null ||
+                                   Math.Abs(actionsA.ActualWidth-actionsB.ActualWidth)>1 ||
+                                   Math.Abs(actionsC.ActualWidth-actionsB.ActualWidth)>1 ||
+                                   Math.Abs(actionsA.ActualHeight-actionsC.ActualHeight)>1)
+                                    throw new Exception("settings actions must share one row grid");
+                                if(supportsUpdates || autoUpdate || InstalledUpdater()!=null ||
+                                    settingAction("relay-auto-update")!=null)
+                                    throw new Exception("demo must not expose or enable updates");
+                                if(CanUpdateVersion(new Version(1,0,0,0),"1.0.0.0") ||
+                                   CanUpdateVersion(new Version(0,1,0,4),"0.1.0-beta.4") ||
+                                   CanUpdateVersion(new Version(0,1,0,6),"0.1.0-beta.4") ||
+                                   !CanUpdateVersion(new Version(0,1,0,5),"0.1.0-beta.5") ||
+                                   !CanUpdateVersion(new Version(0,1,0,0),"0.1.0"))
+                                    throw new Exception("updater version gate accepted old Setup or rejected a supported one");
+                                supportsUpdates=true;autoUpdate=true;updateResult=5;Build();stablePage();
+                                var updater=settingAction("relay-auto-update");
+                                if(updater==null || !((StateButton)updater).Active || !manualRelease.IsVisible ||
+                                   manualRelease.ActualWidth<70 || updateStatus.IsVisible || String.IsNullOrEmpty(AutomationProperties.GetHelpText(updater)))
+                                    throw new Exception("manual EXE link missing or switch is not accessible");
+                                CheckUpdates();
+                                if(checkingUpdate || ResumeView!=null)
+                                    throw new Exception("simulated switch launched Setup in capture mode");
+                                updateResult=3;DrawUpdateStatus();stablePage();
+                                if(manualRelease.IsVisible || !updateStatus.IsVisible || updateStatus.ToolTip==null)
+                                    throw new Exception("busy status or retry hint missing");
+                                supportsUpdates=false;autoUpdate=false;updateResult=-1;Build();stablePage();
+                                string nativeLang=_lang;
+                                click(settingAction(nativeLang=="ru"?"relay-language-en":"relay-language-ru"));stablePage();
+                                if(_lang==nativeLang)throw new Exception("switch language did not change settings");
+                                click(settingAction("relay-language-"+nativeLang));stablePage();
+                                if(_lang!=nativeLang)throw new Exception("switch language did not restore settings");
+                                click(settingAction("relay-journal"));stablePage();
                                 if(!streamView || !reader.IsReadOnly || !journalFromSettings)throw new Exception("fallback journal inaccessible");
                                 GoBack();
                                 if(!_showSettings || streamView)throw new Exception("journal did not return to settings");
@@ -689,15 +755,7 @@ PROBE = r"""
                                 }
                                 if(!compactExit)throw new Exception("compact widget has no accessible close action");
                                 _showSettings=true;Build();
-                                Button settingsExit=null;
-                                foreach(var line in body.Children){
-                                    var row=line as Panel;if(row==null)continue;
-                                    foreach(var child in row.Children){
-                                        var action=child as Button;
-                                        if(action!=null && AutomationProperties.GetAutomationId(action)=="relay-close-widget")
-                                            settingsExit=action;
-                                    }
-                                }
+                                var settingsExit=settingAction("relay-close-widget");
                                 if(settingsExit==null || !settingsExit.IsEnabled)
                                     throw new Exception("settings has no enabled close action");
                                 _showSettings=false;
@@ -987,15 +1045,7 @@ PROBE = r"""
                                 var exitInvoked=false;
                                 _win.Closed+=delegate { exitInvoked=true; };
                                 _showSettings=true;Build();
-                                Button closingAction=null;
-                                foreach(var line in body.Children){
-                                    var row=line as Panel;if(row==null)continue;
-                                    foreach(var child in row.Children){
-                                        var action=child as Button;
-                                        if(action!=null && AutomationProperties.GetAutomationId(action)=="relay-close-widget")
-                                            closingAction=action;
-                                    }
-                                }
+                                var closingAction=settingAction("relay-close-widget");
                                 if(closingAction==null)throw new Exception("settings close action missing");
                                 click(closingAction);
                                 if(!exitInvoked)throw new Exception("close action did not close the widget");

@@ -33,3 +33,6 @@ jobs:
             python -B $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Offline updater tests (ephemeral RSA key, isolated profile)
+        shell: pwsh
+        run: python -I -B installer/test-update.py

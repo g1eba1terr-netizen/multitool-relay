@@ -1,0 +1,304 @@
+"""Offline Windows integration tests for the real Setup.Main --auto-update entry.
+Builds isolated copies of Setup with a temporary, in-memory signing key. Only
+external I/O (GitHub, application process discovery, profile paths) and injected
+crashes are substituted. No production trust key, registry value or host is used.
+"""
+from pathlib import Path
+from zipfile import ZipFile, ZIP_DEFLATED
+from contextlib import contextmanager
+import base64
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import uuid
+
+HERE = Path(__file__).resolve().parent
+ASSET = "MultiTool-Relay-Setup.exe"
+MODS = ("worker.mjs", "engine.mjs", "legacy-engine.mjs", "bridge.py",
+        "widget.ps1", "widget-icons.json", "relay_sessions.py")
+EXTRAS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "PYTHON-NOTICE.txt", "relay-windows-guide.html")
+OLD, NEW = "v0.1.0-beta.9", "v0.1.0-beta.10"
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+@contextmanager
+def ephemeral_signer(folder):
+    signer = folder / 'fixture-sign.ps1'
+    signer.write_text(r"""
+$ErrorActionPreference='Stop'
+$csp=New-Object Security.Cryptography.CspParameters 24
+$csp.Flags=[Security.Cryptography.CspProviderFlags]::CreateEphemeralKey
+$k=New-Object Security.Cryptography.RSACryptoServiceProvider 3072,$csp
+$k.PersistKeyInCsp=$false
+try{
+    [Console]::WriteLine($k.ToXmlString($false))
+    while(($s=[Console]::ReadLine()) -ne $null){
+        $raw=[Convert]::FromBase64String($s)
+        $doc=[Text.Encoding]::UTF8.GetString($raw)|ConvertFrom-Json
+        if($doc.psobject.Properties.Count -and !$doc.url){
+            $data=[ordered]@{schema=$doc.schema;product=$doc.product;tag=$doc.tag;asset=$doc.asset;size=[long]$doc.size;sha256=$doc.sha256}
+            $canonical=($data|ConvertTo-Json -Compress)+[char]10
+            if([Text.Encoding]::UTF8.GetString($raw) -cne $canonical){throw "Signer format mismatch"}
+            $raw=[Text.Encoding]::UTF8.GetBytes($canonical)
+        }
+        $sig=$k.SignData($raw,[Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256'))
+        [Console]::WriteLine([Convert]::ToBase64String($sig))
+    }
+}finally{$k.Dispose()}
+""", encoding="ascii")
+    ps = Path(os.environ['WINDIR']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    with subprocess.Popen([str(ps), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(signer)],
+                          creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            key = proc.stdout.readline().strip()
+            assert key.startswith(b"<RSAKeyValue>")
+            (folder / 'pub.xml').write_bytes(key)
+
+            def sign(data):
+                proc.stdin.write(base64.b64encode(data) + b"\n")
+                proc.stdin.flush()
+                sig = base64.b64decode(proc.stdout.readline().strip(), validate=True)
+                assert len(sig) == 384
+                return sig
+            yield sign
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+
+
+def fixture(folder, tag, dependencies=b"runtime", pin=None):
+    compiler = Path(os.environ["WINDIR"]) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    directory = folder / ('compile-' + uuid.uuid4().hex)
+    directory.mkdir()
+    source = (HERE / 'Setup.cs').read_text(encoding='utf-8-sig')
+    update = (HERE / 'Update.cs').read_text(encoding='utf-8-sig')
+    uid = uuid.uuid4().hex
+    source = source.replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)',
+                            '@"'+str(folder / "local")+'"')
+    source = re.sub(r'const string UninstallKey=.*?;', 'const string UninstallKey="RelayTest'+uid+'";', source)
+    source = re.sub(r'AssemblyInformationalVersion\(".*?"\)', 'AssemblyInformationalVersion("'+tag[1:]+'")', source)
+    update = update.replace('@"Local\\MultiToolRelay.Setup"', '@"Local\\RelaySandbox'+uid+'"')
+    update = update.replace('static bool ClientsClosed(){', r"""
+    static bool ClientsClosed(){return !File.Exists(Path.Combine(Root,"client-running"));}
+    static bool OriginalClientsClosed(){""")
+    # Compile an offline transport in the temporary test assembly only. Never
+    # expose a trust-pin or URL override in a production package.
+    update = update.replace('static byte[] Download(string url,int limit){', r"""
+    static byte[] Download(string url,int limit){
+        Require(!Cdn(new Uri("http://release-assets.githubusercontent.com/")) &&
+                !Cdn(new Uri("https://release-assets.githubusercontent.com.attacker.invalid/")) &&
+                !Cdn(new Uri("https://invalid@objects.githubusercontent.com/")) &&
+                Cdn(new Uri("https://release-assets.githubusercontent.com/file?signature=1")));
+        var file=url=="https://api.github.com/repos/"+Repository+"/releases?per_page=20"
+            ?"releases.json":Path.GetFileName(new Uri(url).AbsolutePath);
+        if(file!="releases.json"){
+            string path="https://github.com/"+Repository+"/releases/download/";
+            Require(url.StartsWith(path,StringComparison.Ordinal));
+            Require(ReleaseVersion(url.Substring(path.Length).Split('/')[0])!=null);
+        }
+        var data=Data(Path.Combine(Root,"fixture",file),limit);
+        if(file==UpdateAsset && File.Exists(Path.Combine(Root,"just-disabled")))
+            File.WriteAllText(Path.Combine(Root,"widget-prefs.json"),"{}");
+        return data;
+    }
+    static byte[] OriginalDownload(string url,int limit){""")
+    update = update.replace('File.Replace(Path.Combine(staging,name+".new"),target,Path.Combine(staging,name+".old"));',
+                            r"""
+                if(name=="widget-icons.json"){
+                    if(File.Exists(Path.Combine(Root,"disk-fault")))throw new IOException("injected write error");
+                    if(File.Exists(Path.Combine(Root,"power-cut")))Environment.Exit(89);
+                    using(var peer=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp)){
+                        bool blocked=false;
+                        try{peer.ExclusiveAddressUse=true;peer.Bind(new IPEndPoint(IPAddress.Loopback,reservedPort));}
+                        catch(SocketException){blocked=true;}
+                        Require(blocked);
+                    }
+                }
+                File.Replace(Path.Combine(staging,name+".new"),target,Path.Combine(staging,name+".old"));""")
+    update = update.replace('}catch(Exception){return 1;}',
+        '}catch(Exception error){File.WriteAllText(Path.Combine(Root,"last-error.txt"),error.ToString());return 1;}')
+    assert 'OriginalDownload' in update and 'OriginalClientsClosed' in update and 'injected write error' in update
+    assert str(folder / "local") in source and 'RelayTest' in source and 'RelaySandbox' in update
+    (directory / "Setup.cs").write_text(source, encoding="utf-8")
+    (directory / "Update.cs").write_text(update, encoding="utf-8")
+    payload = {name: ((tag if name not in MODS[:4] else "unchanged") + ":" + name).encode() for name in MODS + EXTRAS}
+    if dependencies==b"new bridge":
+        payload["bridge.py"]=dependencies
+        dependencies=b"runtime"
+    payload['python/python.exe'] = dependencies
+    payload['payload-manifest.json'] = json.dumps({k.lower(): sha(v) for k, v in payload.items()}).encode()
+    with ZipFile(directory / 'payload.zip', 'w', ZIP_DEFLATED) as z:
+        for n, data in payload.items():
+            z.writestr(n, data)
+    (directory / 'BuildInfo.cs').write_text('static class BuildInfo {public const string Digest="' +
+        sha((directory / 'payload.zip').read_bytes()) + '";}', encoding="ascii")
+    refs = ['System.dll', 'System.Core.dll', 'System.Xml.dll', 'System.Xaml.dll', 'System.Web.Extensions.dll',
+            'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll', 'Microsoft.CSharp.dll']
+    refs += [str(compiler.parent / 'WPF' / f) for f in ('WindowsBase.dll', 'PresentationCore.dll', 'PresentationFramework.dll')]
+    args = [str(compiler), '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/codepage:65001',
+            '/out:' + ASSET, '/resource:payload.zip,Payload.zip', '/resource:' + str(pin or folder/'pub.xml')+',UpdatePublic.xml',
+            '/win32manifest:' + str(HERE / 'app.manifest')]
+    subprocess.run(args + ['/reference:'+item for item in refs] + ['BuildInfo.cs', 'Setup.cs', 'Update.cs'],
+                   cwd=directory, check=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+    return (directory / ASSET).read_bytes(), payload
+
+
+def run(folder, sign):
+    root = folder / 'local/MultiToolOpenCodeBridgeGlobal'
+    wizard = root / 'Setup'
+    wizard.mkdir(parents=True)
+    remote = root / 'fixture'
+    remote.mkdir()
+    installed = wizard / ASSET
+    old_binary, old = fixture(folder, OLD)
+    new_binary, new = fixture(folder, NEW)
+    installed.write_bytes(old_binary)
+    for name, data in old.items():
+        if name in MODS:
+            (root / name).write_bytes(data)
+        elif name in EXTRAS + ('payload-manifest.json',):
+            (wizard / name).write_bytes(data)
+    (root / 'rollback-local.json').write_bytes(b'{}')
+    preferences = root / 'widget-prefs.json'
+    consent = b'{"autoUpdate":true,"lang":"ru","seen":{"id":51}}'
+    preferences.write_bytes(b'{"autoUpdate":false}')
+    (root / 'enabled').write_bytes(b'')
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    preserved = {'runtime.json': json.dumps(dict(port=port, parallel_requests=1)).encode(),
+                 'local.key': b'fixture-only', 'history.json': b'remember me', 'model-limits.json': b'{"kept":true}'}
+    for name, data in preserved.items():
+        (root / name).write_bytes(data)
+
+    def publish(tag=NEW, binary=new_binary, **fields):
+        records = [dict(tag_name=tag, prerelease='-beta.' in tag, draft=False),
+                   dict(tag_name="v10.0.0", prerelease=False, draft=True)]
+        (remote / 'releases.json').write_text(json.dumps(records), encoding='utf-8')
+        doc = dict(schema=1, product='multitool-relay', tag=tag, asset=ASSET, size=len(binary), sha256=sha(binary))
+        doc.update(fields)
+        raw = json.dumps(doc, separators=(',', ':')).encode()+b"\n"
+        (remote / 'relay-update.json').write_bytes(raw)
+        (remote / 'relay-update.json.sig').write_bytes(sign(raw))
+        (remote / ASSET).write_bytes(binary)
+        return raw
+
+    def invoke(expected, check_old=True):
+        proc = subprocess.run([str(installed), "--auto-update"], cwd=root, timeout=20,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+        error = root / 'last-error.txt'
+        assert proc.returncode == expected, (proc.returncode, expected, error.read_text('utf-8-sig') if error.exists() else '')
+        if error.exists():
+            error.unlink()
+        if check_old:
+            assert installed.read_bytes() == old_binary
+            assert all((root / n).read_bytes()==old[n] for n in MODS)
+            assert (root / 'rollback-local.json').read_bytes() == b'{}'
+        assert all((root / n).read_bytes()==v for n,v in preserved.items())
+
+    invoke(2)
+    preferences.write_bytes(consent)
+    (root / "enabled").unlink()
+    invoke(2)
+    (root / "enabled").write_bytes(b"")
+    (root / "client-running").touch()
+    invoke(3)
+    (root / "client-running").unlink()
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1", port))
+        bound.listen()
+        publish()
+        invoke(3)
+    for tag in [OLD, "v0.1.0-beta.8", "v0.0.9", "v0.1.0-beta.011", "v0.1.0-beta.10/../other"]:
+        publish(tag)
+        invoke(0)
+    print("PASS opt-in, disabled installation, clients, bridge port lease, version/downgrade gates")
+    raw = publish()
+    (remote / "relay-update.json.sig").write_bytes(os.urandom(384))
+    invoke(1)
+    (remote / "relay-update.json.sig").write_bytes(sign(raw))
+    (remote / "relay-update.json").write_bytes(raw+b" ")
+    invoke(1)
+    publish()
+    (remote / ASSET).write_bytes(new_binary[:-1])
+    invoke(1)
+    (remote / ASSET).write_bytes(new_binary[:-1]+bytes([new_binary[-1]^1]))
+    invoke(1)
+    publish(url="https://invalid.example/")
+    invoke(1)
+    publish(asset="foreign.exe")
+    invoke(1)
+    publish(size=134217729)
+    invoke(1)
+    publish("v0.1.0-beta.11", new_binary)
+    invoke(1)
+    (folder / 'other-pin.xml').write_bytes(b"other key")
+    wrong_pin, _ = fixture(folder, NEW, pin=folder / 'other-pin.xml')
+    publish(binary=wrong_pin)
+    invoke(1)
+    print("PASS altered signatures, manifest, package, size, name, unexpected fields, PE tag and pin")
+    incompatible, _ = fixture(folder, NEW, dependencies=b'new ABI')
+    publish(binary=incompatible)
+    invoke(5)
+    incompatible, _ = fixture(folder, NEW, dependencies=b"new bridge")
+    publish(binary=incompatible)
+    invoke(5)
+    publish()
+    (root / 'just-disabled').touch()
+    invoke(2)
+    (root / 'just-disabled').unlink()
+    preferences.write_bytes(consent)
+    (root / 'worker.mjs').write_text("locally modified", encoding='ascii')
+    invoke(5, False)
+    assert (root / 'worker.mjs').read_bytes()==b'locally modified'
+    (root / 'worker.mjs').write_bytes(old['worker.mjs'])
+    (root / 'disk-fault').touch()
+    invoke(1)
+    (root / 'disk-fault').unlink()
+    (root / 'power-cut').touch()
+    invoke(89, False)
+    (root / 'power-cut').unlink()
+    assert (wizard / "AutoUpdate.pending/intent.json").is_file()
+    assert (root / "widget.ps1").read_bytes()==new['widget.ps1']
+    invoke(3)
+    assert not (wizard / 'AutoUpdate.pending').exists()
+    print("PASS changed dependencies, withdrawn consent, local edits, disk failure and crash recovery")
+    invoke(4, False)
+    assert installed.read_bytes() == new_binary and preferences.read_bytes()==consent
+    assert all((root / n).read_bytes()==new[n] for n in MODS)
+    assert all((wizard / n).read_bytes()==new[n] for n in EXTRAS)
+    journal = json.loads((root / 'rollback-local.json').read_bytes())
+    for n, item in journal.items():
+        assert n in MODS and item["after"]==sha(new[n]) and base64.b64decode(item['old'])==old[n]
+        assert Path(item["path"])==root/n
+    assert 'widget.ps1' in journal
+    if (wizard / "AutoUpdate.pending").exists():
+        invoke(3,False)
+    invoke(0, False)
+    stable, _ = fixture(folder,"v0.1.0")
+    publish("v0.1.0",stable)
+    invoke(4,False)
+    assert installed.read_bytes()==stable
+    if (wizard / "AutoUpdate.pending").exists():
+        invoke(3,False)
+    publish("v0.2.0-beta.1",new_binary)
+    invoke(0, False)
+    assert installed.read_bytes()==stable and preferences.read_bytes()==consent
+    print("PASS .9 -> .10 -> stable; stable rejects later betas, preserves preferences/limits/history/key")
+
+
+if __name__=="__main__":
+    if os.name!='nt':
+        print("SKIP: requires Windows .NET Framework")
+    else:
+        with tempfile.TemporaryDirectory(prefix="Relay Update QA ") as tmp:
+            with ephemeral_signer(Path(tmp)) as sign:
+                run(Path(tmp),sign)
+

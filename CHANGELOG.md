@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.5 · 2026-12-12
+
+- Align widget Settings with the rest of the interface and show the model icon beside the main DeepSeek quota.
+- Add optional signed updates for the Windows widget and Setup. Compatible updates wait for the desktop clients and the bridge to be idle. Updates that change the bridge or dependencies use the regular installer.
+- Add release signing and publication commands.
+
 ## 0.1.0-beta.4 · 2026-12-12
 
 - Smooth widget expansion and transitions between History, Search and Settings, including when the widget is docked at the bottom of the screen.

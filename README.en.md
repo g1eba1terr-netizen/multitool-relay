@@ -96,6 +96,8 @@ Relay accepts PNG, JPEG and WebP images. It extracts text from ordinary PDFs and
 
 ## Repair, update and remove
 
+Install beta.5 or newer once with the EXE, then enable **Automatic updates** in widget Settings. Compatible signed releases install when MultiTool, OpenCode and T3 are closed. Updates to the bridge or its dependencies still need the regular installer. See the [publisher guide](docs/publishing-updates.md).
+
 **No answer?** Check sign-in and connectivity. Open the Relay log with **Ctrl + L**. The [non-live check](docs/cli.md#checks) tests registration and connection without sending a model prompt.
 
 Save your work and quit the widget, MultiTool, T3 and OpenCode, including tray icons, before changing a setup. Open **MultiTool Relay Setup** from Start to reach **Обслуживание** (Maintenance).

@@ -33,7 +33,8 @@ param(
   [ValidateSet('ru','en')][string]$Lang,
   [int]$Port = 37923,
   [string]$Root = $(Join-Path $env:LOCALAPPDATA 'MultiToolOpenCodeBridgeGlobal'),
-  [string]$CapturePath
+  [string]$CapturePath,
+  [switch]$StartInTray
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,7 @@ if ($Stop) {
 if ($PSVersionTable.PSEdition -eq 'Core' -or [System.Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
   $argsList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', $PSCommandPath, '-Port', "$Port", '-Root', $Root)
   if ($Demo) { $argsList += '-Demo' }
+  if ($StartInTray) { $argsList += '-StartInTray' }
   if ($Expanded) { $argsList += '-Expanded' }
   if ($Settings) { $argsList += '-Settings' }
   if ($Toast) { $argsList += '-Toast' }
@@ -211,6 +213,7 @@ namespace MultiToolRelayWidget
                     var d = _json.DeserializeObject(File.ReadAllText(pf, Encoding.UTF8)) as Dictionary<string, object>;
                     if (d != null)
                     {
+                        if(d.ContainsKey("autoUpdate"))autoUpdate=true.Equals(d["autoUpdate"]);
                         if (d.ContainsKey("pin")) _isPinned = true.Equals(d["pin"]);
                         if(d.ContainsKey("animations") && d["animations"] is bool)motionPreference=(bool)d["animations"];
                         companion=!d.ContainsKey("companion") || true.Equals(d["companion"]);
@@ -235,13 +238,14 @@ namespace MultiToolRelayWidget
             catch { }
         }
 
-        private void SavePrefs()
+        private bool SavePrefs()
         {
-            if (_demoMode || !string.IsNullOrEmpty(_capturePath)) return;
+            if (_demoMode || !string.IsNullOrEmpty(_capturePath)) return false;
             try
             {
                 Directory.CreateDirectory(_rootDir);
                 var d = new Dictionary<string, object>();
+                d["autoUpdate"]=autoUpdate;
                 d["pin"] = _isPinned;
                 if(motionPreference.HasValue)d["animations"]=motionPreference.Value;
                 d["companion"]=companion;
@@ -256,8 +260,9 @@ namespace MultiToolRelayWidget
                 string temp=prefs+".relay-tmp";
                 File.WriteAllText(temp,_json.Serialize(d),Encoding.UTF8);
                 if(File.Exists(prefs))File.Replace(temp,prefs,null);else File.Move(temp,prefs);
+                return true;
             }
-            catch { }
+            catch {return false;}
         }
 
         private void LoadApiKey()
@@ -279,7 +284,7 @@ namespace MultiToolRelayWidget
         private FrameBorder shell;
         private readonly Grid frameHost=new Grid();
         private StackPanel body;
-        private TextBlock status, clock, model, metrics, extra, message, info;
+        private TextBlock status, clock, model, metrics, extra, message, info, queueTitle;
         private Button stop, tabLive, tabHistory, tabQueue;
         private Button[] times;
         private StackPanel feed;
@@ -1048,7 +1053,7 @@ namespace MultiToolRelayWidget
             if(_isExpanded && !IsHome)panelScroll.Margin=new Thickness(3,1,3,0);
             shell.Width=Math.Min(_win.MaxWidth,_isExpanded?PreferredWidth:240);
             shell.CornerRadius=new CornerRadius(ShellRadius);
-            shell.Background=IsHome || !_isExpanded?Black:Surface;Glow(false);
+            shell.Background=IsHome || _showSettings || !_isExpanded?Black:Surface;Glow(false);
             if(!_isExpanded){archiveRows=null;archiveItems=null;archiveKey="";Compact();}
             else {
                 Header();
@@ -1325,8 +1330,9 @@ namespace MultiToolRelayWidget
             quotaBadge=QuotaBadge();
             queueCount=Label("",12,Dim,true);queueCount.MinWidth=10;
             var queueIcon=Glyph("queue",Dim,16);
-            var queueTitle=Label(T("Очередь","Queue"),11,Dim);
-            queueTitle.Margin=new Thickness(4,0,4,0);
+            queueTitle=Label(T("Очередь","Queue"),11,Dim);
+            queueTitle.Margin=new Thickness(4,0,0,0);
+            queueCount.Margin=new Thickness(4,0,0,0);
             queueTitle.Visibility=Visible(!narrowDisplay);
             queueBadge=Stack(true,queueIcon,queueTitle,queueCount);
             queueBadge.VerticalAlignment=VerticalAlignment.Center;
@@ -1518,7 +1524,9 @@ namespace MultiToolRelayWidget
             if(quotaKey==key.ToString())return;
             quotaKey=key.ToString();
             var text=Label("4.1  "+QuotaText(pct),12,QuotaColor(pct),true);text.Margin=new Thickness(0,0,4,0);
-            quotaBadge.Content=Stack(true,text,QuotaRing(pct,23));
+            var whale=Logo(PrimaryQuota,16);
+            whale.Margin=new Thickness(0,0,4,0);
+            quotaBadge.Content=Stack(true,whale,text,QuotaRing(pct,23));
             AutomationProperties.SetName(quotaBadge,"DeepSeek V4.1 Flash · "+QuotaText(pct)+" · "+T("Лимиты MultiTool","MultiTool limits"));
             quotaRows.Children.Clear();
             var title=Label(T("Остаток лимита MultiTool","MultiTool quota remaining"),13,Ink,true);
@@ -1550,6 +1558,8 @@ namespace MultiToolRelayWidget
                 sessionState.Inlines.Add(new Run("MultiTool"){Foreground=Brushes.White});
                 sessionState.Inlines.Add(new Run("   ·   "+state){Foreground=tint});
             }
+            // Keep the model and ring intact even with a long localized status.
+            queueTitle.Visibility=Visible(!narrowDisplay && state.Length<=6);
             DrawQuotas(snap);ReadQuotasIfDue();
             bool unknown=connectionLost || snap==null;
             queueCount.Text=unknown?"—":queued.ToString(CultureInfo.InvariantCulture);
@@ -1969,47 +1979,228 @@ namespace MultiToolRelayWidget
         }
 
 
+        // Only a local, installed copy can ask its own Setup for updates.
+        // Setup owns all network, signature, version, idle and rollback checks.
+        private volatile bool autoUpdate;
+        private bool supportsUpdates, checkingUpdate;
+        private long nextUpdate;
+        private int updateResult=-1;
+        private TextBlock updateStatus;
+        private Button manualRelease;
+        public bool StartInTray { get; set; }
+        public string ResumeView { get; private set; }
+        private static bool CanUpdateVersion(Version fileVersion,string productVersion)
+        {
+            // beta.1–3 reported 1.0.0.0 in both fields, and lack --auto-update.
+            string release=fileVersion.ToString(3);
+            if(productVersion==release)return fileVersion>=new Version(0,1,0,0);
+            return fileVersion>=new Version(0,1,0,5) && fileVersion.Revision>0 &&
+                productVersion==release+"-beta."+fileVersion.Revision.ToString(CultureInfo.InvariantCulture);
+        }
+        private string InstalledUpdater()
+        {
+            if(_demoMode || !String.IsNullOrEmpty(_capturePath))return null;
+            try {
+                var root=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MultiToolOpenCodeBridgeGlobal");
+                if(!String.Equals(root,_rootDir.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase) ||
+                   !String.Equals(root,System.IO.Path.GetDirectoryName(AdapterPath),StringComparison.OrdinalIgnoreCase))return null;
+                var setup=System.IO.Path.Combine(root,"Setup","MultiTool-Relay-Setup.exe");
+                if(!File.Exists(setup))return null;
+                foreach(var path in new[]{root,System.IO.Path.GetDirectoryName(setup),setup})
+                    if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)return null;
+                var meta=FileVersionInfo.GetVersionInfo(setup);
+                var version=new Version(meta.FileMajorPart,meta.FileMinorPart,meta.FileBuildPart,meta.FilePrivatePart);
+                return meta.ProductName=="MultiTool Relay" && meta.FileDescription=="MultiTool Relay Setup" &&
+                    CanUpdateVersion(version,meta.ProductVersion)?setup:null;
+            } catch {return null;}
+        }
+        private void CheckUpdates()
+        {
+            if(_closing || !autoUpdate || !supportsUpdates || checkingUpdate || _demoMode ||
+               !String.IsNullOrEmpty(_capturePath) || watch.ElapsedMilliseconds<nextUpdate)return;
+            checkingUpdate=true;
+            DrawUpdateStatus();
+            ThreadPool.QueueUserWorkItem(delegate {
+                int result=1;
+                try {
+                    string setup=InstalledUpdater();
+                    if(setup==null)result=5;
+                    else if(!_closing && autoUpdate) {
+                        var start=new ProcessStartInfo(setup,"--auto-update"){
+                            WorkingDirectory=System.IO.Path.GetDirectoryName(setup),
+                            UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden};
+                        using(var child=Process.Start(start)){
+                            child.WaitForExit();
+                            result=child.ExitCode;
+                        }
+                    }
+                } catch {result=1;}
+                if(_closing || _win.Dispatcher.HasShutdownStarted)return;
+                try {_win.Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{UpdateFinished(result);}));}
+                catch(InvalidOperationException){} // Dispatcher shut down during the hand-off.
+            });
+        }
+        private void UpdateFinished(int result)
+        {
+            checkingUpdate=false;
+            if(_closing || !autoUpdate || _demoMode || !String.IsNullOrEmpty(_capturePath))return;
+            nextUpdate=watch.ElapsedMilliseconds+(result==3?5L:360L)*60000L;
+            updateResult=result;
+            if(result==4) {
+                // If an uninstall or explicit exit won the race, never reopen the widget.
+                if(_stopSignal!=null && _stopSignal.WaitOne(0)){CloseWidget();return;}
+                ResumeView=!_win.IsVisible?"Tray":!_isExpanded?"Compact":_showSettings?"Settings":"Expanded";
+                CloseWidget();
+                return;
+            }
+            DrawUpdateStatus();
+        }
+        private void ToggleUpdates()
+        {
+            autoUpdate=!autoUpdate;
+            if(!SavePrefs()) {
+                autoUpdate=!autoUpdate;
+                Notice(T("Не удалось сохранить настройки","Could not save settings"));Refresh();return;
+            }
+            updateResult=-1;nextUpdate=0;
+            Build();
+            if(autoUpdate)CheckUpdates();
+        }
+        private void DrawUpdateStatus()
+        {
+            if(!_showSettings || !_isExpanded || updateStatus==null)return;
+            bool manual=autoUpdate && !checkingUpdate && updateResult==5;
+            manualRelease.Visibility=Visible(manual);
+            updateStatus.Text=!autoUpdate || manual?"":checkingUpdate?T("Проверка…","Checking…"):
+                updateResult==3?T("Ждём простоя","Waiting for idle"):
+                updateResult==0?T("Актуально","Up to date"):
+                updateResult==2?T("Приостановлено","Paused"):updateResult<0?"":T("Сбой проверки","Check failed");
+            updateStatus.Visibility=Visible(updateStatus.Text!="");
+            updateStatus.ToolTip=updateResult==3?T("Закройте MultiTool, OpenCode и T3. Повтор каждые 5 минут.",
+                "Close MultiTool, OpenCode and T3. Retrying every 5 minutes."):null;
+        }
+        private DockPanel UpdateSettings()
+        {
+            string name=T("Автообновление Relay","Relay auto-updates");
+            string help=T("Автоматически обновляются приложение, виджет и руководство.\nПри изменении ядра моста или зависимостей нужен новый EXE.",
+                          "Updates the app, widget and guide automatically.\nBridge core or dependency changes require a new EXE.");
+            var toggle=Switch(autoUpdate,ToggleUpdates,name);
+            AutomationProperties.SetAutomationId(toggle,"relay-auto-update");
+            AutomationProperties.SetHelpText(toggle,help);toggle.ToolTip=null;
+            updateStatus=Label("",12,Dim); updateStatus.Margin=new Thickness(0,0,8,0);
+            manualRelease=ActionButton(T("Нужен новый EXE","Get new EXE"),delegate {
+                if(_demoMode || !String.IsNullOrEmpty(_capturePath))return;
+                try {using(Process.Start(new ProcessStartInfo("https://github.com/g1eba1terr-netizen/multitool-relay/releases"){UseShellExecute=true})){}}
+                catch {JumpNotice("Не удалось открыть GitHub","Could not open GitHub");}
+            },Sky,T("Установить новый EXE вручную с GitHub","Install the new EXE manually from GitHub"));
+            AutomationProperties.SetAutomationId(manualRelease,"relay-manual-release");
+            DrawUpdateStatus();
+            var row=SettingsRow(name,Stack(true,updateStatus,manualRelease,toggle));
+            row.ToolTip=new TextBlock{Text=help,MaxWidth=310,TextWrapping=TextWrapping.Wrap};
+            return row;
+        }
+
+
+        private TextBlock settingsHealth;
+        private Border SettingsCard(UIElement child, string id)
+        {
+            var card=Box(child,BrushFromHex("#141518"),12,new Thickness(10,6,10,6));
+            card.BorderBrush=BrushFromHex("#303237");card.BorderThickness=new Thickness(1);
+            card.Margin=new Thickness(1,8,1,0);
+            AutomationProperties.SetAutomationId(card,id);
+            return card;
+        }
+        private DockPanel SettingsRow(string caption,FrameworkElement control)
+        {
+            return Line(Label(caption,13,Ink),control,36);
+        }
+        private Border SettingsChoices(UniformGrid grid)
+        {
+            var rail=Box(grid,Paper,9,new Thickness(2));
+            rail.VerticalAlignment=VerticalAlignment.Center;
+            return rail;
+        }
+        private Button SettingsChoice(string label,bool active,Action action)
+        {
+            var b=(StateButton)ActionButton(label,action,active?Ink:Dim,null,1);
+            b.UpdateActive(active);
+            b.Height=26;b.Padding=new Thickness(4,0,4,0);
+            b.Background=active?Layer:Clear;
+            return b;
+        }
+        private Button SettingsCommand(string id,string icon,string title,string hint,Action action,bool key=true)
+        {
+            var b=ActionButton(title,action,Ink);
+            b.Height=36;b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.Padding=new Thickness(1,0,3,0);
+            var text=Label(hint,key?11:12,Dim);
+            FrameworkElement extra=key?(FrameworkElement)Box(text,Layer,6,new Thickness(7,2,7,2)):text;
+            extra.VerticalAlignment=VerticalAlignment.Center;
+            b.Content=Line(Prefix(Glyph(icon,Dim,16),Label(title,13,Ink,true),8),extra,31);
+            AutomationProperties.SetAutomationId(b,id);
+            AutomationProperties.SetHelpText(b,hint);
+            return b;
+        }
         private void SettingsPanel()
         {
-            body.Children.Add(Line(Label(T("Поверх других окон","Always on top"),14,Ink),Switch(_isPinned,TogglePin,T("Поверх других окон","Always on top")),48));
-            body.Children.Add(Line(Label(T("Уведомлять о задачах дольше 20 с","Notify for requests over 20s"),14,Ink),
-                Switch(_notifyEnabled,delegate{_notifyEnabled=!_notifyEnabled;SavePrefs();Build();},T("Уведомления о длинных задачах","Long request notifications")),40));
-            body.Children.Add(Line(Label(T("Анимации виджета","Widget animations"),14,Ink),
-                Switch(Motion,delegate{motionPreference=!Motion;SavePrefs();Build();},T("Анимации виджета","Widget animations")),40));
-            body.Children.Add(Line(Label(T("Персонаж на панели","Show companion"),14,Ink),
-                Switch(companion,delegate{companion=!companion;SavePrefs();Build();},T("Персонаж на панели","Show companion")),40));
-            body.Children.Add(Line(Label(T("Язык интерфейса","Language"),14,Ink),ActionButton(_lang=="ru"?"Русский  /  EN":"English  /  RU",delegate{
-                _lang=_lang=="ru"?"en":"ru";SavePrefs();
-                if(_trayIcon!=null){DisposeTray();SetupTray();UpdateTrayVisibility();}Build();
-            },Ink),44));
-            var dock=Stack(true);
+            var panel=Stack(false);
+            panel.Children.Add(SettingsRow(T("Поверх других окон","Always on top"),
+                Switch(_isPinned,TogglePin,T("Поверх других окон","Always on top"))));
+            panel.Children.Add(SettingsRow(T("Уведомлять о задачах дольше 20 с","Notify for requests over 20s"),
+                Switch(_notifyEnabled,delegate{_notifyEnabled=!_notifyEnabled;SavePrefs();Build();},T("Уведомления о длинных задачах","Long request notifications"))));
+            panel.Children.Add(SettingsRow(T("Анимации виджета","Widget animations"),
+                Switch(Motion,delegate{motionPreference=!Motion;SavePrefs();Build();},T("Анимации виджета","Widget animations"))));
+            panel.Children.Add(SettingsRow(T("Персонаж на панели","Show companion"),
+                Switch(companion,delegate{companion=!companion;SavePrefs();Build();},T("Персонаж на панели","Show companion"))));
+            if(supportsUpdates)panel.Children.Add(UpdateSettings());
+            var languages=new UniformGrid{Rows=1,Columns=2,Width=narrowDisplay?100:146};
+            foreach(string value in new string[]{"ru","en"}) {
+                string lang=value;
+                var button=SettingsChoice(narrowDisplay?lang.ToUpperInvariant():lang=="ru"?"Русский":"English",lang==_lang,delegate{
+                    if(_lang==lang)return;
+                    _lang=lang;SavePrefs();
+                    if(_trayIcon!=null){DisposeTray();SetupTray();UpdateTrayVisibility();}Build();
+                });
+                AutomationProperties.SetAutomationId(button,"relay-language-"+lang);
+                languages.Children.Add(button);
+            }
+            panel.Children.Add(SettingsRow(T("Язык интерфейса","Language"),SettingsChoices(languages)));
+            var dock=new UniformGrid{Rows=1,Columns=3,Width=narrowDisplay?171:202};
             foreach(string value in new string[]{"top","top-right","right"}) {
                 string pos=value;
-                var b=ActionButton(pos=="top"?T("Сверху","Top"):pos=="right"?T("Справа","Right"):T("В углу","Corner"),delegate{
-                    _dock=pos;_hasCustomPos=false;expandedAnchor=null;SavePrefs();Build();},Soft);
-                if(!_hasCustomPos && pos==_dock){b.Background=Layer;b.Foreground=Ink;}
+                var b=SettingsChoice(pos=="top"?T("Сверху","Top"):pos=="right"?T("Справа","Right"):T("В углу","Corner"),!_hasCustomPos && pos==_dock,delegate{
+                    if(!_hasCustomPos && pos==_dock)return;
+                    _dock=pos;_hasCustomPos=false;expandedAnchor=null;SavePrefs();Build();});
                 dock.Children.Add(b);
             }
-            body.Children.Add(Line(Label(T("Положение","Position"),14,Ink),dock,43));
-            body.Children.Add(Rule());
-            body.Children.Add(Line(Label(T("Тайм-аут без активности","Idle timeout"),14,Ink,true),Label("",12,Soft),38));
-            times=new Button[4];int k=0;var opts=new WrapPanel();
+            panel.Children.Add(SettingsRow(T("Положение","Position"),SettingsChoices(dock)));
+            body.Children.Add(SettingsCard(panel,"relay-settings-panel"));
+
+            var bridge=Stack(false);
+            settingsHealth=Label("",12,Soft,true);
+            info=Paragraph("",12,Soft);
+            var summary=Stack(true,settingsHealth,Glyph("info",Soft,15));
+            settingsHealth.Margin=new Thickness(0,0,6,0);
+            summary.VerticalAlignment=VerticalAlignment.Center;
+            summary.ToolTip=new ToolTip{Content=info,Background=Paper,Foreground=Ink,BorderBrush=Edge,Padding=new Thickness(10,6,10,6)};
+            bridge.Children.Add(Line(Label(T("Тайм-аут без активности","Idle timeout"),13,Ink),summary,34));
+            times=new Button[4];int k=0;
+            var opts=new UniformGrid{Rows=1,Columns=4};
             foreach(int n in new int[]{60,180,300,600}) {
-                int sec=n;var b=ActionButton(n/60+T(" мин"," min"),delegate{Post("/config","idle_timeout",sec);},Soft);
-                b.Width=narrowDisplay?62:87;times[k++]=b;opts.Children.Add(b);
+                int sec=n;var b=SettingsChoice(n/60+T(" мин"," min"),false,delegate{Post("/config","idle_timeout",sec);});
+                times[k++]=b;opts.Children.Add(b);
             }
-            body.Children.Add(opts);
-            info=Paragraph("",12,Soft);info.Height=62;body.Children.Add(info);
-            body.Children.Add(Rule());
-            var journal=ActionButton(T("Журнал Relay","Relay log"),delegate{OpenRelayJournal(true);},Ink);
-            journal.Content=Prefix(Glyph("stream",Soft,16),Label(T("Журнал Relay","Relay log"),13,Ink,true),6);
-            body.Children.Add(Line(journal,Label("Ctrl + L",12,Soft),40));
-            body.Children.Add(Line(Label("Ctrl + Shift + M",13,Soft),ActionButton(T("Скрыть в трей","Hide in tray"),delegate{_win.Hide();},Ink),43));
-            // Close only this WPF window; the provider, queue and history belong to the bridge.
-            var exit=ActionButton(T("Закрыть виджет","Close widget"),CloseWidget,Ink);
-            AutomationProperties.SetAutomationId(exit,"relay-close-widget");
-            body.Children.Add(Line(exit,Label(T("Мост продолжит работать","Relay stays running"),12,Soft),41));
+            var rail=SettingsChoices(opts);rail.Margin=new Thickness(0,0,0,5);bridge.Children.Add(rail);
+            body.Children.Add(SettingsCard(bridge,"relay-settings-bridge"));
+
+            var actions=Stack(false);
+            actions.Children.Add(SettingsCommand("relay-journal","stream",T("Журнал Relay","Relay log"),"Ctrl + L",delegate{OpenRelayJournal(true);}));
+            actions.Children.Add(SettingsCommand("relay-hide-tray","hide",T("Скрыть в трей","Hide in tray"),"Ctrl + Shift + M",delegate{_win.Hide();}));
+            // Exit closes only the widget. It never cancels running bridge requests.
+            actions.Children.Add(SettingsCommand("relay-close-widget","close",T("Закрыть виджет","Close widget"),
+                T("Мост продолжит работать","Relay stays running"),CloseWidget,false));
+            body.Children.Add(SettingsCard(actions,"relay-settings-actions"));
         }
+
         private Button Switch(bool on,Action click,string name)
         {
             var b=(StateButton)ActionButton("",click,Ink,name,2); b.UpdateActive(on);
@@ -3031,11 +3222,13 @@ namespace MultiToolRelayWidget
                 CompactStatus(compactSignals,avatarSignal);
             } else if (_showSettings) {
                 int timeout=GetInt(config,"idle_timeout",0);
+                settingsHealth.Text="Relay  ·  "+(offline?T("Нет связи","Offline"):T("Подключён","Online"));
+                settingsHealth.Foreground=offline?Coral:Mint;
                 info.Text="Relay  "+(offline?"—":"OK")+"    /    Desktop  "+(desktop?"OK":"—")+"    /    Worker  "+GetStr(GetDict(snap,"worker"),"stage","—")
                     +"\n127.0.0.1:"+_port+"    ·    "+T("Тайм-аут ","Timeout ")+(timeout==0?"—":timeout+T(" с","s"));
                 int i=0;
                 foreach(int seconds in new int[]{60,180,300,600}) {
-                    var b=times[i++]; b.Background=timeout==seconds?Layer:Clear;
+                    var b=(StateButton)times[i++]; b.UpdateActive(timeout==seconds); b.Background=timeout==seconds?Layer:Clear;
                     b.Foreground=timeout==seconds?Mint:Soft; b.IsEnabled=!offline && config!=null && !sending;
                 }
             } else if(!streamView) {
@@ -3428,6 +3621,7 @@ namespace MultiToolRelayWidget
             var tick=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(500)};
             tick.Tick+=delegate{
                 if(_stopSignal!=null && _stopSignal.WaitOne(0)){CloseWidget();return;}
+                if(autoUpdate)CheckUpdates();
                 if(!_win.IsVisible)return;
                 if(IsHome)UpdateTimers();else if(AtDetail)UpdateReasoningClocks();
             };tick.Start();
@@ -3441,6 +3635,7 @@ namespace MultiToolRelayWidget
             look.Tick+=delegate{FollowPointer();};look.Start();
             _win.Closed+=delegate{look.Stop();};
             if (!capture && !_demoMode) {
+                supportsUpdates=InstalledUpdater()!=null;
                 _stopSignal=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\MultiToolRelayWidget.Stop");
                 SetupTray();
                 _win.IsVisibleChanged+=delegate{UpdateTrayVisibility();};
@@ -3468,6 +3663,9 @@ namespace MultiToolRelayWidget
                     if(e.Key==Key.F || e.Key==Key.K) {
                         if(searching && search!=null){search.Focus();search.SelectAll();}else SearchMode();
                         e.Handled=true;
+                    }
+                    else if(e.Key==Key.L && _isExpanded && _showSettings) {
+                        OpenRelayJournal(true);e.Handled=true;
                     }
                     else if(e.Key==Key.L && _isExpanded && focused==null && !_showSettings) {
                         if(streamView)ShowMainScreen();else OpenRelayJournal(false);e.Handled=true;
@@ -3521,7 +3719,13 @@ namespace MultiToolRelayWidget
                 Refresh();
             } else Poll();
             _win.SizeChanged+=delegate{QueuePositionCheck();};
+            if(!capture && !_demoMode && StartInTray){
+                new WindowInteropHelper(_win).EnsureHandle();
+                UpdateTrayVisibility();CheckUpdates();
+                app.Run();return;
+            }
             _win.Show(); PositionWindow();QueuePositionCheck();
+            CheckUpdates();
             if (capture) {
                 var timer=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(_demoMode?450:2400) };
                 timer.Tick+=delegate { timer.Stop(); CaptureWindowPng(_capturePath); CloseWidget(); };
@@ -3856,10 +4060,24 @@ if (-not $Demo -and -not $CapturePath) {
 try {
   $widget = New-Object MultiToolRelayWidget.WidgetApp($Root, $Port, $Demo.IsPresent, $Expanded.IsPresent, $Settings.IsPresent, $Toast.IsPresent, $Lang, $CapturePath)
   $widget.AdapterPath = Join-Path $PSScriptRoot 'relay_sessions.py'
+  $widget.StartInTray = $StartInTray.IsPresent
   $widget.Run()
 } finally {
   if ($mutex) {
     try { $mutex.ReleaseMutex() } catch {}
     $mutex.Dispose()
   }
+}
+
+# The old process has disposed its tray icon, hotkey, stop event and singleton.
+# Only the successful local Setup path above can request a new widget.
+if ($widget.ResumeView -and -not $Demo -and -not $CapturePath) {
+  $view = switch ($widget.ResumeView) {
+    'Settings' { '-Settings' }
+    'Expanded' { '-Expanded' }
+    'Tray' { '-StartInTray' }
+    default { '' }
+  }
+  $launch = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Root "{1}" -Port {2} {3}' -f $PSCommandPath,$PSScriptRoot,$Port,$view
+  Start-Process -WindowStyle Hidden -FilePath (Join-Path $PSHOME 'powershell.exe') -WorkingDirectory $PSScriptRoot -ArgumentList $launch
 }

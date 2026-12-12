@@ -22,10 +22,10 @@ using Proc=System.Diagnostics.Process;
 [assembly:AssemblyProduct("MultiTool Relay")]
 [assembly:AssemblyDescription("Personal installation and maintenance for MultiTool Relay")]
 [assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("0.1.0.4")]
-[assembly:AssemblyInformationalVersion("0.1.0-beta.4")]
+[assembly:AssemblyFileVersion("0.1.0.5")]
+[assembly:AssemblyInformationalVersion("0.1.0-beta.5")]
 
-internal sealed class Setup {
+internal sealed partial class Setup {
     static readonly Assembly App=Assembly.GetExecutingAssembly();
     static readonly string Root=IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MultiToolOpenCodeBridgeGlobal");
     static readonly string Installed=IOPath.Combine(Root,"Setup","MultiTool-Relay-Setup.exe");
@@ -104,6 +104,7 @@ internal sealed class Setup {
     }
     [STAThread]
     public static int Main(string[] args){
+        if(args.Length==1 && args[0]=="--auto-update")return RunUpdate();
         bool automation=args.Length==2 && (args[0]=="--probe"||args[0]=="--self-test"||args[0]=="--preview");
         try{
             if(!Environment.Is64BitOperatingSystem||Environment.OSVersion.Version.Major<10)

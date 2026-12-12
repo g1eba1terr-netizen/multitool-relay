@@ -72,14 +72,15 @@ def main(archive,out):
         (tmp/'BuildInfo.cs').write_text('internal static class BuildInfo { public const string Digest = "' + payload_sha + '"; }\n', encoding='ascii')
         exe=dist/'MultiTool-Relay-Setup.exe'
         tmp_exe=tmp/exe.name
-        refs=['System.dll','System.Core.dll','System.Xaml.dll','System.Web.Extensions.dll','System.IO.Compression.dll','System.IO.Compression.FileSystem.dll','Microsoft.CSharp.dll']
+        refs=['System.dll','System.Xml.dll','System.Core.dll','System.Xaml.dll','System.Web.Extensions.dll','System.IO.Compression.dll','System.IO.Compression.FileSystem.dll','Microsoft.CSharp.dll']
         refs += [str(compiler.parent/'WPF'/ref) for ref in ('WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll')]
         flags=[str(compiler),'/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/out:'+str(tmp_exe),
                '/win32manifest:'+str(BASE/'app.manifest'),'/resource:'+str(zpath)+',Payload.zip',
+               '/resource:'+str(BASE/'update-public-key.xml')+',UpdatePublic.xml',
                '/resource:'+str(BASE/'Wizard.xaml')+',Wizard.xaml','/resource:'+str(REPO/'assets'/'relay-windows-hero.png')+',Hero.png',
                '/resource:'+str(REPO/'assets'/'relay-logo.png')+',RelayIcon.png',
                '/win32icon:'+str(REPO/'assets'/'relay-setup.ico')]
-        subprocess.run(flags+['/reference:'+v for v in refs]+[str(tmp/'BuildInfo.cs'),str(BASE/'Setup.cs')],check=True)
+        subprocess.run(flags+['/reference:'+v for v in refs]+[str(tmp/'BuildInfo.cs'),str(BASE/'Setup.cs'),str(BASE/'Update.cs')],check=True)
         os.replace(tmp_exe,exe)
         result={'exe':exe.name,'bytes':exe.stat().st_size,'sha256':digest(exe.read_bytes()),'payload':payload_sha,'files':hashes,
                 'python_sha256':PYTHON_SHA,'wheels':wheels,'signed':False}
