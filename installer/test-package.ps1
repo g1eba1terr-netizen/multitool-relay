@@ -69,6 +69,142 @@ try {
     $t.GetMethod('Maintenance',$iflags).Invoke($w,@())
     if(!$wnd.FindName('Undo').IsEnabled -or !$wnd.FindName('Disable').IsEnabled -or !$wnd.FindName('Erase').IsEnabled){throw 'maintenance'}
     'PASS: 8 WPF states, T3/OpenCode targets, missing MultiTool gates and maintenance options'
+    # The only close target in this test is an invisible dummy with a unique name.
+    $name='RlyQA'+[Guid]::NewGuid().ToString("N").Substring(0,8)
+    $names=$t.GetField('ClientNames',$sf)
+    $names.SetValue($null,[string[]]@($name))
+    if(($names.GetValue($null) -join ',') -cne $name){throw 'client isolation failed'}
+    $testExe=Join-Path $homeDir ($name+'.exe')
+    $dummy=@"
+using System;
+using System.Windows.Forms;
+using System.IO;
+using System.Drawing;
+[assembly:System.Reflection.AssemblyProduct("$name")]
+class NoFocusForm:Form {
+    // WS_EX_TOOLWINDOW hides the taskbar button without creating a hidden owner,
+    // which would disqualify it from Process.MainWindowHandle.
+    protected override CreateParams CreateParams {
+        get{var p=base.CreateParams;p.ExStyle=(p.ExStyle&~0x40000)|0x80;return p;}
+    }
+    protected override bool ShowWithoutActivation {get{return true;}}
+    [STAThread] public static void Main(){
+        Environment.CurrentDirectory=AppDomain.CurrentDomain.BaseDirectory;
+        var form=new NoFocusForm{Opacity=0,StartPosition=FormStartPosition.Manual,Location=new Point(-25000,-25000)};
+        form.FormClosing+=delegate(object o,FormClosingEventArgs e){
+            File.AppendAllText("request","x");
+            if(File.Exists("refuse"))e.Cancel=true;
+            else Application.ExitThread();
+        };
+        DateTime end=DateTime.UtcNow.AddSeconds(40);
+        var timer=new Timer{Interval=50};
+        timer.Tick+=delegate {
+            if(File.Exists("finish") || DateTime.UtcNow>end){Application.ExitThread();return;}
+            if(File.Exists("show") && !form.Visible){form.Text="QA";form.Show();form.Hide();form.Show();}
+        };
+        timer.Start();File.WriteAllText("ready","");Application.Run();form.Dispose();
+    }
+}
+"@
+    Add-Type -TypeDefinition $dummy -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $testExe -OutputType WindowsApplication
+    Add-Type -TypeDefinition @"
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+public static class RelayTestListener {
+    public static int Start(string json) {
+        var listener=new TcpListener(IPAddress.Loopback,0);
+        listener.ExclusiveAddressUse=true;listener.Start();
+        int port=((IPEndPoint)listener.LocalEndpoint).Port;
+        ThreadPool.QueueUserWorkItem(delegate {
+            try{
+                var start=DateTime.UtcNow;
+                while(!listener.Pending()){
+                    if((DateTime.UtcNow-start).TotalSeconds>6)return;
+                    Thread.Sleep(10);
+                }
+                using(var c=listener.AcceptTcpClient())
+                using(var stream=c.GetStream()){
+                    stream.ReadTimeout=2000;var bytes=new byte[8192];
+                    string request=Encoding.ASCII.GetString(bytes,0,stream.Read(bytes,0,bytes.Length));
+                    if(!request.StartsWith("GET /status-data ") || request.ToLowerInvariant().Contains("authorization:"))return;
+                    byte[] response=Encoding.ASCII.GetBytes("HTTP/1.0 200 OK\r\nContent-Length: "+json.Length+"\r\n\r\n"+json);
+                    stream.Write(response,0,response.Length);
+                }
+            }catch(Exception){}finally{listener.Stop();}
+        });
+        return port;
+    }
+}
+"@
+    $runtime=Join-Path $homeDir 'runtime.json'
+    function Set-TestPort([int]$port){[IO.File]::WriteAllText($runtime,'{"port":'+$port+'}')}
+    function Set-FreePort {
+        $probe=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+        $probe.Start()
+        try{Set-TestPort $probe.LocalEndpoint.Port}finally{$probe.Stop()}
+    }
+    function Wait-For([scriptblock]$condition,[string]$description){
+        $deadline=[DateTime]::UtcNow.AddSeconds(6)
+        while(!(& $condition)){
+            if([DateTime]::UtcNow -gt $deadline){throw "Timeout: $description"}
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    function Ask-Close($snapshot,[bool]$allowed,[int]$wait=500){
+        $parameters=New-Object object[] 3
+        $parameters[0]=$snapshot;$parameters[1]=$allowed;$parameters[2]=$wait
+        return ,$t.GetMethod('CloseApproved',$sf).Invoke($null,$parameters)
+    }
+    $scan=$t.GetMethod('RunningClients',$sf)
+    $closeRequest=Join-Path $homeDir 'request'
+    $refuse=Join-Path $homeDir 'refuse'
+    [IO.File]::WriteAllText((Join-Path $homeDir 'enabled'),'1')
+    Set-FreePort
+    if($scan.Invoke($null,@()).Length){throw 'dummy name collision'}
+    $proc=Start-Process -FilePath $testExe -WorkingDirectory $homeDir -WindowStyle Hidden -PassThru
+    try{
+        Wait-For {Test-Path -LiteralPath (Join-Path $homeDir 'ready')} 'dummy startup'
+        $list=$scan.Invoke($null,@())
+        if($list.Length -ne 1 -or $list[0].Id -ne $proc.Id -or $list[0].Handle -ne [IntPtr]::Zero){throw 'hidden process must be manual'}
+        $left=Ask-Close $list $true 100
+        if(!$left.Length -or $proc.HasExited -or (Test-Path $closeRequest)){throw 'closed tray process'}
+        [IO.File]::WriteAllText((Join-Path $homeDir 'show'),'')
+        Wait-For {$scan.Invoke($null,@())[0].Handle -ne [IntPtr]::Zero} 'window discovery'
+        $list=$scan.Invoke($null,@())
+        $dlg=$t.GetMethod('CloseDialog',$iflags).Invoke($w,(,$list))
+        $actions=$dlg.Content.Children[$dlg.Content.Children.Count-1]
+        if($dlg.Content.Children[1].Text -ne $name -or !$actions.Children[0].IsCancel -or !$actions.Children[0].IsDefault -or $actions.Children[1].IsDefault){throw 'dialog not explicit'}
+        $dlg.Close()
+        $left=Ask-Close $list $false
+        if(!$left.Length -or $proc.HasExited -or (Test-Path $closeRequest)){throw 'request sent after refusal'}
+        $list[0].Started++
+        $left=Ask-Close $list $true 100
+        if(!$left.Length -or $proc.HasExited -or (Test-Path $closeRequest)){throw 'stale process accepted'}
+        $list=$scan.Invoke($null,@())
+        foreach($sample in '{"status":"ok","queue":{"running":1,"queued":0},"active":{}}','{"status":"ok","queue":{"running":0,"queued":1},"active":null}','{}'){
+            Set-TestPort ([RelayTestListener]::Start($sample))
+            $blocked=$false
+            try{$left=Ask-Close $list $true 100}catch{$blocked=$true}
+            if(!$blocked -or $proc.HasExited -or (Test-Path $closeRequest)){throw 'busy or invalid probe accepted'}
+        }
+        Set-TestPort ([RelayTestListener]::Start('{"status":"ok","queue":{"running":0,"queued":0},"active":null}'))
+        $t.GetMethod('CheckIdle',$sf).Invoke($null,@())
+        Set-FreePort
+        [IO.File]::WriteAllText($refuse,'')
+        $left=Ask-Close $list $true
+        if(!$left.Length -or $proc.HasExited -or [IO.File]::ReadAllText($closeRequest) -ne 'x'){throw 'refusal ignored'}
+        [IO.File]::Delete($refuse)
+        $left=Ask-Close $list $true 4000
+        if($left.Length -or !$proc.WaitForExit(1500) -or [IO.File]::ReadAllText($closeRequest) -ne 'xx'){throw 'normal close failed'}
+        'PASS: consented windows only; tray, no, PID reuse, busy, queued, malformed, idle, refusal and graceful close'
+    }finally{
+        [IO.File]::WriteAllText((Join-Path $homeDir 'finish'),'')
+        if(!$proc.WaitForExit(6000)){throw 'dummy did not exit normally'}
+        $proc.Dispose()
+    }
 } finally {
     if ([IO.Path]::GetDirectoryName($homeDir) -eq $dir -and [IO.Path]::GetFileName($homeDir) -match '^relay-wizard-test-[a-f0-9]{32}$' -and
         ((Get-Item -LiteralPath $homeDir).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {

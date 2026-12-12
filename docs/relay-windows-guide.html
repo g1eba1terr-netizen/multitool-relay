@@ -7,17 +7,17 @@
 <meta name="description" content="Как подключить модели MultiTool к OpenCode и T3 Code, проверить первый ответ и пользоваться виджетом Relay в Windows.">
 <title>MultiTool Relay · Руководство для Windows</title>
 <style>
-:root{--bg:#0a0c10;--surface:#11151b;--line:#2b3039;--ink:#f5f6f8;--soft:#b5bdc9;--gold:#ffc04b;--mint:#88dec2;--measure:1184px}
+:root{--bg:#0a0c10;--surface:#11151b;--line:#2b3039;--ink:#f5f6f8;--soft:#b5bdc9;--accent:#8dd5b5;--mint:#8dd5b5;--measure:1184px}
 *{box-sizing:border-box}
 html{scroll-padding-top:20px}
 body{margin:0;color:var(--ink);background:var(--bg);font:16px/1.58 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 img{max-width:100%;height:auto;display:block}
 a{color:inherit;text-decoration-thickness:1px;text-underline-offset:.28em}
-a:hover{color:var(--gold)}
+a:hover{color:var(--accent)}
 button,summary{cursor:pointer;font:inherit;color:inherit}
 button{border:0;background:none;padding:0}
-:focus-visible{outline:3px solid var(--gold);outline-offset:5px;border-radius:5px}
-::selection{background:#ffc04b;color:#141006}
+:focus-visible{outline:3px solid var(--accent);outline-offset:5px;border-radius:5px}
+::selection{background:#8dd5b5;color:#141006}
 .wrapper{width:min(var(--measure),90%);margin-inline:auto}
 .skip{position:absolute;left:5%;top:-100px;background:var(--ink);color:var(--bg);padding:12px;z-index:3}
 .skip:focus{top:12px}
@@ -31,15 +31,15 @@ nav a{padding:9px 0;text-decoration:none}
 .hero{isolation:isolate;position:relative;background:#05090e;overflow:hidden;border:1px solid #262f38;border-radius:24px}
 .hero>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:78% center;z-index:-1}
 .intro{width:54%;padding:clamp(38px,4.6vw,66px) 0 clamp(38px,4.6vw,66px) 5%}
-.eyebrow{font-size:12px;font-weight:700;letter-spacing:.115em;text-transform:uppercase;line-height:1.45;color:var(--gold);margin:0 0 13px}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.115em;text-transform:uppercase;line-height:1.45;color:var(--accent);margin:0 0 13px}
 h1,h2,h3,p,ul,ol,figure{margin:0}
 h1,h2,h3{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;font-weight:670;line-height:1.12;letter-spacing:-.04em;text-wrap:balance}
 h1{font-size:clamp(43px,5.05vw,70px);margin:0 0 16px}
-h1 span{color:var(--gold)}
+h1 span{color:var(--accent)}
 .lead{font-size:clamp(17px,1.42vw,20px);line-height:1.46;color:#d9dee5;max-width:435px}
 .buttons{margin-top:29px;gap:25px;flex-wrap:wrap;font-size:15px;font-weight:600}
-.cta{padding:12px 20px;border-radius:10px;background:var(--gold);text-decoration:none;color:#1f1707}
-.cta:hover{background:#ffcf72;color:#0f0d09}
+.cta{padding:12px 20px;border-radius:10px;background:var(--accent);text-decoration:none;color:#12221a}
+.cta:hover{background:#a8e8ca;color:#0f0d09}
 section{margin-top:clamp(58px,6vw,88px)}
 section+section{border-top:1px solid var(--line);padding-top:clamp(46px,5.1vw,78px)}
 h2{font-size:clamp(32px,3.25vw,48px);margin:0 0 22px}
@@ -53,7 +53,7 @@ kbd{display:inline-block;padding:3px 7px;border-radius:6px;background:#1c2129;bo
 .steps{list-style:none;padding:0;counter-reset:i}
 .steps li{position:relative;padding-left:48px;counter-increment:i}
 .steps li+li{margin-top:26px}
-.steps li:before{content:counter(i);position:absolute;left:0;top:-1px;color:var(--gold);border:1px solid #54432a;border-radius:50%;background:#211c14;display:grid;place-items:center;width:31px;height:31px;font-weight:600}
+.steps li:before{content:counter(i);position:absolute;left:0;top:-1px;color:var(--accent);border:1px solid #365441;border-radius:50%;background:#16251d;display:grid;place-items:center;width:31px;height:31px;font-weight:600}
 .steps h3{color:var(--ink);margin-bottom:7px;font-size:20px}
 .install{align-items:center;margin-top:34px}
 .install figure{text-align:center}
@@ -74,7 +74,7 @@ figcaption{font-size:13px;margin-top:15px}
 .tablist{display:grid;border-top:1px solid var(--line)}
 .tablist button{display:flex;align-items:center;justify-content:space-between;gap:14px;text-align:left;padding:15px 0;border-bottom:1px solid var(--line);font-weight:600;font-size:17px;color:var(--soft)}
 .tablist button::after{content:"→";font-weight:400;font-size:20px}
-.tablist button[aria-selected=true],.tablist button:hover{color:var(--gold)}
+.tablist button[aria-selected=true],.tablist button:hover{color:var(--accent)}
 .tablist button[aria-selected=true]::after{transform:translateX(-6px)}
 .stage{min-height:565px;padding:30px 26px;border-radius:22px;border:1px solid var(--line);background:radial-gradient(ellipse at 50% 0%,#24333a,#10141a 74%);display:grid;align-items:center}
 .stage section{border:0;margin:0;padding:0}
@@ -89,13 +89,13 @@ figcaption{font-size:13px;margin-top:15px}
 details{border-bottom:1px solid var(--line)}
 summary{display:flex;justify-content:space-between;align-items:center;gap:12px;list-style:none;font-weight:600;padding:17px 0;font-size:18px;line-height:1.4}
 summary::-webkit-details-marker{display:none}
-summary::after{content:"+";color:var(--gold);font-size:23px;font-weight:400}
+summary::after{content:"+";color:var(--accent);font-size:23px;font-weight:400}
 details[open] summary::after{content:"−"}
 details p{margin-bottom:21px}
 .foot{border-top:1px solid var(--line);margin-top:70px;padding:26px 0 38px;font-size:14px;color:var(--soft)}
 dialog{inset:0;border:1px solid #404856;padding:18px;background:#11151b;border-radius:16px;width:fit-content;max-width:94vw;max-height:94vh;overflow:auto}
 dialog::backdrop{background:rgb(0 0 0/.82)}
-dialog button{display:block;margin:0 0 12px auto;padding:4px 10px;color:var(--gold);font-weight:600}
+dialog button{display:block;margin:0 0 12px auto;padding:4px 10px;color:var(--accent);font-weight:600}
 dialog img{max-height:75vh;width:auto;margin:auto}
 [hidden]{display:none!important}
 @media(max-width:990px){
@@ -131,7 +131,7 @@ nav a:not(:last-child){display:none}
 dialog{max-width:100vw;max-height:100dvh;padding:8px}
 dialog img{max-height:none}
 dialog button{padding:10px 14px}
-nav a{color:var(--gold)}
+nav a{color:var(--accent)}
 .wrapper{width:calc(100% - 36px)}
 .hero{border-radius:18px}
 .buttons{font-size:14px;gap:18px;margin-top:23px}
@@ -245,7 +245,7 @@ nav a{color:var(--gold)}
       <details><summary>Можно запустить два чата одновременно?</summary><p>Да, в одном приложении или в разных. Одновременно обрабатываются до двух запросов. Вместе с очередью мост принимает до четырёх. Счётчик «Очередь» показывает только ожидающие запросы, а не число приложений.</p></details>
       <details><summary>Почему ответ приходит целиком?</summary><p>В задачах с инструментами ответ может появиться только в конце шага. В списке сессий нажмите <kbd>Ctrl + L</kbd>, чтобы проверить журнал Relay. Если это запрос на подтверждение, сначала прочитайте его в исходном приложении или виджете.</p></details>
       <details><summary>Куда исчез виджет?</summary><p>Нажмите <kbd>Ctrl + Shift + M</kbd>. Если виджет скрыт в трее, откройте его значок возле часов. Для запуска из папки исходников в PowerShell используйте <code>.\install.cmd -Widget</code>.</p></details>
-      <details><summary>Как обновить или отключить Relay?</summary><p>Откройте <strong>«Настройки → Обновления»</strong>, чтобы посмотреть текущую версию и проверить новые выпуски. Уведомления и автоматическая установка включаются отдельно. Если требуется обычная установка, следуйте шагам ниже.</p><p>Сохраните работу и закройте MultiTool, OpenCode и T3 Code, включая значки в трее. Для обновления откройте новый установщик и нажмите «Обновить». Если открыто «Обслуживание», сначала нажмите «Назад». В меню «Пуск» мастер называется <strong>MultiTool Relay Setup</strong>.</p><p>«Отключить» сохраняет данные Relay. «Отменить изменение» восстанавливает предыдущие настройки из резервной копии, если она есть. <strong>«Удалить полностью» необратимо удаляет локальную историю Relay, его настройки и резервную копию.</strong></p></details>
+      <details><summary>Как обновить или отключить Relay?</summary><p>Откройте <strong>«Настройки → Обновления»</strong>, чтобы посмотреть текущую версию и проверить новые выпуски. Уведомления и автоматическая установка включаются отдельно. Если требуется обычная установка, следуйте шагам ниже.</p><p>Сохраните работу и закройте MultiTool, OpenCode и T3 Code, включая значки в трее. Для обновления откройте новый установщик и нажмите «Обновить». Мастер может предложить штатно закрыть открытые приложения. Он не завершает их принудительно и ждёт окончания работы. Если открыто «Обслуживание», сначала нажмите «Назад». В меню «Пуск» мастер называется <strong>MultiTool Relay Setup</strong>.</p><p>«Отключить» сохраняет данные Relay. «Отменить изменение» восстанавливает предыдущие настройки из резервной копии, если она есть. <strong>«Удалить полностью» необратимо удаляет локальную историю Relay, его настройки и резервную копию.</strong></p></details>
     </div>
   </section>
 </main>

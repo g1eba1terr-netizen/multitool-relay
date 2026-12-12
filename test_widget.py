@@ -26,17 +26,31 @@ PROBE = r"""
                 HwndSourceHook onNavigationSize=null;
                 int navigationResizes=0;
                 Action<Button> click=delegate(Button b){b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));};
-                Func<string,Button> settingAction=delegate(string id){
+                Func<DependencyObject,string,FrameworkElement> widgetPart=delegate(DependencyObject parent,string id){
                     var pending=new Queue<DependencyObject>();
-                    pending.Enqueue(body);
+                    pending.Enqueue(parent);
                     while(pending.Count!=0){
                         var v=pending.Dequeue();
-                        var action=v as Button;
+                        var action=v as FrameworkElement;
                         if(action!=null && AutomationProperties.GetAutomationId(action)==id)return action;
                         foreach(object child in LogicalTreeHelper.GetChildren(v))
                             if(child is DependencyObject)pending.Enqueue((DependencyObject)child);
                     }
                     return null;
+                };
+                Func<string,Button> settingAction=delegate(string id){return widgetPart(body,id) as Button;};
+                Func<string,Button> settingsBack=delegate(string destination){
+                    var previous=widgetPart(headerRow,"relay-settings-back") as Button;
+                    var title=widgetPart(headerRow,"relay-settings-title") as TextBlock;
+                    if(previous==null || title==null || title.Text!=T("Настройки","Settings") || title.IsHitTestVisible ||
+                       previous.IsAncestorOf(title) || !AutomationProperties.GetName(previous).Contains(destination))
+                        throw new Exception("settings heading and back destination must be separate: "+destination);
+                    _win.UpdateLayout();
+                    double center=title.TranslatePoint(new Point(title.ActualWidth/2,0),shell).X;
+                    double right=previous.TranslatePoint(new Point(previous.ActualWidth,0),shell).X;
+                    if(center-title.DesiredSize.Width/2<right || Math.Abs(center-shell.ActualWidth/2)>2)
+                        throw new Exception("settings title crowded or off center: "+destination);
+                    return previous;
                 };
                 timer.Interval=TimeSpan.FromMilliseconds(350);
                 timer.Tick+=delegate {
@@ -629,6 +643,9 @@ PROBE = r"""
                                 board=originalBoard;motionPreference=false;
                                 click(newsTab);stablePage();
                                 _showSettings=true;Build();stablePage();
+                                click(settingsBack(T("На главную","Home")));stablePage();
+                                if(!IsHome || page!=1)throw new Exception("settings return to main");
+                                _showSettings=true;Build();stablePage();
                                 for(int g=0;g<4;g++){
                                     var group=body.Children[g] as Border;
                                     if(group==null || group.BorderThickness.Top!=1 || group.CornerRadius.TopLeft!=12 ||
@@ -688,6 +705,7 @@ PROBE = r"""
                                 }
                                 testWorkArea=new Rect(0,0,344,490);Build();_win.UpdateLayout();
                                 var pinnedY=headerRow.TranslatePoint(new Point(),shell).Y;
+                                settingsBack(T("На главную","Home"));
                                 if(panelScroll.ScrollableWidth>1 || panelScroll.ScrollableHeight<20 || shell.ActualWidth>329)
                                     throw new Exception("small desktop did not constrain update settings");
                                 panelScroll.ScrollToBottom();_win.UpdateLayout();
@@ -709,7 +727,10 @@ PROBE = r"""
                                 if(!streamView || !reader.IsReadOnly || !journalFromSettings)throw new Exception("fallback journal inaccessible");
                                 GoBack();
                                 if(!_showSettings || streamView)throw new Exception("journal did not return to settings");
-                                OpenRelayJournal(false);Receive(BuildDemoSnapshot());
+                                OpenRelayJournal(false);_showSettings=true;Build();stablePage();
+                                click(settingsBack(T("К журналу","Relay log")));stablePage();
+                                if(!streamView || _showSettings)throw new Exception("settings return to journal");
+                                Receive(BuildDemoSnapshot());
                                 items[1]["state"]="running";
                                 break;
                             case 4:
@@ -779,8 +800,23 @@ PROBE = r"""
                                 if(tray==null || tray.Visible)throw new Exception("visible widget should not register a tray icon");
                                 SetupTray();
                                 if(!ReferenceEquals(tray,_trayIcon))throw new Exception("tray setup registered a second icon");
-                                _win.Hide();UpdateTrayVisibility();
-                                if(!tray.Visible)throw new Exception("hidden widget could not be restored from tray");
+                                if(tray.ContextMenuStrip.ShowImageMargin || tray.ContextMenuStrip.ShowCheckMargin ||
+                                   tray.ContextMenuStrip.BackColor.GetBrightness()>.25)
+                                    throw new Exception("system tray has a light menu or a stray gutter");
+                                var realMenu=AvatarMenu(true);
+                                realMenu.PlacementTarget=headerAvatar;realMenu.Placement=PlacementMode.Top;
+                                realMenu.Opacity=0;realMenu.IsOpen=true;realMenu.ApplyTemplate();realMenu.UpdateLayout();
+                                var surface=realMenu.Template.FindName("RelayMenuSurface",realMenu) as Border;
+                                var hideItem=realMenu.Items[0] as MenuItem;
+                                if(surface==null || surface.ActualWidth<175 || surface.ActualHeight<72 || surface.Background!=Tile ||
+                                   surface.Padding.Left!=4 || realMenu.Items.Count!=2 || hideItem==null ||
+                                   AutomationProperties.GetAutomationId(hideItem)!="relay-hide-tray-menu" ||
+                                   hideItem.Template.FindName("RelayMenuItem",hideItem)==null ||
+                                   AvatarButton(true).ContextMenu.Template!=AvatarButton(false).ContextMenu.Template)
+                                    throw new Exception("right-click menu has a native gutter or clipped action");
+                                realMenu.IsOpen=false;
+                                hideItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));UpdateTrayVisibility();
+                                if(_win.IsVisible || !tray.Visible)throw new Exception("hidden widget could not be restored from tray");
                                 _win.Show();UpdateTrayVisibility();
                                 if(tray.Visible)throw new Exception("showing widget left a tray icon");
                                 var avatarMenu=AvatarButton(false).ContextMenu;
@@ -965,6 +1001,29 @@ PROBE = r"""
                                     historyHeight=shell.ActualHeight;
                                     if(opensUp!=atBottom || historyHeight<idleHeight+20 || shell.PageMask!=null)
                                         throw new Exception("wrong direction, fixed height or disabled-motion leak");
+                                    var historyBorder=(Border)sessionScroll.Template.FindName("SessionFrame",sessionScroll);
+                                    var before=historyBorder.TranslatePoint(new Point(),shell);
+                                    foreach(var candidate in archiveSet)hidden.Add(Identity(candidate));
+                                    DrawCards(true);click(hiddenTab);_win.UpdateLayout();
+                                    var hiddenBorder=(Border)sessionScroll.Template.FindName("SessionFrame",sessionScroll);
+                                    if(hiddenBorder.BorderThickness.Top!=1 || hiddenBorder.BorderBrush==null ||
+                                       hiddenBorder.Margin.Top!=8 || hiddenBorder.Padding.Top!=7 || hiddenBorder.Padding.Bottom!=7 ||
+                                       Math.Abs(shell.ActualHeight-historyHeight)>1 || (hiddenBorder.TranslatePoint(new Point(),shell)-before).Length>1 ||
+                                       archiveRows.Children.Count!=59 || !cards.IsAncestorOf(archiveRows))
+                                        throw new Exception("hidden tab lost its history viewport or padding");
+                                    sessionScroll.ScrollToEnd();_win.UpdateLayout();
+                                    if(((Border)archiveRows.Children[58]).Child==null || (hiddenBorder.TranslatePoint(new Point(),shell)-before).Length>1)
+                                        throw new Exception("hidden sessions shifted the frame or left blank slots");
+                                    hidden.Clear();click(allTab);_win.UpdateLayout();
+                                    _showSettings=true;Build();_win.UpdateLayout();
+                                    var cardTop=((Border)body.Children[0]).TranslatePoint(new Point(),shell).Y;
+                                    var lastAction=(Border)body.Children[3];
+                                    var cardEnd=lastAction.TranslatePoint(new Point(0,lastAction.ActualHeight),shell).Y;
+                                    var headerTop=headerRow.TranslatePoint(new Point(),shell).Y;
+                                    if(panelScroll.ScrollableHeight<1 && (atBottom?(cardTop<14 || headerTop-cardEnd<6)
+                                        :(cardTop-headerTop-headerRow.ActualHeight<6 || shell.ActualHeight-cardEnd<13)))
+                                        throw new Exception("settings cards flush against outer frame or pinned header");
+                                    click(settingsBack(T("К истории","History")));_win.UpdateLayout();
                                     click(newsTab);_win.UpdateLayout();
                                     if(shell.PageMask!=null || Math.Abs(shell.ActualHeight-idleHeight)>1)
                                         throw new Exception("disabled-motion idle height changed");
@@ -1072,7 +1131,7 @@ PROBE = r"""
                                 }
                                 if(stage==21){editorPin=0;GoBack();verifyMask(fromHeight);break;}
                                 if(stage==22){_showSettings=true;Build();verifyMask(fromHeight);break;}
-                                if(stage==23){GoBack();verifyMask(fromHeight);break;}
+                                if(stage==23){click(settingsBack(T("К истории","History")));verifyMask(fromHeight);break;}
                                 HwndSource.FromHwnd(new WindowInteropHelper(_win).Handle).RemoveHook(onNavigationSize);
                                 if(navigationResizes!=0)throw new Exception("layered HWND resized while navigating: "+navigationResizes);
                                 if(!IsHome || page!=0 || searching || Math.Abs(targetHeight-historyHeight)>1)
@@ -1084,7 +1143,8 @@ PROBE = r"""
                                 _showSettings=true;Build();
                                 var closingAction=settingAction("relay-close-widget");
                                 if(closingAction==null)throw new Exception("settings close action missing");
-                                click(closingAction);
+                                if(_lang=="ru")click(closingAction);
+                                else ((MenuItem)AvatarButton(true).ContextMenu.Items[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                                 if(!exitInvoked)throw new Exception("close action did not close the widget");
                                 File.WriteAllText(_capturePath,"PASS");
                                 break;

@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,8 +24,8 @@ using Proc=System.Diagnostics.Process;
 [assembly:AssemblyProduct("MultiTool Relay")]
 [assembly:AssemblyDescription("Personal installation and maintenance for MultiTool Relay")]
 [assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("0.1.0.6")]
-[assembly:AssemblyInformationalVersion("0.1.0-beta.6")]
+[assembly:AssemblyFileVersion("0.1.0.7")]
+[assembly:AssemblyInformationalVersion("0.1.0-beta.7")]
 
 internal sealed partial class Setup {
     static readonly Assembly App=Assembly.GetExecutingAssembly();
@@ -230,7 +232,7 @@ internal sealed partial class Setup {
         T("Hint").Text=!multi?"Установите MultiTool, затем нажмите «Проверить снова».":target==""?"Нужен OpenCode 2 или T3 Code. Установите приложение или выберите его выше.":"Для запросов оставьте MultiTool запущенным и войдите в аккаунт.";
         T("Info").Text=(target=="t3"&&!Flag(info,"cached")?"Без совместимого CLI мастер скачает проверенный OpenCode 2 для T3. ":"")+
             (repaired?"Ранее подключённые приложения останутся активными. ":"Только для вашего профиля Windows. ")+
-            "Перед установкой закройте приложения. Изменяемые настройки сохранятся в резервной копии.";
+            "Мастер предложит закрыть открытые приложения и сохранит копию настроек.";
     }
     void Maintenance(){
         if(working)return;
@@ -253,17 +255,163 @@ internal sealed partial class Setup {
         }
         log.AppendText(message+Environment.NewLine);log.ScrollToEnd();
     }
-    static bool Running(string name){
-        try{var list=Proc.GetProcessesByName(name);foreach(var p in list)p.Dispose();return list.Length!=0;}catch{return false;}
+    // Interactive wizard only. Never send a close request to a CLI, invisible
+    // helper, another session or a new process that happens to reuse a PID.
+    static readonly string[] ClientNames={"T3 Code","T3 Code (Beta)","T3 Code (Alpha)","T3 Code (Nightly)",
+        "OpenCode","OpenCode Desktop","opencode-cli","opencode2","MultiTool"};
+    sealed class ClientWindow {
+        public string Name;
+        public int Id;
+        public long Started;
+        public IntPtr Handle;
+        public bool SameWindow(ClientWindow c){
+            return Handle!=IntPtr.Zero && Handle==c.Handle && Name==c.Name && Id==c.Id && Started==c.Started;
+        }
+    }
+    static ClientWindow WindowOf(Proc process,string name,int session){
+        var item=new ClientWindow{Name=name,Id=process.Id};
+        try{
+            if(name=="opencode-cli" || name=="opencode2" || process.SessionId!=session ||
+               !string.Equals(process.ProcessName,name,StringComparison.OrdinalIgnoreCase) ||
+               process.MainWindowHandle==IntPtr.Zero)return item;
+            string product=process.MainModule.FileVersionInfo.ProductName;
+            if(!string.Equals(product,name,StringComparison.OrdinalIgnoreCase) &&
+               !(name=="OpenCode Desktop" && product=="OpenCode") &&
+               !(name.StartsWith("T3 Code (") && product=="T3 Code"))return item;
+            item.Started=process.StartTime.ToUniversalTime().Ticks;
+            item.Handle=process.MainWindowHandle;
+        }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+        return item;
+    }
+    static ClientWindow[] RunningClients(){
+        var result=new List<ClientWindow>();
+        using(var self=Proc.GetCurrentProcess()){
+            foreach(string name in ClientNames)
+                foreach(var p in Proc.GetProcessesByName(name))
+                    using(p)result.Add(WindowOf(p,name,self.SessionId));
+        }
+        return result.ToArray();
+    }
+    static int InstallerPort(){
+        return File.Exists(IOPath.Combine(Root,"runtime.json"))?BridgePort():37923;
+    }
+    static Socket ReserveBridge(){
+        var lease=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp);
+        try{
+            lease.ExclusiveAddressUse=true;
+            lease.Bind(new IPEndPoint(IPAddress.Loopback,InstallerPort()));
+            return lease;
+        }catch{lease.Dispose();throw;}
+    }
+    sealed class ActiveRequests : Exception {}
+    static void CheckIdle(){
+        // No bearer token, redirects, proxy or logs for the local queue probe.
+        try{using(ReserveBridge())return;}catch(SocketException e){
+            if(e.SocketErrorCode!=SocketError.AddressAlreadyInUse && e.SocketErrorCode!=SocketError.AccessDenied)throw;
+        }
+        Require(File.Exists(IOPath.Combine(Root,"enabled")) && File.Exists(IOPath.Combine(Root,"runtime.json")));
+        var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+InstallerPort()+"/status-data");
+        req.Proxy=null;req.AllowAutoRedirect=false;req.UseDefaultCredentials=false;req.KeepAlive=false;
+        req.Timeout=1500;req.ReadWriteTimeout=1500;
+        using(var response=(HttpWebResponse)req.GetResponse())
+        using(var stream=response.GetResponseStream()){
+            Require(response.StatusCode==HttpStatusCode.OK && response.ContentLength>0 && response.ContentLength<=524288);
+            var timer=Stopwatch.StartNew();
+            byte[] bytes=new byte[(int)response.ContentLength];
+            for(int offset=0;offset<bytes.Length;){
+                int n=stream.Read(bytes,offset,bytes.Length-offset);
+                Require(n>0 && timer.ElapsedMilliseconds<=2500);offset+=n;
+            }
+            var status=Json.Deserialize<Dictionary<string,object>>(Utf8Strict.GetString(bytes));
+            var queue=(Dictionary<string,object>)status["queue"];
+            Require(object.Equals(status["status"],"ok"));
+            if(!object.Equals(queue["running"],0) || !object.Equals(queue["queued"],0) || status["active"]!=null)
+                throw new ActiveRequests();
+        }
+    }
+    static ClientWindow[] CloseApproved(ClientWindow[] approved,bool consent,int waitMs){
+        if(!consent)return approved;
+        using(var self=Proc.GetCurrentProcess()){
+            foreach(var item in approved.Where(c=>c.Handle!=IntPtr.Zero)){
+                CheckIdle(); // A request may have started while the prompt was open.
+                try{
+                    using(var p=Proc.GetProcessById(item.Id)){
+                        if(item.SameWindow(WindowOf(p,item.Name,self.SessionId)))p.CloseMainWindow();
+                    }
+                }catch(ArgumentException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+            }
+        }
+        var elapsed=Stopwatch.StartNew();
+        for(;;){
+            var remaining=RunningClients();
+            if(remaining.Length==0 || elapsed.ElapsedMilliseconds>=waitMs)return remaining;
+            Thread.Sleep(200);
+        }
+    }
+    Window CloseDialog(ClientWindow[] clients){
+        var dialog=new Window{Title="MultiTool Relay",Width=480,SizeToContent=SizeToContent.Height,
+            WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,
+            Background=w.Background,Foreground=w.Foreground,Icon=w.Icon,ShowInTaskbar=false,
+            FontFamily=w.FontFamily,FontSize=14,UseLayoutRounding=true};
+        if(w.IsVisible)dialog.Owner=w;
+        dialog.Resources.MergedDictionaries.Add(w.Resources);
+        var content=new StackPanel{Margin=new Thickness(24)};
+        content.Children.Add(new TextBlock{Text="Закрыть приложения?",FontSize=22,FontWeight=FontWeights.SemiBold});
+        foreach(var group in clients.GroupBy(c=>c.Name)){
+            bool canRequest=group.Any(c=>c.Handle!=IntPtr.Zero);
+            content.Children.Add(new TextBlock{Text=group.Key+(canRequest?"":"  ·  вручную, если останется в фоне"),
+                Margin=new Thickness(0,10,0,0),FontWeight=FontWeights.SemiBold,
+                Foreground=(Brush)w.FindResource(canRequest?"Accent":"Quiet")});
+        }
+        content.Children.Add(new TextBlock{Text="Сохраните работу и дождитесь завершения задач. Мастер попросит окна закрыться и продолжит установку только после выхода из приложений. Принудительного завершения не будет.",
+            TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,16,0,20),Foreground=(Brush)w.FindResource("Quiet")});
+        var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
+        var cancel=new Button{Content="Закрою сам",IsDefault=true,IsCancel=true,Margin=new Thickness(0,0,10,0)};
+        var allow=new Button{Content="Закрыть и продолжить",Background=(Brush)w.FindResource("Accent"),Foreground=w.Background};
+        cancel.Click+=delegate{dialog.DialogResult=false;};
+        allow.Click+=delegate{dialog.DialogResult=true;};
+        actions.Children.Add(cancel);actions.Children.Add(allow);content.Children.Add(actions);dialog.Content=content;
+        return dialog;
+    }
+    async Task<bool> PrepareClients(bool install){
+        var list=await Task.Run(()=>RunningClients());
+        if(list.Length==0)return true;
+        if(install && list.Any(c=>c.Handle!=IntPtr.Zero)){
+            await Task.Run(()=>CheckIdle());
+            bool allowed=CloseDialog(list).ShowDialog()==true;
+            if(allowed){
+                T("Intro").Text="Ждём выхода из приложений. Если появится запрос на сохранение, ответьте в самом приложении.";
+                list=await Task.Run(()=>CloseApproved(list,allowed,10000));
+                if(list.Length==0)return true;
+            }
+        }
+        string names=string.Join(", ",list.Select(c=>c.Name).Distinct());
+        T("Intro").Text="Закройте вручную: "+names+". Проверьте трей и терминал, затем повторите действие.";
+        return false;
     }
     async void Apply(string action){
         if(working||busy)return;
         bool install=action.StartsWith("install ");
         string warning=action=="purge"?"Удалить файлы Relay, сохранённые настройки, локальную историю и резервную копию? Отменить это действие нельзя.":action=="rollback"?"Восстановить предыдущую конфигурацию Relay из резервной копии?":"Отключить Relay в OpenCode и T3 Code, сохранив его рабочие данные?";
         if(!install && MessageBox.Show(w,warning,"MultiTool Relay",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
-        if(Running("MultiTool")||Running("T3 Code")||Running("T3 Code (Beta)")||Running("T3 Code (Alpha)")||Running("T3 Code (Nightly)")||Running("OpenCode")){
-            MessageBox.Show(w,"Сохраните работу и закройте MultiTool, OpenCode и T3 Code, включая значки в трее. Затем повторите действие. Мастер не завершает программы принудительно.","MultiTool Relay");return;
-        }
+        Socket lease=null;
+        working=true;
+        var content=(UIElement)w.Content;content.IsEnabled=false;
+        try{
+            if(!await PrepareClients(install))return;
+            if(install){
+                // Hold the endpoint until configuration and registration finish.
+                lease=await Task.Run(()=>ReserveBridge());
+                if((await Task.Run(()=>RunningClients())).Length!=0){
+                    lease.Dispose();T("Intro").Text="Приложение снова запущено. Закройте его и повторите установку.";return;
+                }
+            }
+        }catch(Exception ex){
+            if(lease!=null)lease.Dispose();
+            T("Intro").Text=ex is ActiveRequests?"В Relay есть активные запросы или очередь. Дождитесь завершения и повторите установку.":
+                "Не удалось подтвердить простой Relay. Завершите задачи, закройте приложения и проверьте трей, затем повторите.";
+            return;
+        }finally{content.IsEnabled=true;working=false;}
         working=true;Page("Process");Visible("Next",false);
         T("Heading").Text=install?"Подключаем MultiTool Relay":"Применяем изменения";
         T("Intro").Text="Не закрывайте мастер до завершения проверки.";
@@ -286,6 +434,7 @@ internal sealed partial class Setup {
             T("Intro").Text=install?"Откройте MultiTool, войдите в аккаунт и запустите выбранные приложения. Для работы моста не закрывайте MultiTool.":"При следующем запуске приложения загрузят обновлённые настройки.";
         }catch(Exception ex){T("Heading").Text="Действие не завершено";T("Intro").Text="Подробности ниже. Проверьте приложения и повторите попытку.";Log(ex.Message);}
         finally{
+            if(lease!=null)lease.Dispose();
             done=true;working=false;
             B("Next").Content=canLaunch?"Открыть виджет":"Закрыть";B("Next").IsEnabled=true;Visible("Next",true);
             B("Back").Content=canLaunch?"Закрыть":"К настройке";B("Back").IsEnabled=true;

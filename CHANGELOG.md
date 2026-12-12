@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.7 · 2026-12-13
+
+- Use the same mint-eyed desktop companion in the widget, Setup, Windows shortcuts and repository cover.
+- Match Hidden sessions to History, clarify Settings back navigation, and replace the light right-click menu with the widget menu.
+- The interactive installer can offer to close idle desktop clients gracefully after confirmation; automatic updates never close apps.
+
 ## 0.1.0-beta.6 · 2026-12-13
 
 - Add an Updates section with the installed version, a manual check and a link to GitHub Releases.

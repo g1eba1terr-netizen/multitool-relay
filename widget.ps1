@@ -978,6 +978,26 @@ namespace MultiToolRelayWidget
             b.Padding=new Thickness(10,0,10,0);
             return b;
         }
+        private Grid SettingsHeader()
+        {
+            // A centered, non-interactive title and a separate destination button.
+            // GoBack preserves the originating list, filter or journal.
+            string to=streamView?T("К журналу","Relay log"):searching?T("К поиску","Search"):
+                page==0?T("К истории","History"):page==2?T("К скрытым","Hidden"):T("На главную","Home");
+            var button=ActionButton("",GoBack,Soft,T("Назад: ","Back to ")+to);
+            button.Padding=new Thickness(4,0,7,0);
+            button.HorizontalAlignment=HorizontalAlignment.Left;
+            button.Content=narrowDisplay?(FrameworkElement)Glyph("back",Soft,17):
+                Prefix(Glyph("back",Soft,17),Label(openToRight?T("Назад","Back"):to,13,Soft,true),6);
+            AutomationProperties.SetAutomationId(button,"relay-settings-back");
+            var title=Label(T("Настройки","Settings"),15,Ink,true);
+            title.IsHitTestVisible=false;title.TextAlignment=TextAlignment.Center;
+            title.Margin=openToRight?new Thickness(0,0,44,0):new Thickness(38,0,0,0);
+            AutomationProperties.SetAutomationId(title,"relay-settings-title");
+            var heading=new Grid();
+            heading.Children.Add(title);heading.Children.Add(button);
+            return heading;
+        }
         private void Header()
         {
             var controls=Stack(true);
@@ -989,14 +1009,16 @@ namespace MultiToolRelayWidget
                 heading=sourceReturn?Prefix(Icon("back",T("Назад к потоку Relay","Back to Relay stream"),ReturnToStream),tabs,2):(FrameworkElement)tabs;
                 controls.Children.Add(Icon("search",T("Поиск  Ctrl+F","Search  Ctrl+F"),SearchMode));
                 controls.Children.Add(SettingsButton());
-            } else if(streamView && !_showSettings) {
+            } else if(_showSettings) {
+                heading=SettingsHeader();
+            } else if(streamView) {
                 streamHome=Icon("home",T("На главный экран","Home screen"),ShowMainScreen);
                 heading=Prefix(streamHome,Label(T("Журнал Relay","Relay log"),15,Ink,true),6);
                 controls.Children.Add(SettingsButton());
             } else {
-                string title=_showSettings?T("Настройки","Settings"):streamView?T("Поток Relay","Relay stream"):GetStr(focused,"client","");
+                string title=GetStr(focused,"client","");
                 var titleText=Label(AtDetail?T("К сессиям","Sessions"):title,15,Ink,true);
-                var previous=ActionButton("",GoBack,Ink,_showSettings && streamView?T("Назад к потоку Relay","Back to Relay stream"):T("К сессиям","Sessions"));
+                var previous=ActionButton("",GoBack,Ink,T("К сессиям","Sessions"));
                 previous.Padding=new Thickness(4,0,8,0);
                 previous.Content=Prefix(Glyph("back",Soft,17),AtDetail?(FrameworkElement)Prefix(Logo(title,21),titleText,8):titleText,8);
                 previous.HorizontalAlignment=HorizontalAlignment.Left;
@@ -1057,7 +1079,8 @@ namespace MultiToolRelayWidget
             // The avatar keeps the same pivot on all pages. Extra inset belongs to
             // the inner page, not to the movable edge of the window.
             shell.Padding=_isExpanded?new Thickness(11,1,11,opensUp?0:10):new Thickness(10,0,6,0);
-            if(_isExpanded && !IsHome)panelScroll.Margin=new Thickness(3,1,3,0);
+            if(_isExpanded && !IsHome)panelScroll.Margin=_showSettings?
+                new Thickness(3,opensUp?6:0,3,opensUp?8:4):new Thickness(3,1,3,0);
             shell.Width=Math.Min(_win.MaxWidth,_isExpanded?PreferredWidth:240);
             shell.CornerRadius=new CornerRadius(ShellRadius);
             shell.Background=IsHome || _showSettings || !_isExpanded?Black:Surface;Glow(false);
@@ -1109,6 +1132,57 @@ namespace MultiToolRelayWidget
             return value==3?T("Нужно решение","Needs input"):value==2?T("В работе","Working"):
                 value==1?T("Есть непрочитанное","Unread activity"):value<0?T("Нет связи с MultiTool","MultiTool unavailable"):T("В ожидании","Idle");
         }
+        // WPF's default ContextMenu draws a separate, light system image gutter.
+        // Keep real MenuItems (keyboard, Escape, menu semantics); own only the paint.
+        private ControlTemplate popupTemplate, popupItemTemplate;
+        private ContextMenu RelayMenu()
+        {
+            if(popupTemplate==null){
+                var border=new FrameworkElementFactory(typeof(Border),"RelayMenuSurface");
+                border.SetValue(Border.BackgroundProperty,Tile);
+                border.SetValue(Border.BorderBrushProperty,Edge);
+                border.SetValue(Border.BorderThicknessProperty,new Thickness(1));
+                border.SetValue(Border.CornerRadiusProperty,new CornerRadius(10));
+                border.SetValue(Border.PaddingProperty,new Thickness(4));
+                border.AppendChild(new FrameworkElementFactory(typeof(ItemsPresenter)));
+                popupTemplate=new ControlTemplate(typeof(ContextMenu)){VisualTree=border};
+            }
+            return new ContextMenu{Template=popupTemplate,MinWidth=176,Background=Tile,Foreground=Ink,
+                FontFamily=new FontFamily("Segoe UI"),FontSize=13,SnapsToDevicePixels=true,UseLayoutRounding=true,
+                HasDropShadow=false};
+        }
+        private MenuItem MenuCommand(string id,string icon,string caption,Action action)
+        {
+            if(popupItemTemplate==null){
+                var border=new FrameworkElementFactory(typeof(Border),"RelayMenuItem");
+                border.SetValue(Border.BackgroundProperty,Clear);
+                border.SetValue(Border.CornerRadiusProperty,new CornerRadius(6));
+                border.SetValue(Border.PaddingProperty,new Thickness(9,0,12,0));
+                var content=new FrameworkElementFactory(typeof(ContentPresenter));
+                content.SetValue(ContentPresenter.ContentSourceProperty,"Header");
+                content.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);
+                border.AppendChild(content);
+                popupItemTemplate=new ControlTemplate(typeof(MenuItem)){VisualTree=border};
+                var hot=new Trigger{Property=MenuItem.IsHighlightedProperty,Value=true};
+                hot.Setters.Add(new Setter(Border.BackgroundProperty,Edge,"RelayMenuItem"));
+                popupItemTemplate.Triggers.Add(hot);
+            }
+            var item=new MenuItem{Template=popupItemTemplate,Height=32,Cursor=Cursors.Hand,
+                Header=Prefix(Glyph(icon,Soft,16),Label(caption,13,Ink),9)};
+            AutomationProperties.SetAutomationId(item,id);
+            AutomationProperties.SetName(item,caption);
+            item.Click+=delegate{action();};
+            return item;
+        }
+        private ContextMenu AvatarMenu(bool canHide)
+        {
+            var menu=RelayMenu();
+            if(canHide)menu.Items.Add(MenuCommand("relay-hide-tray-menu","hide",
+                T("Скрыть в трей","Hide in tray"),delegate{_win.Hide();}));
+            menu.Items.Add(MenuCommand("relay-close-widget-menu","close",
+                T("Закрыть виджет","Close widget"),CloseWidget));
+            return menu;
+        }
         private Button AvatarButton(bool expanded)
         {
             var button=ActionButton("",ToggleWidget,Soft);
@@ -1117,18 +1191,7 @@ namespace MultiToolRelayWidget
             button.FocusVisualStyle=null;
             button.Template=avatarTemplate??(avatarTemplate=CreateAvatarTemplate());
             System.Windows.Automation.AutomationProperties.SetAutomationId(button,expanded?"relay-collapse":"relay-expand");
-            var menu=new ContextMenu{Background=Layer,Foreground=Ink};
-            if(!_demoMode && _trayIcon!=null){
-                var hide=new MenuItem{Header=T("Скрыть в трей","Hide in tray")};
-                hide.Click+=delegate{_win.Hide();};
-                menu.Items.Add(hide);
-                menu.Items.Add(new Separator());
-            }
-            var exit=new MenuItem{Header=T("Закрыть виджет","Close widget")};
-            AutomationProperties.SetAutomationId(exit,"relay-close-widget-menu");
-            exit.Click+=delegate{CloseWidget();};
-            menu.Items.Add(exit);
-            button.ContextMenu=menu;
+            button.ContextMenu=AvatarMenu(!_demoMode && _trayIcon!=null);
             return button;
         }
         private ControlTemplate avatarTemplate;
@@ -1796,10 +1859,8 @@ namespace MultiToolRelayWidget
             var footer=Line(meta,Stack(true,open,mark),29);
             footer.Margin=new Thickness(0,5,0,0);
 
-            var hide=new MenuItem{Header=T("Скрыть сессию","Hide session")};
-            hide.Click+=delegate{HideRow(item);};
-            var context=new ContextMenu{Background=Layer,Foreground=Ink};
-            context.Items.Add(hide);
+            var context=RelayMenu();
+            context.Items.Add(MenuCommand("relay-hide-session-menu","hide",T("Скрыть сессию","Hide session"),delegate{HideRow(item);}));
             var layout=Stack(false,top,summary,inspect,footer);
 
             var panel=Box(layout,background,13,new Thickness(10,7,10,6));
@@ -1918,9 +1979,8 @@ namespace MultiToolRelayWidget
             clearButton.Visibility=Visible(canRead>0 && page==1 && filter.Trim()=="" && (!narrowDisplay || mutedCount==0));
             if(cardKey==key.ToString() && !force)return;
             sessionScroll.VerticalAlignment=firstHit==null?VerticalAlignment.Center:VerticalAlignment.Stretch;
-            // History trades the previous row margins for a fixed inset of the same
-            // total height. Other tabs keep their individual card gutters.
-            bool framed=page==0;
+            // History and Hidden share a fixed viewport border, not a scrolling card.
+            bool framed=page==0 || page==2;
             sessionScroll.Tag=framed?"archive":null;
             cards.Margin=framed?new Thickness(0):new Thickness(SessionInset,2,SessionInset,2);
             bool first=cardKey=="";
@@ -1947,11 +2007,11 @@ namespace MultiToolRelayWidget
             if(past.Count>0) {
                 // Keep rich, variable-height "New" notices. Compact search and
                 // hidden results can share the same viewport as the archive.
-                bool archive=page==0 && !searching;
+                bool archive=framed && !searching;
                 bool virtualResults=!archive && past.Count>10 && (page==2 || searching &&
                     (page!=1 || !past.Exists(x=>IsResult(x) && Unread(x))));
                 var older=archive?Archive(past):Stack(false);
-                if(page!=0 || searching){
+                if(page==1 || searching){
                     var sectionTitle=Label(page==2?T("Скрытые сессии","Hidden sessions"):
                         searching?T("Результаты поиска","Search results"):T("Новые результаты","New results"),12,Dim,true);
                     sectionTitle.Margin=new Thickness(9,3,0,3);older.Children.Add(sectionTitle);
@@ -1988,7 +2048,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.6";
+        private const string WidgetVersion="0.1.0-beta.7";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
@@ -2279,8 +2339,8 @@ namespace MultiToolRelayWidget
             AutomationProperties.SetAutomationId(toggle,install?"relay-auto-update":"relay-update-notify");
             AutomationProperties.SetHelpText(toggle,help);toggle.ToolTip=null;
             toggle.IsEnabled=LiveUpdates && (!install || supportsUpdates);
-            var row=Line(Label(caption,13,install && !supportsUpdates?Dim:Ink),toggle,32);
-            row.Margin=install?new Thickness(9,0,0,0):new Thickness(0,0,9,0);
+            var row=Line(Label(caption,narrowDisplay?11.5:13,install && !supportsUpdates?Dim:Ink),toggle,32);
+            row.Margin=narrowDisplay?new Thickness(0):install?new Thickness(9,0,0,0):new Thickness(0,0,9,0);
             row.ToolTip=new TextBlock{Text=help,MaxWidth=310,TextWrapping=TextWrapping.Wrap};
             return row;
         }
@@ -2387,7 +2447,7 @@ namespace MultiToolRelayWidget
             settingsHealth.Margin=new Thickness(0,0,6,0);
             summary.VerticalAlignment=VerticalAlignment.Center;
             summary.ToolTip=new ToolTip{Content=info,Background=Paper,Foreground=Ink,BorderBrush=Edge,Padding=new Thickness(10,6,10,6)};
-            bridge.Children.Add(Line(Label(T("Тайм-аут без активности","Idle timeout"),13,Ink),summary,34));
+            bridge.Children.Add(Line(Label(T(narrowDisplay?"Тайм-аут":"Тайм-аут без активности","Idle timeout"),13,Ink),summary,34));
             times=new Button[4];int k=0;
             var opts=new UniformGrid{Rows=1,Columns=4};
             foreach(int n in new int[]{60,180,300,600}) {
@@ -2402,7 +2462,7 @@ namespace MultiToolRelayWidget
             actions.Children.Add(SettingsCommand("relay-hide-tray","hide",T("Скрыть в трей","Hide in tray"),"Ctrl + Shift + M",delegate{_win.Hide();}));
             // Exit closes only the widget. It never cancels running bridge requests.
             actions.Children.Add(SettingsCommand("relay-close-widget","close",T("Закрыть виджет","Close widget"),
-                T("Мост продолжит работать","Relay stays running"),CloseWidget,false));
+                narrowDisplay?T("Мост останется","Relay stays on"):T("Мост продолжит работать","Relay stays running"),CloseWidget,false));
             body.Children.Add(SettingsCard(actions,"relay-settings-actions"));
         }
 
@@ -3968,6 +4028,19 @@ namespace MultiToolRelayWidget
             if(menu!=null)menu.Dispose();
             if(mark!=null)mark.Dispose();
         }
+        private sealed class TrayColors : System.Windows.Forms.ProfessionalColorTable
+        {
+            private static readonly System.Drawing.Color Surface=System.Drawing.Color.FromArgb(29,30,34);
+            private static readonly System.Drawing.Color Hot=System.Drawing.Color.FromArgb(50,52,57);
+            public override System.Drawing.Color ToolStripDropDownBackground {get{return Surface;}}
+            public override System.Drawing.Color MenuBorder {get{return Hot;}}
+            public override System.Drawing.Color MenuItemBorder {get{return Hot;}}
+            public override System.Drawing.Color MenuItemSelected {get{return Hot;}}
+            public override System.Drawing.Color MenuItemSelectedGradientBegin {get{return Hot;}}
+            public override System.Drawing.Color MenuItemSelectedGradientEnd {get{return Hot;}}
+            public override System.Drawing.Color SeparatorDark {get{return Hot;}}
+            public override System.Drawing.Color SeparatorLight {get{return Surface;}}
+        }
         private void SetupTray()
         {
             if(_trayIcon!=null)return;
@@ -3977,7 +4050,12 @@ namespace MultiToolRelayWidget
                 Icon = TrayMark(),
                 Visible = false
             };
-            var menu = new System.Windows.Forms.ContextMenuStrip();
+            var palette=new TrayColors();
+            var menu = new System.Windows.Forms.ContextMenuStrip{
+                ShowImageMargin=false,ShowCheckMargin=false,BackColor=palette.ToolStripDropDownBackground,
+                ForeColor=System.Drawing.Color.FromArgb(239,240,242),
+                Renderer=new System.Windows.Forms.ToolStripProfessionalRenderer(palette){RoundedEdges=false}
+            };
             menu.Items.Add(T("Развернуть виджет (Ctrl+Shift+M)", "Expand Widget (Ctrl+Shift+M)"), null, delegate { _win.Show(); SetExpanded(true); _win.Activate(); });
             menu.Items.Add(T("Свернуть", "Collapse"), null, delegate { _win.Show(); SetExpanded(false); });
             menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());

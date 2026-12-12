@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/relay-windows-hero.png" alt="The amber desktop companion for MultiTool Relay" width="100%">
+  <img src="assets/cover.jpg" alt="MultiTool Relay and its mint-eyed desktop companion" width="100%">
 </p>
 
 <h1 align="center">MultiTool Relay</h1>

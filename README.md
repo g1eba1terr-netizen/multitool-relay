@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/relay-windows-hero.png" alt="Янтарный компьютер с двумя светящимися глазами, персонаж MultiTool Relay" width="100%">
+  <img src="assets/cover.jpg" alt="MultiTool Relay: фирменный компьютер с мятными глазами" width="100%">
 </p>
 
 <h1 align="center">MultiTool Relay</h1>
