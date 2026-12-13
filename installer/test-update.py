@@ -19,7 +19,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 ASSET = "MultiTool-Relay-Setup.exe"
 MODS = ("worker.mjs", "engine.mjs", "legacy-engine.mjs", "bridge.py",
-        "widget.ps1", "widget-icons.json", "relay_sessions.py", "relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py")
+        "widget.ps1", "widget-icons.json", "relay_sessions.py", "relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py","relay_codex.py","relay_antigravity_quota.py","relay_opencode_quota.py")
 EXTRAS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "PYTHON-NOTICE.txt", "relay-windows-guide.html")
 OLD, NEW = "v0.1.0-beta.9", "v0.1.0-beta.10"
 

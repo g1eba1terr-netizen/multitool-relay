@@ -765,12 +765,12 @@ def handle(req):
     op=req["op"]
     if op=="list":
         return board()
-    if op=="harness_overview":
+    if op in ("harness_overview","harness_quotas"):
         import importlib.util
         spec = importlib.util.spec_from_file_location("relay_harness_overview", ROOT / "relay_harness_overview.py")
         source = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(source)
-        return source.read_overview(sys.modules[__name__])
+        return (source.read_quotas(sys.modules[__name__]) if op=="harness_quotas" else source.read_overview(sys.modules[__name__]))
     if op=="kompik_list":
         return kompik_list()
     if op=="kompik_focus":

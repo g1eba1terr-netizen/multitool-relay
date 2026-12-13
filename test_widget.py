@@ -137,6 +137,29 @@ PROBE = r"""
                                 noHover(headerAvatar);noHover(newsTab);noHover(allTab);
                                 if(String.IsNullOrEmpty(AutomationProperties.GetHelpText(headerAvatar)))
                                     throw new Exception("mascot drag help missing");
+                                // The read-only inspector is independent of Relay and its MultiTool quota.
+                                OpenHarnesses();
+                                if(!AtHarnesses || !GetList(harnessData,"sessions").Exists(v=>GetStr(v,"client","")=="Codex"))
+                                    throw new Exception("missing native Codex row");
+                                click(settingAction("relay-harnesses-quotas"));
+                                if(!AtHarnessQuotas || harnessQuotaPending || nextHarnessQuota!=0)
+                                    throw new Exception("quota navigation or demo isolation failed");
+                                foreach(string appName in new[]{"codex","antigravity","opencode","t3"}){
+                                    var logoTest=Logo(appName,17) as Image;
+                                    if(logoTest==null || logoTest.Source!=logos[appName] ||
+                                        widgetPart(body,"relay-harness-quota-"+appName)==null)
+                                        throw new Exception("missing quota brand: "+appName);
+                                }
+                                var windowTest=new Dictionary<string,object>();
+                                if(HarnessQuotaWindow(windowTest,false)!=null)throw new Exception("missing quota became 0%");
+                                windowTest["remaining"]=0;
+                                if(HarnessQuotaWindow(windowTest,false)==null)throw new Exception("exhausted quota missing");
+                                windowTest["resets"]=NowMs/1000-1;
+                                if(HarnessQuotaWindow(windowTest,false)!=null)throw new Exception("expired quota still shown");
+                                click((Button)widgetPart(headerRow,"relay-settings-back"));
+                                if(!AtHarnesses || AtHarnessQuotas)throw new Exception("quota back lost harnesses");
+                                GoBack();
+                                if(!IsHome || quotaBadge==null)throw new Exception("quota back lost Relay");
                                 OpenRelayJournal(false);
                                 if(!streamView || section!=1 || !reader.Text.Contains("src/auth.ts"))
                                     throw new Exception("opening must show Relay reasoning first");

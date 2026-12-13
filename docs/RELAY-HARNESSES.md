@@ -8,6 +8,7 @@ approve, send prompts, launch harnesses, or change providers.
 - **OpenCode:** ordinary and Relay sessions, with activity verified against
   OpenCode where available. Selected provider is not evidence of which
   provider generated a response.
+- **Codex:** recent observed local session lifecycle metadata, no prompts, transcript or account details. Absence of a fresh event is not a running task.
 - **T3 Code:** native and Relay sessions, using the installed T3 read-only
   projection. The existing linked Relay-to-OpenCode deduplication remains;
   native duplicates are collapsed only when an exact OpenCode ID is known.
@@ -24,7 +25,7 @@ previous behavior and remains the only feed for the existing chat controls.
 
 ## Open the view
 
-In the expanded Relay widget, open **Settings → Harnesses**, or press
+In the expanded Relay widget, open **Settings > Harnesses**, or press
 **Ctrl+H** from Home or Settings. The bridge and existing session views are
 unchanged. This page polls only while visible. OpenCode rows may be expanded
 to read metadata for the last confirmed answer; this is not inferred from
@@ -35,6 +36,36 @@ The Antigravity Desktop source is local session-summary metadata, not an
 estimate from process activity. The app-running flag is separate from the
 conversation rows. The [Antigravity CLI usage command](https://antigravity.google/docs/cli/commands/usage/)
 is not invoked by this view.
+
+## Harness quotas
+
+Open **Harnesses > Quotas**. This is a separate on-demand query and does not
+run on the normal Relay screen, when reading sessions, or when the quota page
+is closed.
+
+- **Codex:** official local Codex CLI account rate-limit RPC, no auth/cookie
+  reads by Relay and no new model request. Shows provider-reported windows
+  and reset times. A measured zero is different from no data.
+- **Antigravity:** official CLI quota data only when a compatible, already
+  configured CLI is available. No install, sign-in or synthetic percentage.
+- **OpenCode Go:** uses OpenCode's local, read-only usage-limits endpoint
+  for a linked Go plan. A null response means no confirmed plan, not zero
+  or unlimited. Zen budgets and arbitrary provider quotas are not inferred.
+- **T3:** quotas are provider-specific; Relay does not reuse another
+  provider's percentage as a global T3 quota.
+- **MultiTool:** its original quota indicator remains in the existing place.
+
+## Live side-by-side preview
+
+From this feature worktree, run the following on Windows:
+
+    .\Start-Harness-Preview.ps1 -Quotas
+
+The launcher uses a private temporary widget root, without the installed
+singleton, tray, updater or bridge controls. It only permits reading the
+overview, quotas and selected OpenCode response metadata. The **Live data**
+label distinguishes this from the synthetic demo. Omit -Quotas to start on
+the live session list. Close the preview with its close button or Alt+F4.
 
 ## Local verification
 

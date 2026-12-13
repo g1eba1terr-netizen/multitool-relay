@@ -35,7 +35,7 @@ def emit(p,data):
     put(p,(json.dumps(data,ensure_ascii=False,indent=2)+"\n").encode("utf-8"))
 
 
-modules=("worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py","widget.ps1","widget-icons.json","relay_sessions.py","relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py")
+modules=("worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py","widget.ps1","widget-icons.json","relay_sessions.py","relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py","relay_codex.py","relay_antigravity_quota.py","relay_opencode_quota.py")
 targets={ "open":oc, "multi":mt, **{n:root/n for n in modules},
     "work":root/"workspace"/"opencode.json", "runtime":root/"runtime.json", "enabled":root/"enabled",
     "t3":t3, "limits":root/"model-limits.json", "t3_open":root/"t3-opencode.json"}

@@ -35,10 +35,16 @@ param(
   [string]$Root = $(Join-Path $env:LOCALAPPDATA 'MultiToolOpenCodeBridgeGlobal'),
   [string]$CapturePath,
   [switch]$StartInTray,
-  [switch]$Harnesses
+  [switch]$Harnesses,
+  [switch]$HarnessQuotas,
+  [switch]$HarnessLivePreview
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($HarnessLivePreview -and (-not $Demo -or $Stop -or $StartInTray -or $CapturePath)) {
+  throw "Live harness preview requires -Demo isolation, without -Stop, -StartInTray or -CapturePath."
+}
 
 if ($Stop) {
   if ($Demo -or $CapturePath) { throw "Only the installed widget can be stopped." }
@@ -56,6 +62,8 @@ if ($PSVersionTable.PSEdition -eq 'Core' -or [System.Threading.Thread]::CurrentT
   if ($Expanded) { $argsList += '-Expanded' }
   if ($Settings) { $argsList += '-Settings' }
   if ($Harnesses) { $argsList += '-Harnesses' }
+  if ($HarnessLivePreview) { $argsList += '-HarnessLivePreview' }
+  if ($HarnessQuotas) { $argsList += '-HarnessQuotas' }
   if ($Toast) { $argsList += '-Toast' }
   if ($Lang) { $argsList += @('-Lang', $Lang) }
   if ($CapturePath) { $argsList += @('-CapturePath', $CapturePath) }
@@ -961,6 +969,8 @@ namespace MultiToolRelayWidget
         {
             if(armed!=""){armed=feedback="";Refresh();return;}
             if(AtHarnesses){
+                if(harnessQuotaView){harnessQuotaView=false;Build();return;}
+                if(IsHarnessLivePreview){CloseWidget();return;}
                 harnessView=false;_showSettings=harnessFromSettings;Build();return;
             }
             if(streamView && _showSettings){_showSettings=false;Build();return;}
@@ -1002,7 +1012,17 @@ namespace MultiToolRelayWidget
         {
             // A centered, non-interactive title and a separate destination button.
             // GoBack preserves the originating list, filter or journal.
-            string to=AtHarnesses && harnessFromSettings?T("К настройкам","Settings"):
+            if(IsHarnessLivePreview && !AtHarnessQuotas){
+                var exit=Icon("close",T("Закрыть","Close"),CloseWidget);
+                exit.HorizontalAlignment=HorizontalAlignment.Left;
+                var headingLive=new Grid();
+                headingLive.Children.Add(Label(T("Харнессы  ·  Live","Harnesses  ·  Live"),15,Ink,true));
+                ((FrameworkElement)headingLive.Children[0]).HorizontalAlignment=HorizontalAlignment.Center;
+                headingLive.Children.Add(exit);
+                return headingLive;
+            }
+            string to=AtHarnessQuotas?T("К харнессам","Harnesses"):
+                AtHarnesses && harnessFromSettings?T("К настройкам","Settings"):
                 streamView?T("К журналу","Relay log"):searching?T("К поиску","Search"):
                 page==0?T("К истории","History"):page==2?T("К скрытым","Hidden"):T("На главную","Home");
             var button=ActionButton("",GoBack,Soft,T("Назад: ","Back to ")+to);
@@ -1011,7 +1031,8 @@ namespace MultiToolRelayWidget
             button.Content=narrowDisplay?(FrameworkElement)Glyph("back",Soft,17):
                 Prefix(Glyph("back",Soft,17),Label(openToRight?T("Назад","Back"):to,13,Soft,true),6);
             AutomationProperties.SetAutomationId(button,"relay-settings-back");
-            var title=Label(AtHarnesses?T("Харнессы","Harnesses"):T("Настройки","Settings"),15,Ink,true);
+            var title=Label(AtHarnessQuotas?T("Квоты","Quotas"):
+                AtHarnesses?T("Харнессы","Harnesses"):T("Настройки","Settings"),15,Ink,true);
             title.IsHitTestVisible=false;title.TextAlignment=TextAlignment.Center;
             title.Margin=openToRight?new Thickness(0,0,44,0):new Thickness(38,0,0,0);
             AutomationProperties.SetAutomationId(title,"relay-settings-title");
@@ -1082,6 +1103,7 @@ namespace MultiToolRelayWidget
             StopTransition();shell.Fading.Clear();
             generation++;if(armed!="")feedback="";
             if(!_showSettings)harnessView=false;
+            if(!harnessView)harnessQuotaView=false;
             harnessHost=null;harnessData=null;harnessEvidence=null;harnessId=harnessKey=harnessReply=harnessRoute="";
             if(thoughtPopup!=null)thoughtPopup.IsOpen=false;
             thoughtPopup=null;thoughtInfo=null; relayFolds.Clear();
@@ -2546,7 +2568,8 @@ namespace MultiToolRelayWidget
 
         // This inspector is not a second Relay board. No paths, messages, launches,
         // read receipts or permission payloads flow into or out of these rows.
-        public bool StartHarnesses;
+        public bool StartHarnesses, StartHarnessQuotas, IsHarnessLivePreview;
+        private bool UseDemoFixtures {get{return _demoMode && !IsHarnessLivePreview;}}
         private bool harnessView, harnessFromSettings, overviewPending, focusPending;
         private long nextOverview;
         private int harnessLimit;
@@ -2562,18 +2585,51 @@ namespace MultiToolRelayWidget
             _showSettings=harnessView=true;
             Build();
         }
+        private bool harnessQuotaView, harnessQuotaPending, harnessQuotaDirty;
+        private long nextHarnessQuota, firstQuotaReset;
+        private Dictionary<string,object> harnessQuotaData;
+        private bool AtHarnessQuotas {get{return AtHarnesses && harnessQuotaView;}}
+        private void OpenHarnessQuotas()
+        {
+            if(!AtHarnesses || harnessQuotaView)return;
+            harnessQuotaView=true;Build();
+        }
+        private Button HarnessQuotaButton()
+        {
+            var title=T("Квоты харнессов","Harness quotas");
+            var b=ListButton(title,OpenHarnessQuotas,Ink);
+            b.Height=36;b.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            b.Padding=new Thickness(3,0,3,0);
+            var marks=Stack(true);
+            if(!narrowDisplay)foreach(string client in new[]{"Codex","Antigravity","OpenCode","T3"}){
+                var mark=Logo(client,17);mark.Margin=new Thickness(0,0,9,0);
+                marks.Children.Add(mark);
+            }
+            marks.Children.Add(Glyph("next",Dim,15));
+            b.Content=Line(Label(title,13,Ink,true),marks,30);
+            AutomationProperties.SetAutomationId(b,"relay-harnesses-quotas");
+            return b;
+        }
         private void HarnessPanel()
         {
             harnessHost=Stack(false);
             AutomationProperties.SetAutomationId(harnessHost,"relay-harnesses-panel");
+            if(UseDemoFixtures){
+                var demo=Label(T("Демо  ·  Пример данных","Demo  ·  Sample data"),12,Amber,true);
+                demo.Margin=new Thickness(3,4,0,0);body.Children.Add(demo);
+            }
+            if(!harnessQuotaView)
+                body.Children.Add(SettingsCard(HarnessQuotaButton(),"relay-harnesses-quotas-link"));
             body.Children.Add(harnessHost);
+            if(harnessQuotaView){HarnessQuotaPanel();return;}
             harnessLimit=20;nextOverview=0;
-            if(!_demoMode) {
+            if(!UseDemoFixtures) {
                 harnessHost.Children.Add(SettingsCard(Label(T("Читаю сеансы…","Reading sessions…"),13,Dim),"relay-harnesses-loading"));
                 PollHarnesses();return;
             }
             harnessData=_json.DeserializeObject(@"{
                 ""sessions"":[
+                  {""client"":""Codex"",""id"":""019acdef-1111-7000-8000-300001abcdef"",""state"":""running""},
                   {""client"":""OpenCode"",""id"":""ses_demo3b10a7"",""provider"":""opencode"",""model"":""deepseek-v4.1-flash"",""state"":""running""},
                   {""client"":""T3"",""id"":""demo671c21"",""provider"":""codex"",""model"":""gpt-5"",""state"":""running""},
                   {""client"":""Antigravity"",""id"":""demo7a3b8c"",""provider"":"""",""model"":"""",""state"":""idle""},
@@ -2586,9 +2642,10 @@ namespace MultiToolRelayWidget
         }
         private void PollHarnesses()
         {
+            if(AtHarnessQuotas){PollHarnessQuotas();return;}
             // One request in flight, only while on screen. Do not let a late
             // adapter response replace a newer page, or keep stale jobs "running".
-            if(_demoMode || !AtHarnesses || !_win.IsVisible || _closing || folding ||
+            if(UseDemoFixtures || !AtHarnesses || !_win.IsVisible || _closing || folding ||
                 overviewPending || watch.ElapsedMilliseconds<nextOverview)return;
             overviewPending=true;
             int version=generation;
@@ -2599,6 +2656,120 @@ namespace MultiToolRelayWidget
                 nextOverview=watch.ElapsedMilliseconds+(harnessData==null?12000:5000);
                 DrawHarnesses();
             });
+        }
+        private void HarnessQuotaPanel()
+        {
+            AutomationProperties.SetAutomationId(harnessHost,"relay-harness-quotas-panel");
+            if(UseDemoFixtures){
+                harnessQuotaData=_json.DeserializeObject(@"{
+                    ""providers"":[
+                      {""client"":""Codex"",""status"":""available"",""windows"":[
+                        {""remaining"":68,""minutes"":300},{""remaining"":23,""minutes"":10080}]},
+                      {""client"":""Antigravity"",""status"":""available"",""windows"":[
+                        {""label"":""Gemini"",""remaining"":84,""minutes"":300},
+                        {""label"":""Claude/GPT"",""remaining"":0,""minutes"":300}]},
+                      {""client"":""OpenCode"",""status"":""unsupported""},
+                      {""client"":""T3"",""status"":""unsupported""}]}") as Dictionary<string,object>;
+                foreach(var provider in GetList(harnessQuotaData,"providers"))
+                    foreach(var window in GetList(provider,"windows"))
+                        window["resets"]=NowMs/1000+(GetInt(window,"minutes",0)==300?7200:259200);
+                DrawHarnessQuotas();return;
+            }
+            if(!harnessQuotaPending && watch.ElapsedMilliseconds<nextHarnessQuota)DrawHarnessQuotas();
+            else {
+                harnessHost.Children.Add(SettingsCard(Label(T("Читаю квоты…","Reading quotas…"),13,Dim),"relay-harness-quota-loading"));
+                PollHarnessQuotas();
+            }
+        }
+        private void PollHarnessQuotas()
+        {
+            if(UseDemoFixtures || !AtHarnessQuotas || !_win.IsVisible || _closing || folding)return;
+            if(harnessQuotaDirty || (firstQuotaReset>0 && NowMs/1000>=firstQuotaReset))DrawHarnessQuotas();
+            // Navigation, visibility changes and repeated ticks share one in-flight
+            // request and a one-minute, in-memory cooldown, including failed reads.
+            if(harnessQuotaPending || watch.ElapsedMilliseconds<nextHarnessQuota)return;
+            harnessQuotaPending=true;nextHarnessQuota=watch.ElapsedMilliseconds+60000;
+            Adapter(new Dictionary<string,object>{{"op","harness_quotas"}},delegate(Dictionary<string,object> result){
+                harnessQuotaPending=false;
+                harnessQuotaData=result;harnessQuotaDirty=true;
+                if(AtHarnessQuotas && _win.IsVisible && !_closing && !folding)DrawHarnessQuotas();
+            });
+        }
+        private string QuotaPeriod(int minutes)
+        {
+            if(minutes<=0)return "";
+            if(minutes%1440==0)return (minutes/1440)+T(" дн.","d");
+            if(minutes%60==0)return (minutes/60)+T(" ч","h");
+            return minutes+T(" мин"," min");
+        }
+        private FrameworkElement HarnessQuotaWindow(Dictionary<string,object> row,bool restricted)
+        {
+            object raw;
+            var remaining=row.TryGetValue("remaining",out raw)?QuotaValue(raw):null;
+            if(!remaining.HasValue)return null;
+            string label=GetStr(row,"label",""), period=QuotaPeriod(GetInt(row,"minutes",0));
+            if(period!="")label+=(label==""?"":"  ·  ")+period;
+            if(label=="")label=T("Лимит","Limit");
+            long reset;
+            var info=Stack(false,Label(label,13,Soft,true));
+            if(Int64.TryParse(GetStr(row,"resets",""),out reset) && reset>0 && reset<=253402300799L){
+                if(reset<=NowMs/1000)return null;
+                if(firstQuotaReset==0 || reset<firstQuotaReset)firstQuotaReset=reset;
+                var time=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc).AddSeconds(reset).ToLocalTime();
+                string pattern=time.Date==DateTime.Today?"HH:mm":T("dd.MM  HH:mm","MMM d  HH:mm");
+                info.Children.Add(Label(T("Сброс: ","Resets: ")+time.ToString(pattern,CultureInfo.InvariantCulture),11,Dim));
+            }
+            info.VerticalAlignment=VerticalAlignment.Center;
+            string value=remaining>0 && remaining<1?"<1%":remaining>99 && remaining<100?">99%":QuotaText(remaining);
+            var meter=Stack(true,Label(value,13,restricted?Dim:QuotaColor(remaining),true));
+            meter.Margin=new Thickness(8,0,0,0);
+            if(!restricted){
+                var ring=QuotaRing(remaining,20);ring.Margin=new Thickness(5,0,0,0);meter.Children.Add(ring);
+            }
+            var line=Line(info,meter,info.Children.Count>1?40:29);
+            line.Margin=new Thickness(27,0,0,3);
+            return line;
+        }
+        private Border HarnessQuotaCard(string client,Dictionary<string,object> provider)
+        {
+            string status=GetStr(provider,"status","unavailable");
+            bool restricted=status=="restricted";
+            var rows=Stack(false);
+            if(restricted || status=="available")
+                foreach(var record in GetList(provider,"windows")){
+                    var line=HarnessQuotaWindow(record,restricted);
+                    if(line!=null)rows.Children.Add(line);
+                }
+            string caption="";
+            if(restricted)caption=T("Доступ ограничен","Access restricted");
+            else if(status=="not_configured")caption=client=="OpenCode"?
+                T("OpenCode Go не подключён","OpenCode Go not linked"):T("Нужен ","Requires ")+client+" CLI";
+            else if(status=="unsupported")caption=T("Квоту задаёт провайдер","Quota set by provider");
+            else if(rows.Children.Count==0)caption=T("Нет данных","Unavailable");
+            string source=client=="OpenCode" && (status=="available" || restricted)?" Go":
+                (client=="Codex" || client=="Antigravity") && status!="not_configured"?" CLI":"";
+            var name=Prefix(Logo(client,19),Label(client+source,13,Ink,true));
+            var head=Line(name,Label(caption==""?T("Остаток","Remaining"):narrowDisplay?"":caption,12,restricted?Amber:Dim,restricted),34);
+            if(narrowDisplay && caption!=""){
+                var notice=Paragraph(caption,12,restricted?Amber:Dim);
+                notice.Margin=new Thickness(27,-2,0,6);rows.Children.Insert(0,notice);
+            }
+            return SettingsCard(Stack(false,head,rows),"relay-harness-quota-"+client.ToLowerInvariant());
+        }
+        private void DrawHarnessQuotas()
+        {
+            firstQuotaReset=0;harnessQuotaDirty=false;
+            harnessHost.Children.Clear();
+            var providers=GetList(harnessQuotaData,"providers");
+            if(providers.Count==0){
+                harnessHost.Children.Add(SettingsCard(Paragraph(T("Не удалось получить квоты. Повторю через минуту.",
+                    "Quotas unavailable. Retrying in a minute."),13,Dim),"relay-harness-quota-error"));
+                return;
+            }
+            foreach(string client in new[]{"Codex","Antigravity","OpenCode","T3"}){
+                var provider=providers.Find(p=>GetStr(p,"client","")==client);
+                harnessHost.Children.Add(HarnessQuotaCard(client,provider));
+            }
         }
         private string HarnessProvider(string value)
         {
@@ -2643,7 +2814,7 @@ namespace MultiToolRelayWidget
             // Only an explicit OpenCode disclosure reads response attribution.
             // The provider selected in a session is NOT evidence of a handoff.
             if(harnessEvidence==null || harnessId=="" || focusPending)return;
-            if(_demoMode){
+            if(UseDemoFixtures){
                 ShowEvidence(new Dictionary<string,object>{{"client","OpenCode"},{"id",harnessId},
                     {"previous_response_provider","multitool-local"},{"last_response_provider","opencode"},
                     {"last_response_model","deepseek-v4.1-flash"}});
@@ -2673,7 +2844,8 @@ namespace MultiToolRelayWidget
             var label=client+"   ·   "+id.Substring(Math.Max(0,id.Length-6));
             var detail=provider==""?"":HarnessProvider(provider);
             if(modelId!="")detail+=(detail==""?"":"  ·  ")+ShortModel(modelId);
-            if(detail=="")detail=T("Модель не указана","Model not reported");
+            if(detail=="")detail=client=="Codex"?T("Локальный сеанс","Local session"):
+                T("Модель не указана","Model not reported");
             var stateText=Label(HarnessState(state),12,color,true);
             var age=Label(Age(Stamp(item)),11,Dim);
             stateText.TextAlignment=age.TextAlignment=TextAlignment.Right;
@@ -2819,7 +2991,11 @@ namespace MultiToolRelayWidget
         private long nextSync;
         private void Adapter(Dictionary<string,object> input, Action<Dictionary<string,object>> callback)
         {
-            if(_demoMode) return;
+            if(_demoMode){
+                if(!IsHarnessLivePreview || !AtHarnesses)return;
+                string op=GetStr(input,"op","");
+                if(op!="harness_overview" && op!="harness_quotas" && op!="kompik_focus")return;
+            }
             ThreadPool.QueueUserWorkItem(delegate {
                 var json=new JavaScriptSerializer {MaxJsonLength=16777216};
                 Dictionary<string,object> result=null;
@@ -4162,6 +4338,7 @@ namespace MultiToolRelayWidget
         }
         private void ToggleWidget()
         {
+            if(IsHarnessLivePreview){if(AtHarnessQuotas)GoBack();else OpenHarnessQuotas();return;}
             if(_isExpanded && !folding)SetExpanded(false);
             else OpenCompact();
         }
@@ -4218,6 +4395,7 @@ namespace MultiToolRelayWidget
         private void CloseWidget() { _win.Close(); }
         public void Run()
         {
+            if(IsHarnessLivePreview && (!_demoMode || !StartHarnesses))throw new InvalidOperationException("Invalid live preview.");
             if (!_demoMode) LoadApiKey();
             var app=new Application { ShutdownMode=ShutdownMode.OnMainWindowClose };
             shell=new FrameBorder { Background=Surface,BorderBrush=BrushFromHex("#38393B"), BorderThickness=new Thickness(1) };
@@ -4278,6 +4456,10 @@ namespace MultiToolRelayWidget
                 if(e.Key==Key.Escape) {
                     if(!DismissQuota())GoBack();e.Handled=true;
                 } else if(Keyboard.Modifiers==ModifierKeys.Control) {
+                    if(IsHarnessLivePreview){
+                        if(e.Key==Key.H)ToggleWidget();
+                        e.Handled=true;return;
+                    }
                     if(e.Key==Key.F || e.Key==Key.K) {
                         if(searching && search!=null){search.Focus();search.SelectAll();}else SearchMode();
                         e.Handled=true;
@@ -4312,7 +4494,7 @@ namespace MultiToolRelayWidget
                 MoveWithPointer(CursorPixels());EndPointerMove(true);e.Handled=true;
             };
             _win.LostMouseCapture+=delegate { EndPointerMove(false); };
-            if(_demoMode) {
+            if(UseDemoFixtures) {
                 board=_json.DeserializeObject(@"{
                     ""sessions"":[
                     {""client"":""OpenCode"",""path"":""C:\\Projects\\storefront"",""title"":""Проверить корзину перед релизом"",""state"":""ask"",""kind"":""bash"",""model"":""deepseek-v4.1-flash"",""request"":{""id"":""test"",""action"":""bash"",""resources"":[""npm test -- cart/checkout.test.ts""],""message"":""Запустить тесты оформления заказа после правок в расчёте скидок.""}},
@@ -4322,7 +4504,7 @@ namespace MultiToolRelayWidget
                     {""client"":""T3"",""path"":""C:\\Projects\\storefront"",""title"":""Обновить поиск по каталогу"",""state"":""idle"",""model"":""gigachat-4""}],
                     ""issues"":[]}") as Dictionary<string,object>;
             }
-            if(_demoMode){
+            if(UseDemoFixtures){
                 int counter=0;
                 foreach(var item in GetList(board,"sessions")) {
                     item["id"]="demo"+counter;
@@ -4331,15 +4513,15 @@ namespace MultiToolRelayWidget
                     counter++;
                 }
             }
-            if(StartHarnesses)_showSettings=harnessView=true;
+            if(StartHarnesses){_showSettings=harnessView=true;harnessQuotaView=StartHarnessQuotas;}
             SetExpanded(_startExpanded || _startSettings || StartHarnesses);
-            if (_demoMode) {
+            if (UseDemoFixtures) {
                 desktop=true;
                 Receive(BuildDemoSnapshot());
                 for(int i=0;i<samples.Length;i++) samples[i]=Math.Round(12+Math.Abs(Math.Cos(i*.21)*Math.Sin(i*.85))*80);
                 if (_showToastPreview) Notice(T("Запрос завершён  ·  0:42","Request ended  ·  0:42"));
                 Refresh();
-            } else Poll();
+            } else if(!_demoMode)Poll();
             _win.SizeChanged+=delegate{QueuePositionCheck();};
             if(!capture && !_demoMode && StartInTray){
                 new WindowInteropHelper(_win).EnsureHandle();
@@ -4749,7 +4931,9 @@ try {
   $widget = New-Object MultiToolRelayWidget.WidgetApp($Root, $Port, $Demo.IsPresent, $Expanded.IsPresent, $Settings.IsPresent, $Toast.IsPresent, $Lang, $CapturePath)
   $widget.AdapterPath = Join-Path $PSScriptRoot 'relay_sessions.py'
   $widget.StartInTray = $StartInTray.IsPresent
-  $widget.StartHarnesses = $Harnesses.IsPresent
+  $widget.IsHarnessLivePreview = $HarnessLivePreview.IsPresent
+  $widget.StartHarnesses = $Harnesses.IsPresent -or $HarnessQuotas.IsPresent -or $HarnessLivePreview.IsPresent
+  $widget.StartHarnessQuotas = $HarnessQuotas.IsPresent
   $widget.Run()
 } finally {
   if ($mutex) {

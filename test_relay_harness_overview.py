@@ -23,6 +23,7 @@ class OverviewTests(unittest.TestCase):
         self.t3 = self.enterContext(patch.object(overview, "read_t3", return_value=([], set())))
         self.app = self.enterContext(patch.object(overview, "read_antigravity", return_value=None))
         self.activity = self.enterContext(patch.object(overview, "read_antigravity_activity", return_value=[]))
+        self.codex = self.enterContext(patch.object(overview, "read_codex_sessions", return_value=[]))
         # No transcript reads or decisions, even when a session needs attention.
         for name in ("transcript", "decide", "t3_decide", "api", "command"):
             guarded = self.enterContext(patch.object(relay, name, side_effect=AssertionError))
@@ -72,6 +73,14 @@ class OverviewTests(unittest.TestCase):
         self.feed.return_value = {"sessions": [session("OpenCode", linked)]}
         self.assertEqual({(x["client"], x["id"]) for x in self.snapshot()["sessions"]},
                          {("T3", "t3:ag"), ("Antigravity", other), ("OpenCode", linked)})
+
+    def test_codex_rows_do_not_scan_quota_or_expose_chat_content(self):
+        self.codex.return_value = [session("Codex", "01abc", "done", title="PRIVATE"),
+                                   session("T3", "wrong", title="PRIVATE")]
+        with patch.object(overview, "read_codex_quota", side_effect=AssertionError) as quota:
+            out = self.snapshot()
+        self.assertEqual([(r["client"], r["id"]) for r in out["sessions"]], [("Codex", "01abc")])
+        quota.assert_not_called()
 
     def test_desktop_presence_never_creates_task(self):
         for raw, expected in ((True, True), (False, False), (1, None), (None, None)):
