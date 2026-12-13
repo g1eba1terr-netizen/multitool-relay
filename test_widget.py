@@ -137,6 +137,10 @@ PROBE = r"""
                                 noHover(headerAvatar);noHover(newsTab);noHover(allTab);
                                 if(String.IsNullOrEmpty(AutomationProperties.GetHelpText(headerAvatar)))
                                     throw new Exception("mascot drag help missing");
+                                _showSettings=true;Build();
+                                if(AutomationProperties.GetHelpText(settingAction("relay-harnesses"))!="")
+                                    throw new Exception("visible harness hotkey hint returned");
+                                _showSettings=false;Build();
                                 // The read-only inspector is independent of Relay and its MultiTool quota.
                                 OpenHarnesses();
                                 if(!AtHarnesses || !GetList(harnessData,"sessions").Exists(v=>GetStr(v,"client","")=="Codex"))
@@ -147,9 +151,14 @@ PROBE = r"""
                                 foreach(string appName in new[]{"codex","antigravity","opencode","t3"}){
                                     var logoTest=Logo(appName,17) as Image;
                                     if(logoTest==null || logoTest.Source!=logos[appName] ||
-                                        widgetPart(body,"relay-harness-quota-"+appName)==null)
+                                        (widgetPart(body,"relay-harness-quota-"+appName)!=null)!=
+                                            (appName=="codex" || appName=="antigravity"))
                                         throw new Exception("missing quota brand: "+appName);
                                 }
+                                var goProvider=new Dictionary<string,object>{{"status","available"},
+                                    {"windows",new object[]{new Dictionary<string,object>{{"remaining",48}}}}};
+                                if(HarnessQuotaCard("OpenCode",goProvider)==null || HarnessQuotaCard("T3",null)!=null)
+                                    throw new Exception("quota visibility is not driven by actual data");
                                 var windowTest=new Dictionary<string,object>();
                                 if(HarnessQuotaWindow(windowTest,false)!=null)throw new Exception("missing quota became 0%");
                                 windowTest["remaining"]=0;

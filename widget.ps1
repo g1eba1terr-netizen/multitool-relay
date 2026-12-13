@@ -2502,7 +2502,8 @@ namespace MultiToolRelayWidget
             var b=ListButton(title,action,Ink);
             b.Height=32;b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.Padding=new Thickness(1,0,3,0);
             var text=Label(hint,key?11:12,Dim);
-            FrameworkElement extra=key?(FrameworkElement)Box(text,Layer,6,new Thickness(7,2,7,2)):text;
+            FrameworkElement extra=key && hint!=""?(FrameworkElement)Box(text,Layer,6,new Thickness(7,2,7,2)):text;
+            if(hint=="")extra.Visibility=Visibility.Collapsed;
             extra.VerticalAlignment=VerticalAlignment.Center;
             b.Content=Line(Prefix(Glyph(icon,Dim,16),Label(title,13,Ink,true),8),extra,28);
             AutomationProperties.SetAutomationId(b,id);
@@ -2557,7 +2558,7 @@ namespace MultiToolRelayWidget
             body.Children.Add(SettingsCard(bridge,"relay-settings-bridge"));
 
             var actions=Stack(false);
-            actions.Children.Add(SettingsCommand("relay-harnesses","terminal",T("Харнессы","Harnesses"),"Ctrl + H",OpenHarnesses));
+            actions.Children.Add(SettingsCommand("relay-harnesses","terminal",T("Харнессы","Harnesses"),"",OpenHarnesses));
             actions.Children.Add(SettingsCommand("relay-journal","stream",T("Журнал Relay","Relay log"),"Ctrl + L",delegate{OpenRelayJournal(true);}));
             actions.Children.Add(SettingsCommand("relay-hide-tray","hide",T("Скрыть в трей","Hide in tray"),"Ctrl + Shift + M",delegate{_win.Hide();}));
             // Exit closes only the widget. It never cancels running bridge requests.
@@ -2740,12 +2741,8 @@ namespace MultiToolRelayWidget
                     var line=HarnessQuotaWindow(record,restricted);
                     if(line!=null)rows.Children.Add(line);
                 }
-            string caption="";
-            if(restricted)caption=T("Доступ ограничен","Access restricted");
-            else if(status=="not_configured")caption=client=="OpenCode"?
-                T("OpenCode Go не подключён","OpenCode Go not linked"):T("Нужен ","Requires ")+client+" CLI";
-            else if(status=="unsupported")caption=T("Квоту задаёт провайдер","Quota set by provider");
-            else if(rows.Children.Count==0)caption=T("Нет данных","Unavailable");
+            if(rows.Children.Count==0)return null;
+            string caption=restricted?T("Доступ ограничен","Access restricted"):"";
             string source=client=="OpenCode" && (status=="available" || restricted)?" Go":
                 (client=="Codex" || client=="Antigravity") && status!="not_configured"?" CLI":"";
             var name=Prefix(Logo(client,19),Label(client+source,13,Ink,true));
@@ -2768,8 +2765,12 @@ namespace MultiToolRelayWidget
             }
             foreach(string client in new[]{"Codex","Antigravity","OpenCode","T3"}){
                 var provider=providers.Find(p=>GetStr(p,"client","")==client);
-                harnessHost.Children.Add(HarnessQuotaCard(client,provider));
+                var card=HarnessQuotaCard(client,provider);
+                if(card!=null)harnessHost.Children.Add(card);
             }
+            if(harnessHost.Children.Count==0)
+                harnessHost.Children.Add(SettingsCard(Paragraph(T("Нет доступных квот. Обновлю через минуту.",
+                    "No available quotas. Retrying in a minute."),13,Dim),"relay-harness-quota-empty"));
         }
         private string HarnessProvider(string value)
         {
