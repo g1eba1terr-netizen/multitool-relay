@@ -258,8 +258,78 @@ def t3_decide(sid,expected,decision):
 
 
 
-def t3_list(warnings=None):
+def _kompik_model_id(value):
+    # A provider-qualified model may contain a slash (e.g. vendor/name).
+    # Do not forward arbitrary JSON objects, paths or URIs to the widget.
+    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:+/-]{0,199}", value)
+            and ".." not in value and "//" not in value and ":/" not in value):
+        return value
+    return ""
+
+
+def _kompik_provider_id(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,149}", value))
+
+
+def _kompik_t3_list(warnings):
+    """T3 Relay projection for Compic: query no chat text or permission content."""
+    db = database()
+    try:
+        db.execute("begin")
+        sessions, linked = [], set()
+        # Keep visibility and activity rules aligned with t3_list. Do not fetch
+        # payloads or join messages, files or checkpoints just to discard them.
+        for row in db.execute(f"""
+            select t.thread_id, t.provider_instance_id, t.updated_at,
+                   case when json_valid(t.payload_json)
+                       then json_extract(t.payload_json, '$.modelSelection.model') end model,
+                   r.status state, r.completed_at,
+                   case when json_valid(r.payload_json)
+                       then json_extract(r.payload_json, '$.startedAt') end started,
+                   p.kind pending, p.created_at asked_at
+            from {PREFIX}threads t
+            join projection_projects x on t.project_id=x.project_id
+                and x.archived_at is null and x.deleted_at is null and x.workspace_root<>''
+            left join {PREFIX}runs r on r.run_id=(
+                select run_id from {PREFIX}runs where thread_id=t.thread_id order by ordinal desc limit 1)
+            left join {PREFIX}runtime_requests p on p.rowid=(
+                select rowid from {PREFIX}runtime_requests where thread_id=t.thread_id
+                and resolved_at is null and status not in ('resolved','cancelled','expired','failed')
+                order by created_at desc limit 1)
+            where t.provider_instance_id='multitool-opencode'
+              and t.deleted_at is null and t.archived_at is null order by t.updated_at desc"""):
+            try:
+                sid = ident(row["thread_id"])
+            except ValueError:
+                warnings.append("T3:partial")
+                continue
+            state = row["state"]
+            running = state in ("running", "started", "queued", "active", "in_progress", "pending", "starting")
+            updated = max(epoch_ms(row["asked_at"]), epoch_ms(row["completed_at"]),
+                          epoch_ms(row["started"])) or epoch_ms(row["updated_at"])
+            name = _kompik_model_id(row["model"])
+            sessions.append(dict(client="T3", id=sid, provider=row["provider_instance_id"],
+                                 model=name.rsplit("/", 1)[-1],
+                                 updated=updated, state="ask" if row["pending"] else "running" if running else
+                                 "failed" if state=="failed" else "done" if state=="completed" else "idle"))
+        for (native,) in db.execute(f"""
+            select case when json_valid(payload_json)
+                then json_extract(payload_json, '$.nativeThreadRef.nativeId') end
+            from {PREFIX}provider_threads where provider_instance_id='multitool-opencode'"""):
+            if native:
+                try:
+                    linked.add(ident(native))
+                except ValueError:
+                    warnings.append("T3:partial")
+        return sessions, [], linked
+    finally:
+        db.close()
+
+
+def t3_list(warnings=None, *, metadata_only=False):
     warnings = warnings if warnings is not None else []
+    if metadata_only:
+        return _kompik_t3_list(warnings)
     db = database()
     try:
         db.execute("begin")
@@ -342,10 +412,13 @@ def t3_list(warnings=None):
         db.close()
 
 
-def oc_item(item, active=None):
+def oc_item(item, active=None, *, include_native=False):
     model = item.get("model") or {}
     stamp = item["time"]
-    if model.get("providerID") != PROVIDER or item.get("parentID") or stamp.get("archived") or stamp.get("deleted"):
+    provider = model.get("providerID")
+    if item.get("parentID") or stamp.get("archived") or stamp.get("deleted"):
+        return None
+    if provider != PROVIDER and (not include_native or not _kompik_provider_id(provider)):
         return None
     sid = ident(item["id"])
     busy = epoch_ms(stamp.get("busy"))
@@ -357,14 +430,21 @@ def oc_item(item, active=None):
     ended = idle if not running and idle >= busy else 0
     outcome = item.get("outcome") if not running and idle >= busy else None
     state = "running" if running else "done" if outcome == "succeeded" else "failed" if outcome == "failed" else "idle"
-    return dict(client="OpenCode", id=sid, title=item.get("title") or "", model=model["id"],
+    row = dict(client="OpenCode", id=sid, title=item.get("title") or "", model=model["id"],
                 path=(item.get("location") or {}).get("directory", ""),
                 started=started, ended=ended, updated=ended or started or epoch_ms(stamp.get("updated")),
                 viewed=epoch_ms(stamp.get("viewed")), variant=model.get("variant") or "",
                 branch="", preview="", state=state)
+    if include_native:
+        row.update(provider=provider, model=_kompik_model_id(row["model"]), title="", path="", variant="")
+        # A native row is observational only, even when it has a live request.
+        row["read_only"] = provider != PROVIDER
+        if active is None:
+            row.update(state="unknown", started=0, ended=0, updated=epoch_ms(stamp.get("updated")))
+    return row
 
 
-def oc_list(warnings=None):
+def oc_list(warnings=None, *, include_native=False):
     warnings = warnings if warnings is not None else []
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         recent = pool.submit(api, "session?limit=60")
@@ -401,14 +481,14 @@ def oc_list(warnings=None):
         sessions = []
         for item in items:
             try:
-                row = oc_item(item, active)
+                row = oc_item(item, active, include_native=include_native)
                 if row:
                     sessions.append(row)
             except (AttributeError, KeyError, ValueError, TypeError):
                 warnings.append("OpenCode:partial")
         # A failed or stale permission lookup must not hide all other sessions.
         checks = [(row, pool.submit(api, "session/"+row["id"]+"/permission"))
-                  for row in sessions if row["state"]=="running"]
+                  for row in sessions if row["state"]=="running" and not row.get("read_only")]
         for row, job in checks:
             try:
                 pending = job.result()
@@ -417,17 +497,24 @@ def oc_list(warnings=None):
                     if request.get("sessionID") != row["id"]:
                         raise StaleRequest()
                     ident(request.get("id"))
-                    row.update(state="ask", request=request, kind=request.get("action"))
+                    if include_native:
+                        row["state"] = "ask"
+                    else:
+                        row.update(state="ask", request=request, kind=request.get("action"))
             except Exception:
                 warnings.append("OpenCode:permissions")
     return sessions, list(dict.fromkeys(s["path"] for s in sessions if s["path"])), set()
 
 
-def board():
+def board(*, include_native=False):
     sessions, issues, projects, linked = [], [], {}, set()
     warnings = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = {"T3":pool.submit(t3_list, warnings), "OpenCode":pool.submit(oc_list, warnings)}
+        opencode = (pool.submit(oc_list, warnings, include_native=True) if include_native
+                    else pool.submit(oc_list, warnings))
+        t3 = (pool.submit(t3_list, warnings, metadata_only=True) if include_native
+              else pool.submit(t3_list, warnings))
+        jobs = {"T3":t3, "OpenCode":opencode}
         for name, job in jobs.items():
             try:
                 items, projects[name], refs = job.result()
@@ -438,6 +525,84 @@ def board():
     sessions = [s for s in sessions if s["client"]=="T3" or s["id"] not in linked]
     sessions.sort(key=lambda s: ({"ask":0,"running":1}.get(s["state"],2), -s["updated"]))
     return dict(sessions=sessions, projects=projects, issues=issues, warnings=sorted(set(warnings)))
+
+
+def kompik_list():
+    """Experimental metadata feed; no chat text, paths, or permission payloads."""
+    result = board(include_native=True)
+    fields = ("client", "id", "model", "provider", "state", "updated")
+    rows = {}
+    for item in result["sessions"]:
+        key = item["client"], item["id"]
+        if key not in rows:
+            rows[key] = {k: item[k] for k in fields if k in item}
+    return dict(sessions=list(rows.values()), issues=result["issues"], warnings=result["warnings"])
+
+
+def kompik_focus(sid):
+    """Read the last confirmed provider for one visible OpenCode session.
+
+    OpenCode 2.x returns newest-first messages, scoped by the route (the
+    individual messages need not have sessionID). A selection, start timestamp
+    or failed attempt with zero output is not evidence of a model response.
+    This deliberately never calls transcript() or infers anything from text.
+    """
+    if not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,120}", sid):
+        raise ValueError("invalid OpenCode id")
+    if conversation_origins("OpenCode", sid) != [sid]:
+        return {"error": "missing_session"}
+    route = "session/" + sid
+    session = api(route)
+    when = session.get("time") if isinstance(session, dict) else None
+    if (not isinstance(when, dict) or session.get("id") != sid or session.get("parentID")
+            or when.get("archived") or when.get("deleted")):
+        return {"error": "missing_session"}
+
+    result = {"client": "OpenCode", "id": sid}
+    messages = api(route + "/message?limit=8")
+    if (not isinstance(messages, list) or len(messages) > 8
+            or any(not isinstance(m, dict) or m.get("sessionID", sid) != sid for m in messages)):
+        return {"error": "unavailable"}
+
+    previous_at = None
+    for message in messages:
+        if message.get("type") != "assistant":
+            continue
+        stamp = message.get("time")
+        tokens = message.get("tokens")
+        first = epoch_ms(stamp.get("firstToken")) if isinstance(stamp, dict) else 0
+        output = tokens.get("output") if isinstance(tokens, dict) else None
+        if not first and not (type(output) is int and output > 0):
+            continue
+
+        # Do not jump over a response without reliable attribution or invent
+        # a transition across an unsupported provider/ambiguous time order.
+        model = message.get("model")
+        provider = model.get("providerID") if isinstance(model, dict) else None
+        if not _kompik_provider_id(provider):
+            break
+        if not isinstance(stamp, dict):
+            break
+        created = epoch_ms(stamp.get("created"))
+        completed = epoch_ms(stamp.get("completed"))
+        at = first or completed or epoch_ms(stamp.get("streamed"))
+        if not at or at < created or (completed and at > completed):
+            break
+        if previous_at is not None and at > previous_at:
+            return {"client": "OpenCode", "id": sid}
+        if at == previous_at:
+            break
+        previous_at = at
+        if "last_response_provider" not in result:
+            result.update(last_response_provider=provider, last_response_at=at)
+            name = _kompik_model_id(model.get("id"))
+            if name:
+                result["last_response_model"] = name
+        elif provider != result["last_response_provider"]:
+            # Consecutive tool calls can all be served by the same provider.
+            result["previous_response_provider"] = provider
+            break
+    return result
 
 
 def text_parts(parts, kinds):
@@ -600,6 +765,18 @@ def handle(req):
     op=req["op"]
     if op=="list":
         return board()
+    if op=="harness_overview":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("relay_harness_overview", ROOT / "relay_harness_overview.py")
+        source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source)
+        return source.read_overview(sys.modules[__name__])
+    if op=="kompik_list":
+        return kompik_list()
+    if op=="kompik_focus":
+        if req.get("client", "OpenCode") != "OpenCode":
+            raise ValueError("invalid focus client")
+        return kompik_focus(req["id"])
     if op=="source_target":
         return source_target(req["id"],req.get("harness",""))
     if req.get("client") not in CLIENTS:

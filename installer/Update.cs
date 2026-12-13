@@ -21,7 +21,8 @@ internal sealed partial class Setup {
     const string UpdateAsset="MultiTool-Relay-Setup.exe";
     const int PackageLimit=128*1024*1024;
     static readonly string[] Modules={"worker.mjs","engine.mjs","legacy-engine.mjs","bridge.py",
-                                      "widget.ps1","widget-icons.json","relay_sessions.py"};
+                                      "widget.ps1","widget-icons.json","relay_sessions.py",
+                                      "relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py"};
     static readonly string[] Updatable={"widget.ps1","widget-icons.json","relay_sessions.py"};
     static readonly string[] Extras={"LICENSE","THIRD_PARTY_NOTICES.md","PYTHON-NOTICE.txt",
                                      "relay-windows-guide.html","payload-manifest.json"};

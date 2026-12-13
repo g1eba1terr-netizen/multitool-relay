@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert a['providers']['fake']['name']=='Other'
     assert len(read(multi)['plugin'])==2
     assert (root/'enabled').is_file() and (root/'widget.ps1').is_file()
-    for module in ('widget.ps1', 'widget-icons.json', 'relay_sessions.py'):
+    for module in ('widget.ps1', 'widget-icons.json', 'relay_sessions.py', 'relay_harness_overview.py','relay_t3_native.py','relay_antigravity.py','relay_antigravity_activity.py'):
         assert (root/module).read_bytes()==(src/module).read_bytes()
     print('PASS clean installation',flush=True)
     if len(sys.argv)>1:

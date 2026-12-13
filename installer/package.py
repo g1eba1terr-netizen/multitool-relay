@@ -8,7 +8,7 @@ BASE=Path(__file__).resolve().parent
 REPO=BASE.parent
 PYTHON_SHA='52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964'
 FILES=('setup_global.py','opencode_cli.py','bridge.py','worker.mjs','engine.mjs','legacy-engine.mjs',
-       'widget.ps1','widget-icons.json','relay_sessions.py','LICENSE','THIRD_PARTY_NOTICES.md','requirements-lock.txt')
+       'widget.ps1','widget-icons.json','relay_sessions.py','relay_harness_overview.py','relay_t3_native.py','relay_antigravity.py','relay_antigravity_activity.py','LICENSE','THIRD_PARTY_NOTICES.md','requirements-lock.txt')
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()

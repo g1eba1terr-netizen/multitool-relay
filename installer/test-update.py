@@ -19,7 +19,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 ASSET = "MultiTool-Relay-Setup.exe"
 MODS = ("worker.mjs", "engine.mjs", "legacy-engine.mjs", "bridge.py",
-        "widget.ps1", "widget-icons.json", "relay_sessions.py")
+        "widget.ps1", "widget-icons.json", "relay_sessions.py", "relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py")
 EXTRAS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "PYTHON-NOTICE.txt", "relay-windows-guide.html")
 OLD, NEW = "v0.1.0-beta.9", "v0.1.0-beta.10"
 
@@ -128,7 +128,7 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None):
     assert str(folder / "local") in source and 'RelayTest' in source and 'RelaySandbox' in update
     (directory / "Setup.cs").write_text(source, encoding="utf-8")
     (directory / "Update.cs").write_text(update, encoding="utf-8")
-    payload = {name: ((tag if name not in MODS[:4] else "unchanged") + ":" + name).encode() for name in MODS + EXTRAS}
+    payload = {name: ((tag if name in EXTRAS or name in {"widget.ps1","widget-icons.json","relay_sessions.py"} else "unchanged") + ":" + name).encode() for name in MODS + EXTRAS}
     if dependencies==b"new bridge":
         payload["bridge.py"]=dependencies
         dependencies=b"runtime"

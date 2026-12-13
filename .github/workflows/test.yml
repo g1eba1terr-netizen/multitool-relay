@@ -33,6 +33,12 @@ jobs:
             python -B $test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Read-only harness tests
+        shell: pwsh
+        run: python -I -B -m unittest discover -s . -p 'test_relay*.py'
+      - name: OpenCode native observation
+        shell: pwsh
+        run: python -B -m unittest test_kompik_sessions
       - name: Offline updater tests (ephemeral RSA key, isolated profile)
         shell: pwsh
         run: python -I -B installer/test-update.py
