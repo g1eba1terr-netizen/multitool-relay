@@ -242,7 +242,7 @@ def _failure(code):
     return {"quota": [], "warning": "antigravity_" + code}
 
 
-def read_quota(timeout=8.0):
+def read_quota(timeout=25.0):
     """A single deadline covers verification, the version gate and the report."""
     if type(timeout) not in (float, int) or not 0 < timeout <= 60:
         return _failure("timeout")
