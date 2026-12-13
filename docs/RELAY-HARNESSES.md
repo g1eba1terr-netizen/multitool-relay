@@ -25,21 +25,17 @@ previous behavior and remains the only feed for the existing chat controls.
 
 ## Open the view
 
-In the expanded Relay widget, open **Settings > Harnesses**, or press
-**Ctrl+H** from Home or Settings. The bridge and existing session views are
-unchanged. This page polls only while visible. OpenCode rows may be expanded
-to read metadata for the last confirmed answer; this is not inferred from
-the session's selected model. Native approvals must still be answered in
-the original application.
-
-The Antigravity Desktop source is local session-summary metadata, not an
-estimate from process activity. The app-running flag is separate from the
-conversation rows. The [Antigravity CLI usage command](https://antigravity.google/docs/cli/commands/usage/)
-is not invoked by this view.
+The expanded widget shows **New · History · Quotas** in one navigation bar.
+Use **History** (or Ctrl+H) for recent local sessions from all supported
+harnesses. **New** also includes confirmed running sessions and sessions
+waiting for input. Relay entries keep their original transcript, actions
+and notification state; identical native observations are not added again.
+Native entries are read-only. OpenCode details display the latest confirmed
+response provider when available, not the selected model.
 
 ## Harness quotas
 
-Open **Harnesses > Quotas**. This is a separate on-demand query and does not
+Open **Quotas** next to **History**. This is a separate on-demand query and does not
 run on the normal Relay screen, when reading sessions, or when the quota page
 is closed.
 
@@ -53,7 +49,7 @@ is closed.
   or unlimited. Zen budgets and arbitrary provider quotas are not inferred.
 - **T3:** quotas are provider-specific; Relay does not reuse another
   provider's percentage as a global T3 quota.
-- **MultiTool:** its original quota indicator remains in the existing place.
+- **MultiTool:** its existing quota reading is also shown here when it has current values.
 
 ## Live side-by-side preview
 

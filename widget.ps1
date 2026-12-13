@@ -818,7 +818,10 @@ namespace MultiToolRelayWidget
         private bool openToRight, positionQueued;
         private Point? expandedAnchor;
         private string headerAvatarKey="";
-        private Button allTab, newsTab, hiddenTab, clearButton;
+        private Button allTab, newsTab, hiddenTab, clearButton, quotasTab;
+        private int historyCount, newsCount;
+        private bool homeQuota;
+        private Dictionary<string,object> nativeBoard, nativeFocus;
         private StackPanel mini, meterLogo;
         private TextBox search,detail;
         private readonly Dictionary<string,long> seen=new Dictionary<string,long>();
@@ -830,7 +833,7 @@ namespace MultiToolRelayWidget
             long n;long.TryParse(GetStr(s,key,"0"),out n);return n;
         }
         private static long NowMs {get{return (long)(DateTime.UtcNow-new DateTime(1970,1,1)).TotalMilliseconds;}}
-        private bool IsHome {get{return _isExpanded && !_showSettings && !streamView && focused==null;}}
+        private bool IsHome {get{return _isExpanded && !_showSettings && !streamView && focused==null && nativeFocus==null;}}
         private bool narrowDisplay, opensUp;
         private DockPanel headerRow, windowLayout;
         private ScrollViewer panelScroll;
@@ -845,6 +848,10 @@ namespace MultiToolRelayWidget
         private string TitleOf(Dictionary<string,object> s)
         {
             string title=GetStr(s,"title","").Trim().Replace("\n"," ").Replace("\r"," ");
+            if(title=="" && IsNativeRow(s)){
+                string id=GetStr(s,"id","");
+                return GetStr(s,"client","")+" · "+id.Substring(Math.Max(0,id.Length-6));
+            }
             return title==""?T("Без названия","Untitled"):title;
         }
         private string Project(Dictionary<string,object> s)
@@ -968,6 +975,8 @@ namespace MultiToolRelayWidget
         private void GoBack()
         {
             if(armed!=""){armed=feedback="";Refresh();return;}
+            if(homeQuota){CloseHomeQuotas();return;}
+            if(nativeFocus!=null){nativeFocus=null;Build();return;}
             if(AtHarnesses){
                 if(harnessQuotaView){harnessQuotaView=false;Build();return;}
                 if(IsHarnessLivePreview){CloseWidget();return;}
@@ -987,7 +996,7 @@ namespace MultiToolRelayWidget
         private void ShowMainScreen()
         {
             sourceReturn=false;opened=null;page=1;filter="";searching=false;savedOffset=0;
-            Home();
+            homeQuota=false;nativeFocus=null;Home();
         }
         private void ReturnToStream()
         {
@@ -999,6 +1008,7 @@ namespace MultiToolRelayWidget
             var b=ActionButton("",delegate{
                 DismissQuota();
                 savedOffset=0;
+                if(homeQuota){page=index;CloseHomeQuotas();return;}
                 if(page!=index){
                     shell.StartPage(PageStart(),opensUp);
                     page=index;DrawCards(true);
@@ -1007,6 +1017,16 @@ namespace MultiToolRelayWidget
             },Soft,null,1);
             b.Padding=new Thickness(10,0,10,0);
             return b;
+        }
+        private void OpenHomeQuotas()
+        {
+            if(!IsHome || homeQuota)return;
+            homeQuota=true;_showSettings=harnessView=harnessQuotaView=true;Build();
+        }
+        private void CloseHomeQuotas()
+        {
+            if(!homeQuota)return;
+            homeQuota=_showSettings=harnessView=harnessQuotaView=false;Build();
         }
         private Grid SettingsHeader()
         {
@@ -1044,13 +1064,31 @@ namespace MultiToolRelayWidget
         {
             var controls=Stack(true);
             FrameworkElement heading;
-            if(IsHome){
+            if(IsHome || homeQuota){
                 allTab=TabButton(0);newsTab=TabButton(1);hiddenTab=TabButton(2);
+                AutomationProperties.SetAutomationId(allTab,"relay-tab-history");
+                AutomationProperties.SetAutomationId(newsTab,"relay-tab-new");
+                quotasTab=ActionButton(T("Квоты","Quotas"),OpenHomeQuotas,homeQuota?Ink:Dim,T("Квоты","Quotas"),1);
+                ((StateButton)quotasTab).UpdateActive(homeQuota);
+                quotasTab.Background=homeQuota?BrushFromHex("#292A2F"):Clear;
+                quotasTab.Padding=new Thickness(5,0,5,0);
+                AutomationProperties.SetAutomationId(quotasTab,"relay-tab-quotas");
                 clearButton=Icon("read",T("Отметить просмотренными","Mark all read"),Acknowledge);
-                var tabs=ButtonGroup(newsTab,allTab,hiddenTab,clearButton);
-                heading=sourceReturn?Prefix(Icon("back",T("Назад к потоку Relay","Back to Relay stream"),ReturnToStream),tabs,2):(FrameworkElement)tabs;
-                controls.Children.Add(Icon("search",T("Поиск  Ctrl+F","Search  Ctrl+F"),SearchMode));
-                controls.Children.Add(SettingsButton());
+                var tabs=ButtonGroup(newsTab,allTab,quotasTab,hiddenTab,clearButton);
+                heading=sourceReturn && !homeQuota?Prefix(Icon("back",T("Назад к потоку Relay","Back to Relay stream"),ReturnToStream),tabs,2):(FrameworkElement)tabs;
+                if(homeQuota){
+                    SetTab(allTab,0,T("История","History"),historyCount);
+                    SetTab(newsTab,1,T("Новые","New"),newsCount);
+                    hiddenTab.Visibility=clearButton.Visibility=Visibility.Collapsed;
+                } else {
+                    controls.Children.Add(Icon("search",T("Поиск  Ctrl+F","Search  Ctrl+F"),SearchMode));
+                    controls.Children.Add(SettingsButton());
+                }
+            } else if(nativeFocus!=null){
+                var back=ActionButton("",GoBack,Soft,T("К истории","Back to history"));
+                back.Content=Prefix(Glyph("back",Soft,17),Label(T("К списку","Back to list"),13,Ink,true),6);
+                AutomationProperties.SetAutomationId(back,"relay-native-back");
+                heading=back;
             } else if(_showSettings) {
                 heading=SettingsHeader();
             } else if(streamView) {
@@ -1142,6 +1180,7 @@ namespace MultiToolRelayWidget
                 if(AtHarnesses) HarnessPanel();
                 else if(_showSettings) SettingsPanel();
                 else if(streamView)Dashboard();
+                else if(nativeFocus!=null)NativeSessionPanel();
                 else if(focused!=null)SessionDetail();
                 else SessionPanel();
                 windowLayout.Children.Add(panelScroll);
@@ -1354,6 +1393,7 @@ namespace MultiToolRelayWidget
         private void ResetHomeView()
         {
             ResetStreamView();streamView=false;journalFromSettings=false;
+            homeQuota=false;nativeFocus=null;
         }
         private void OpenRelayJournal(bool fromSettings)
         {
@@ -1439,7 +1479,7 @@ namespace MultiToolRelayWidget
                 filter=field.Text;hint.Visibility=Visible(filter=="");
                 savedOffset=0;DrawCards(true);sessionScroll.ScrollToTop();
             };
-            search.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Enter && firstHit!=null){e.Handled=true;Inspect(firstHit);}};
+            search.KeyDown+=delegate(object sender,KeyEventArgs e){if(e.Key==Key.Enter && firstHit!=null){e.Handled=true;if(IsNativeRow(firstHit))OpenNativeSession(firstHit);else Inspect(firstHit);}};
             return Line(input,Icon("close",T("Закрыть поиск","Close search"),SearchMode),42);
         }
         private void SessionPanel()
@@ -1667,7 +1707,7 @@ namespace MultiToolRelayWidget
         }
         private void ReadQuotasIfDue()
         {
-            if(_demoMode || !_win.IsVisible || !IsHome || quotaReading || watch.ElapsedMilliseconds<nextQuotaRead)return;
+            if(_demoMode || !_win.IsVisible || (!IsHome && !homeQuota) || quotaReading || watch.ElapsedMilliseconds<nextQuotaRead)return;
             quotaReading=true;
             ThreadPool.QueueUserWorkItem(delegate{
                 Dictionary<string,object> data=null;
@@ -1677,6 +1717,7 @@ namespace MultiToolRelayWidget
                     quotaReading=false;nextQuotaRead=watch.ElapsedMilliseconds+1000;
                     windowQuotas=data;
                     if(IsHome)DrawQuotas(snap);
+                    else if(homeQuota && MultiToolQuotaKey()!=multiToolQuotaKey)DrawHarnessQuotas();
                 }));
             });
         }
@@ -1765,12 +1806,13 @@ namespace MultiToolRelayWidget
         }
         private void SetTab(Button b,int index,string label,int count)
         {
-            string key=label+" "+count+" "+page;
+            string key=label+" "+count+" "+page+" "+homeQuota;
             if(key.Equals(b.Tag))return;
             b.Tag=key;
-            ((StateButton)b).UpdateActive(page==index);
-            b.Background=page==index?BrushFromHex("#292A2F"):Clear;
-            b.Foreground=page==index?Ink:Dim;
+            bool selected=!homeQuota && page==index;
+            ((StateButton)b).UpdateActive(selected);
+            b.Background=selected?BrushFromHex("#292A2F"):Clear;
+            b.Foreground=selected?Ink:Dim;
             b.Content=Stack(true,Label(label,12,b.Foreground,true),Label("  "+count,12,index==1 && count>0?Amber:b.Foreground,true));
             if(index==2)b.Content=Prefix(Glyph("hide",page==2?Ink:Dim,15),Label(count.ToString(),12,Dim,true),4);
             b.Padding=new Thickness(5,0,5,0);
@@ -1973,8 +2015,60 @@ namespace MultiToolRelayWidget
             panel.Tag=failed?"relay-result/failed":"relay-result/done";
             return panel;
         }
+        private static bool IsNativeRow(Dictionary<string,object> item)
+        {
+            return item!=null && item.ContainsKey("native_observation");
+        }
+        private List<Dictionary<string,object>> UnifiedSessions()
+        {
+            var merged=new List<Dictionary<string,object>>(GetList(board,"sessions"));
+            var identities=new HashSet<string>(merged.ConvertAll(x=>Identity(x)),StringComparer.Ordinal);
+            foreach(var item in GetList(nativeBoard,"sessions")){
+                if(!identities.Add(Identity(item)))continue; // Keep Relay transcript, controls and notification state.
+                var native=new Dictionary<string,object>(item){{"native_observation",true}};
+                merged.Add(native);
+            }
+            return merged;
+        }
+        private void OpenNativeSession(Dictionary<string,object> item)
+        {
+            if(!IsHome)return;
+            nativeFocus=item;Build();
+        }
+        private void NativeSessionPanel()
+        {
+            var item=nativeFocus;
+            string client=GetStr(item,"client",""), id=GetStr(item,"id","");
+            var content=Stack(false,Prefix(Logo(client,20),Label(TitleOf(item),14,Ink,true),8),
+                Label(HarnessState(GetStr(item,"state","")),12,Soft));
+            string prov=GetStr(item,"provider",""), model=GetStr(item,"model","");
+            if(prov!="")content.Children.Add(Label(HarnessProvider(prov),12,Dim));
+            if(model!="")content.Children.Add(Label(ShortModel(model),12,Dim));
+            body.Children.Add(SettingsCard(content,"relay-native-session"));
+            if(client!="OpenCode" || !id.StartsWith("ses_",StringComparison.Ordinal))return;
+            harnessId=id;
+            harnessEvidence=Paragraph(T("Проверяю ответ…","Checking response…"),12,Mint);
+            body.Children.Add(SettingsCard(harnessEvidence,"relay-native-response-evidence"));
+            if(UseDemoFixtures){ShowEvidence(new Dictionary<string,object>{{"client","OpenCode"},{"id",id},{"last_response_provider","opencode"}});return;}
+            int version=generation;
+            Adapter(new Dictionary<string,object>{{"op","kompik_focus"},{"client",client},{"id",id}},delegate(Dictionary<string,object> data){
+                if(generation==version && nativeFocus==item && _win.IsVisible && !_closing)ShowEvidence(data);
+            });
+        }
+        private FrameworkElement NativeSessionRow(Dictionary<string,object> item)
+        {
+            string client=GetStr(item,"client",""), model=GetStr(item,"model",""), state=GetStr(item,"state","");
+            var tint=state=="running"?Blue:state=="ask"?Amber:state=="failed"?Rose:Dim;
+            var row=ListButton(TitleOf(item),delegate{OpenNativeSession(item);},Ink);
+            row.Height=46;row.Padding=new Thickness(8,0,8,0);row.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            var title=Stack(false,Label(TitleOf(item),13,Ink,true),Label(model==""?Age(Stamp(item)):ShortModel(model)+"  ·  "+Age(Stamp(item)),12,Dim));
+            row.Content=Line(Prefix(Logo(client,20),title,9),Label(HarnessState(state),12,tint),41);
+            AutomationProperties.SetAutomationId(row,"relay-native-session-row");
+            return row;
+        }
         private FrameworkElement HistoryRow(Dictionary<string,object> item)
         {
+            if(IsNativeRow(item))return NativeSessionRow(item);
             if(page==1 && IsResult(item) && Unread(item) && !hidden.Contains(Identity(item)))return ResultNotice(item);
             string source=GetStr(item,"client",""),state=GetStr(item,"state","");
             bool restore=hidden.Contains(Identity(item));
@@ -2030,7 +2124,7 @@ namespace MultiToolRelayWidget
         private void DrawCards(bool force=false)
         {
             homeBusy=busy;homeOffline=connectionLost;
-            var items=GetList(board,"sessions");
+            var items=UnifiedSessions();
             var key=new StringBuilder(filter+"|"+page+":"+syncFailed+":"+(board==null)+":"+DateTime.Now.Minute+":"+busy+":"+connectionLost);
             var issues=board!=null && board.ContainsKey("issues")?board["issues"] as IList:null;
             var warnings=board!=null && board.ContainsKey("warnings")?board["warnings"] as IList:null;
@@ -2042,7 +2136,8 @@ namespace MultiToolRelayWidget
             int total=0,news=0,mutedCount=0,canRead=0;
             firstHit=null;
             foreach(var item in items) {
-                bool muted=hidden.Contains(Identity(item)),unread=Unread(item);
+                bool native=IsNativeRow(item);
+                bool muted=hidden.Contains(Identity(item)),unread=!native && Unread(item);
                 string state=GetStr(item,"state","");
                 bool active=state=="running" || state=="ask";
                 bool inNews=active || unread;
@@ -2067,8 +2162,8 @@ namespace MultiToolRelayWidget
                     key.Append('|').Append(ResultStamp(item)).Append('|').Append(intro.Length).Append(':').Append(intro);
                     if(GetInt(item,"files",0)>0)key.Append('|').Append(GetInt(item,"additions",0)).Append('|').Append(GetInt(item,"deletions",0));
                 }
-                if(page==1 && !muted && state=="ask")asks.Add(item);
-                else if(page==1 && !muted && state=="running")tiles.Add(item);
+                if(page==1 && !native && !muted && state=="ask")asks.Add(item);
+                else if(page==1 && !native && !muted && state=="running")tiles.Add(item);
                 else past.Add(item);
             }
             past.Sort(delegate(Dictionary<string,object> left,Dictionary<string,object> right){
@@ -2077,6 +2172,7 @@ namespace MultiToolRelayWidget
             });
             // Enter follows the visual order, not the incoming order of the session snapshot.
             firstHit=asks.Count>0?asks[0]:tiles.Count>0?tiles[0]:past.Count>0?past[0]:null;
+            historyCount=total;newsCount=news;
             SetTab(allTab,0,T("История","History"),total);SetTab(newsTab,1,T("Новые","New"),news);
             SetTab(hiddenTab,2,T("Скрытые","Hidden"),mutedCount);
             hiddenTab.Visibility=Visible(mutedCount>0 || page==2);
@@ -2558,7 +2654,6 @@ namespace MultiToolRelayWidget
             body.Children.Add(SettingsCard(bridge,"relay-settings-bridge"));
 
             var actions=Stack(false);
-            actions.Children.Add(SettingsCommand("relay-harnesses","terminal",T("Харнессы","Harnesses"),"",OpenHarnesses));
             actions.Children.Add(SettingsCommand("relay-journal","stream",T("Журнал Relay","Relay log"),"Ctrl + L",delegate{OpenRelayJournal(true);}));
             actions.Children.Add(SettingsCommand("relay-hide-tray","hide",T("Скрыть в трей","Hide in tray"),"Ctrl + Shift + M",delegate{_win.Hide();}));
             // Exit closes only the widget. It never cancels running bridge requests.
@@ -2646,16 +2741,20 @@ namespace MultiToolRelayWidget
             if(AtHarnessQuotas){PollHarnessQuotas();return;}
             // One request in flight, only while on screen. Do not let a late
             // adapter response replace a newer page, or keep stale jobs "running".
-            if(UseDemoFixtures || !AtHarnesses || !_win.IsVisible || _closing || folding ||
+            if(UseDemoFixtures || (!AtHarnesses && !IsHome) || !_win.IsVisible || _closing || folding ||
                 overviewPending || watch.ElapsedMilliseconds<nextOverview)return;
             overviewPending=true;
             int version=generation;
             Adapter(new Dictionary<string,object>{{"op","harness_overview"}},delegate(Dictionary<string,object> result){
                 overviewPending=false;
-                if(!AtHarnesses || generation!=version || !_win.IsVisible || folding || _closing)return;
-                harnessData=result!=null && result.ContainsKey("sessions") && result["sessions"] is IList?result:null;
-                nextOverview=watch.ElapsedMilliseconds+(harnessData==null?12000:5000);
-                DrawHarnesses();
+                if(_closing)return;
+                nativeBoard=result!=null && result.ContainsKey("sessions") && result["sessions"] is IList?result:null;
+                nextOverview=watch.ElapsedMilliseconds+(nativeBoard==null?12000:6000);
+                if(!_win.IsVisible || folding)return;
+                if(IsHome)DrawCards();
+                else if(AtHarnesses && !AtHarnessQuotas && generation==version){
+                    harnessData=nativeBoard;DrawHarnesses();
+                }
             });
         }
         private void HarnessQuotaPanel()
@@ -2753,13 +2852,36 @@ namespace MultiToolRelayWidget
             }
             return SettingsCard(Stack(false,head,rows),"relay-harness-quota-"+client.ToLowerInvariant());
         }
+        private string multiToolQuotaKey="";
+        private Dictionary<string,object> MultiToolQuotaProvider()
+        {
+            var projected=new List<Dictionary<string,object>>();
+            long age=NowMs-Stamp(windowQuotas,"observed_ms");
+            if(age>=-1000 && age<=4000){
+                foreach(var row in GetList(windowQuotas,"items")){
+                    var id=GetStr(row,"id","");
+                    if(id!=Quota41 && id!=Quota4)continue;
+                    var value=Percent(row);
+                    if(value.HasValue)projected.Add(new Dictionary<string,object>{{"label",QuotaLabel(id)},{"remaining",value.Value}});
+                }
+            }
+            return new Dictionary<string,object>{{"status","available"},{"windows",projected.ToArray()}};
+        }
+        private string MultiToolQuotaKey(){return _json.Serialize(MultiToolQuotaProvider());}
         private void DrawHarnessQuotas()
         {
+            if(harnessHost==null)return;
             firstQuotaReset=0;harnessQuotaDirty=false;
             harnessHost.Children.Clear();
             var providers=GetList(harnessQuotaData,"providers");
+            if(homeQuota){
+                multiToolQuotaKey=MultiToolQuotaKey();
+                var multi=HarnessQuotaCard("MultiTool",MultiToolQuotaProvider());
+                if(multi!=null)harnessHost.Children.Add(multi);
+            }
             if(providers.Count==0){
-                harnessHost.Children.Add(SettingsCard(Paragraph(T("Не удалось получить квоты. Повторю через минуту.",
+                harnessHost.Children.Add(SettingsCard(Paragraph(harnessQuotaPending?
+                    T("Читаю квоты…","Reading quotas…"):T("Не удалось получить квоты. Повторю через минуту.",
                     "Quotas unavailable. Retrying in a minute."),13,Dim),"relay-harness-quota-error"));
                 return;
             }
@@ -4017,13 +4139,13 @@ namespace MultiToolRelayWidget
                     var b=(StateButton)times[i++]; b.UpdateActive(timeout==seconds); b.Background=timeout==seconds?Layer:Clear;
                     b.Foreground=timeout==seconds?Mint:Soft; b.IsEnabled=!offline && config!=null && !sending;
                 }
-            } else if(!streamView) {
-                if(focused==null){
+            } else if(IsHome || AtDetail) {
+                if(IsHome){
                     if(homeBusy!=busy || homeOffline!=connectionLost)DrawCards();
                     Footer(state,tint,name,timer,queued);UpdateTimers();
                 }
                 else if(AtDetail)UpdateRelayThoughts();
-            } else {
+            } else if(streamView) {
                 var stats=GetDict(snap,"stats");
                 if(!offline && busy && !stalled && !retry && GetStr(GetDict(snap,"live"),"text","")=="" && GetStr(GetDict(snap,"live"),"reasoning","")!="") state=T("Размышляет","Thinking");
                 status.Text="●   "+state; status.Foreground=tint; clock.Text=timer;
@@ -4362,7 +4484,7 @@ namespace MultiToolRelayWidget
         }
         private void ShowCompact()
         {
-            _isExpanded=false;_showSettings=false;expandedAnchor=null;
+            _isExpanded=false;_showSettings=false;homeQuota=false;nativeFocus=null;expandedAnchor=null;
             Build();
         }
         private void SetExpanded(bool expand)
@@ -4412,12 +4534,12 @@ namespace MultiToolRelayWidget
                 if(updateTip!=null && (moving || !_win.IsVisible || watch.ElapsedMilliseconds>=hideUpdateTip))CloseUpdateTip();
                 CheckUpdates();
                 if(!_win.IsVisible)return;
-                if(AtHarnesses)PollHarnesses();
+                if(AtHarnesses || IsHome)PollHarnesses();
                 if(IsHome)UpdateTimers();else if(AtDetail)UpdateReasoningClocks();
             };tick.Start();
             var quotaClock=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(1250)};
             quotaClock.Tick+=delegate {
-                if(IsHome && _win.IsVisible){ReadQuotasIfDue();DrawQuotas(snap);}
+                if(_win.IsVisible && (IsHome || homeQuota)){ReadQuotasIfDue();if(IsHome)DrawQuotas(snap);}
             };
             quotaClock.Start();
             _win.Closed+=delegate{quotaClock.Stop();};
@@ -4466,7 +4588,9 @@ namespace MultiToolRelayWidget
                         e.Handled=true;
                     }
                     else if(e.Key==Key.H && _isExpanded && (IsHome || _showSettings)) {
-                        if(AtHarnesses)GoBack();else OpenHarnesses();e.Handled=true;
+                        if(homeQuota){page=0;CloseHomeQuotas();}
+                        else {homeQuota=false;page=0;Home();}
+                        e.Handled=true;
                     }
                     else if(e.Key==Key.L && _isExpanded && _showSettings) {
                         OpenRelayJournal(true);e.Handled=true;
@@ -4514,7 +4638,7 @@ namespace MultiToolRelayWidget
                     counter++;
                 }
             }
-            if(StartHarnesses){_showSettings=harnessView=true;harnessQuotaView=StartHarnessQuotas;}
+            if(StartHarnesses){_showSettings=harnessView=true;harnessQuotaView=StartHarnessQuotas;homeQuota=StartHarnessQuotas && !IsHarnessLivePreview;}
             SetExpanded(_startExpanded || _startSettings || StartHarnesses);
             if (UseDemoFixtures) {
                 desktop=true;

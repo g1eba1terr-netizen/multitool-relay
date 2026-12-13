@@ -137,16 +137,26 @@ PROBE = r"""
                                 noHover(headerAvatar);noHover(newsTab);noHover(allTab);
                                 if(String.IsNullOrEmpty(AutomationProperties.GetHelpText(headerAvatar)))
                                     throw new Exception("mascot drag help missing");
-                                _showSettings=true;Build();
-                                if(AutomationProperties.GetHelpText(settingAction("relay-harnesses"))!="")
-                                    throw new Exception("visible harness hotkey hint returned");
-                                _showSettings=false;Build();
-                                // The read-only inspector is independent of Relay and its MultiTool quota.
-                                OpenHarnesses();
-                                if(!AtHarnesses || !GetList(harnessData,"sessions").Exists(v=>GetStr(v,"client","")=="Codex"))
-                                    throw new Exception("missing native Codex row");
-                                click(settingAction("relay-harnesses-quotas"));
-                                if(!AtHarnessQuotas || harnessQuotaPending || nextHarnessQuota!=0)
+                                var fixture=GetList(board,"sessions")[0];
+                                nativeBoard=new Dictionary<string,object>{{"sessions",new object[]{
+                                    new Dictionary<string,object>(fixture),
+                                    new Dictionary<string,object>{{"client","Codex"},{"id","native-test"},{"state","done"},{"updated",NowMs}},
+                                    new Dictionary<string,object>{{"client","Antigravity"},{"id","native-live"},{"state","running"},{"updated",NowMs}}
+                                }}};
+                                if(UnifiedSessions().FindAll(v=>Identity(v)==Identity(fixture)).Count!=1 ||
+                                    IsNativeRow(UnifiedSessions().Find(v=>Identity(v)==Identity(fixture))))
+                                    throw new Exception("native list replaced or duplicated Relay record");
+                                click(allTab);
+                                if(page!=0 || !archiveItems.Exists(v=>GetStr(v,"id","")=="native-test") ||
+                                    archiveItems.Exists(v=>GetStr(v,"id","")=="native-live"))
+                                    throw new Exception("unified history omitted Codex or included active session");
+                                OpenNativeSession(archiveItems.Find(v=>GetStr(v,"id","")=="native-test"));
+                                if(widgetPart(body,"relay-native-session")==null || AtDetail)
+                                    throw new Exception("native detail lost read-only isolation");
+                                GoBack();click(newsTab);
+                                if(firstHit==null)throw new Exception("native active session missing");
+                                click(quotasTab);
+                                if(!AtHarnessQuotas || !homeQuota || harnessQuotaPending || nextHarnessQuota!=0)
                                     throw new Exception("quota navigation or demo isolation failed");
                                 foreach(string appName in new[]{"codex","antigravity","opencode","t3"}){
                                     var logoTest=Logo(appName,17) as Image;
@@ -165,10 +175,10 @@ PROBE = r"""
                                 if(HarnessQuotaWindow(windowTest,false)==null)throw new Exception("exhausted quota missing");
                                 windowTest["resets"]=NowMs/1000-1;
                                 if(HarnessQuotaWindow(windowTest,false)!=null)throw new Exception("expired quota still shown");
-                                click((Button)widgetPart(headerRow,"relay-settings-back"));
-                                if(!AtHarnesses || AtHarnessQuotas)throw new Exception("quota back lost harnesses");
-                                GoBack();
-                                if(!IsHome || quotaBadge==null)throw new Exception("quota back lost Relay");
+                                click(allTab);
+                                if(!IsHome || AtHarnessQuotas || page!=0)throw new Exception("quota tab lost history");
+                                click(newsTab);nativeBoard=null;DrawCards(true);
+                                if(!IsHome || quotaBadge==null || page!=1)throw new Exception("quota back lost Relay");
                                 OpenRelayJournal(false);
                                 if(!streamView || section!=1 || !reader.Text.Contains("src/auth.ts"))
                                     throw new Exception("opening must show Relay reasoning first");
