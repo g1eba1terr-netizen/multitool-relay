@@ -35,7 +35,7 @@ Install [MultiTool Desktop](https://multitool.works/) and sign in. Install [Open
 | In a new chat | Choose |
 | :--- | :--- |
 | **OpenCode** | **MultiTool Relay** → **MultiTool DeepSeek V4.1 Flash** |
-| **T3 Code** | **MultiTool Relay (OpenCode)** → **MultiTool DeepSeek V4.1 Flash**. Select **Supervised** for permission prompts. |
+| **T3 Code** | **OpenCode** (older profiles: **MultiTool Relay (OpenCode)**) → **MultiTool DeepSeek V4.1 Flash**. Select **Supervised** for permission prompts. |
 
 Try **“Reply with only the number: 17 + 25. Do not use any tools.”** A reply of `42` in the original chat confirms the model answered. This is a real request against your MultiTool allowance. If you installed both integrations, test each one separately.
 

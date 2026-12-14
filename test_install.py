@@ -169,8 +169,9 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     native=read(settings)['providerInstances']
     assert native['codex']==other
     assert native['multitool-opencode']=={
-        'displayName':'MultiTool Relay (OpenCode)', 'driver':'opencode', 'enabled':True,
+        'displayName':'OpenCode', 'driver':'opencode', 'enabled':True,
         'config':{'binaryPath':str(native_cli.resolve())},
+        'environment':[opencode_cli.T3_RELAY_CLIENT],
     }
     before=settings.read_bytes()
     backup_count=len(list(t3.glob('settings.json.relay-*.bak')))
@@ -182,7 +183,27 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     conflict=settings.read_bytes()
     assert 'different registration' in install_script('setup_t3.py',*native_args,ok=False)
     assert settings.read_bytes()==conflict
-    print('PASS T3 OpenCode registration, detection, idempotence, removal and collision handling',flush=True)
+    for name, environment, server, accepted in (
+        ('MultiTool Relay (OpenCode)', [], None, True),
+        ('OpenCode', [opencode_cli.T3_RELAY_CLIENT], None, True),
+        ('OpenCode', [], None, False),
+        ('OpenCode', [opencode_cli.T3_RELAY_CLIENT, {'name':'OPENCODE_CLIENT','value':'other'}], None, False),
+        ('OpenCode', [opencode_cli.T3_RELAY_CLIENT], 'https://example.org', False),
+        ('Other', [opencode_cli.T3_RELAY_CLIENT], None, False),
+    ):
+        entry={**native['multitool-opencode'], 'displayName':name, 'environment':environment}
+        if server:
+            entry['config']={**entry['config'], 'serverUrl':server}
+        write(settings,{'providerInstances':{'codex':other,'multitool-opencode':entry}})
+        before=settings.read_bytes()
+        install_script('setup_t3.py',*native_args,ok=accepted)
+        assert settings.read_bytes()==before
+        install_script('setup_t3.py',*native_args,'--unregister',ok=accepted)
+        if accepted:
+            assert read(settings)['providerInstances']=={'codex':other}
+        else:
+            assert settings.read_bytes()==before
+    print('PASS T3 OpenCode registration, both labels, removal and collision handling',flush=True)
 
     t3_home=home/'t3-profile'
     unified_settings=t3_home/'userdata'/'settings.json'
@@ -211,6 +232,7 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     original=[path.read_bytes() for path in (oc,multi,unified_settings)]
     unified('-OpenCodeBinary',version_cli)
     after=[path.read_bytes() for path in (oc,multi,unified_settings)]
+    assert read(unified_settings)['providerInstances']['multitool-opencode']['displayName']=='OpenCode'
     assert read(unified_settings)['providerInstances']['multitool-opencode']['config']['binaryPath']==str(version_cli.resolve())
     assert read(unified_settings)['providerInstances']['codex']==other
     assert read(oc)['providers']['fake']['name']=='Other'

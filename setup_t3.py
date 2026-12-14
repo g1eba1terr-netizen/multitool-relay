@@ -77,7 +77,7 @@ def main():
     if registration is None:
         print('T3 provider removed.')
     elif args.opencode:
-        print('T3 provider updated. Select a MultiTool model under MultiTool Relay (OpenCode).')
+        print(f"T3 provider updated. Select a MultiTool model under {registration['displayName']}.")
     else:
         print('T3 provider updated. Select MultiTool Relay in the registered project.')
 

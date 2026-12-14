@@ -123,7 +123,7 @@ def doctor(with_t3=False, live=False):
         driver=entry.get("config") if isinstance(entry,dict) and entry.get("driver")=="opencode" and entry.get("enabled") is True else None
         binary=driver.get("binaryPath") if isinstance(driver,dict) else None
         if not isinstance(binary,str) or not is_opencode_2(Path(binary)):
-            raise SystemExit("T3: MultiTool Relay (OpenCode) is missing, disabled, or its OpenCode 2 CLI does not work.")
+            raise SystemExit("T3: OpenCode profile for Relay is missing, disabled, or its OpenCode 2 CLI does not work.")
         if any(isinstance(item,dict) and item.get("name")=="OPENCODE_CONFIG" and item.get("value")==str(targets["t3_open"])
                for item in (entry.get("environment") or [])):
             open_config=targets["t3_open"]

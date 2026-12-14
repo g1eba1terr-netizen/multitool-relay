@@ -15,6 +15,9 @@ from zipfile import BadZipFile, ZipFile
 
 VERSION = '2.3.0'
 OPENCODE_ID = 'multitool-opencode'
+OPENCODE_NAME = 'OpenCode'
+LEGACY_OPENCODE_NAME = 'MultiTool Relay (OpenCode)'
+T3_RELAY_CLIENT = {'name':'OPENCODE_CLIENT', 'value':'relay-t3', 'sensitive':False}
 ARCHIVE_URL = f'https://github.com/anomalyco/opencode/releases/download/v{VERSION}/opencode-windows-x64-baseline.zip'
 ARCHIVE_SHA256 = 'a3abde3f736a1b51acb28466001333189184507096cb2fe0d684fe822cbd37ec'
 ARCHIVE_SIZE = 124586663
@@ -106,18 +109,24 @@ def resolve_opencode_cli(root, previous=None, explicit=None, *, allow_download=T
 
 
 def opencode_provider(previous, *, unregister=False, binary_path=None, managed_root=None):
-    name = 'MultiTool Relay (OpenCode)'
-    if previous is not None and (
-        not isinstance(previous, dict) or previous.get('driver') != 'opencode'
-        or previous.get('displayName') != name or not isinstance(previous.get('config'), dict)
-    ):
-        raise SystemExit('The T3 provider ID is already used by a different registration.')
+    if previous is not None:
+        if not isinstance(previous, dict) or previous.get('driver') != 'opencode' or not isinstance(previous.get('config'), dict):
+            raise SystemExit('The T3 provider ID is already used by a different registration.')
+        name = previous.get('displayName')
+        environment = previous.get('environment')
+        is_relay = isinstance(environment, list) and [
+            item.get('value') for item in environment
+            if isinstance(item, dict) and item.get('name') == T3_RELAY_CLIENT['name']
+        ] == [T3_RELAY_CLIENT['value']]
+        if name != LEGACY_OPENCODE_NAME and not (name == OPENCODE_NAME and is_relay):
+            raise SystemExit('The T3 provider ID is already used by a different registration.')
+        if previous['config'].get('serverUrl'):
+            raise SystemExit('This provider already points to an external OpenCode server.')
     if unregister:
         return None
-    previous = previous or {}
+    if previous is None:
+        previous = {'displayName': OPENCODE_NAME, 'environment': [dict(T3_RELAY_CLIENT)]}
     config = previous.get('config', {})
-    if config.get('serverUrl'):
-        raise SystemExit('This provider already points to an external OpenCode server.')
     if managed_root is not None:
         binary = resolve_opencode_cli(managed_root, config.get('binaryPath'), binary_path)
     else:
@@ -129,7 +138,7 @@ def opencode_provider(previous, *, unregister=False, binary_path=None, managed_r
         if not binary.is_file():
             raise SystemExit('OpenCode CLI was not found. Pass --binary with its full path.')
     return {
-        **previous, 'driver': 'opencode', 'displayName': name, 'enabled': True,
+        **previous, 'driver': 'opencode', 'enabled': True,
         'config': {**config, 'binaryPath': str(binary)},
     }
 
@@ -153,7 +162,7 @@ def configure_t3_open_code(registration, config_file, use_private_config):
     # Mark requests at the originating T3 worker, even if it shares the
     # OpenCode data store with the desktop harness.
     if not any(item.get('name') == 'OPENCODE_CLIENT' for item in updated):
-        updated.append({'name':'OPENCODE_CLIENT','value':'relay-t3','sensitive':False})
+        updated.append(dict(T3_RELAY_CLIENT))
     if updated:
         registration['environment'] = updated
     else:
