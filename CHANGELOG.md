@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.15
+
+- Bring the selected icon navigation and quota rings into the regular Compic widget, with native accessible labels and no synthetic quota values.
+- Use real Codex and Antigravity icons for the five-hour meters; show the DeepSeek model and known percentage on hover or keyboard focus.
+- Keep the existing compact-eye animation and signed beta updater. The bridge runtime and client profiles are unchanged.
+
 ## 0.1.0-beta.14
 
 - Use the signed downloaded Setup once over beta.13 when its installed updater is blocked by a detached OpenCode service.
