@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.14
+
+- Use the signed downloaded Setup once over beta.13 when its installed updater is blocked by a detached OpenCode service.
+- Compatible widget updates leave OpenCode, T3 and MultiTool running, preserve profiles and restart Compic. A busy Relay port defers installation.
+- Full installation gracefully closes only approved, verified desktop clients and reopens the ones it actually closed when it finishes or when an attempt must be stopped. Unknown background processes are never terminated automatically.
+
+
 ## 0.1.0-beta.13
 
 - Add compact Compic eye expressions for task completion, waiting for input, and idle sleep. The case, expanded widget, and tray icon are unchanged.
