@@ -102,6 +102,48 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None, payload_overrides=No
     update = update.replace('static bool ClientsClosed(){', r"""
     static bool ClientsClosed(){return !File.Exists(Path.Combine(Root,"client-running"));}
     static bool OriginalClientsClosed(){""")
+    # Drive the exact WPF click handler's worker in a sandbox with the same
+    # wizard mutex. The real package never recognizes these fixture verbs.
+    source=source.replace(entry,entry+r"""
+        if(args.Length==3 && args[0]=="--fixture-wizard-widget"){
+            bool mine;
+            using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
+                if(!mine)return 3;
+                return TrySignedWizardWidgetUpdate(args[1],args[2]);
+            }
+        }
+        if(args.Length==1 && args[0]=="--fixture-old-widget"){
+            bool owned;
+            using(var m=new Mutex(true,@"Local\MultiToolRelayWidget",out owned))
+            using(var stop=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\MultiToolRelayWidget.Stop")){
+                if(!owned)return 1;
+                File.WriteAllText(IOPath.Combine(Root,"restart-order"),"old window\n");
+                if(!stop.WaitOne(12000))return 2;
+                File.AppendAllText(IOPath.Combine(Root,"restart-order"),"old stopped\n");
+                m.ReleaseMutex();return 0;
+            }
+        }
+        if(args.Length==1 && args[0]=="--fixture-restart-widget")return RestartOpenWidget()?4:5;
+        if(args.Length==1 && args[0]=="--fixture-new-widget"){
+            bool owned;
+            using(var m=new Mutex(true,@"Local\MultiToolRelayWidget",out owned))
+            using(var stop=new EventWaitHandle(false,EventResetMode.ManualReset,@"Local\MultiToolRelayWidget.Stop")){
+                if(!owned)return 1;
+                File.WriteAllText(IOPath.Combine(Root,"new-widget-pid"),Proc.GetCurrentProcess().Id.ToString());
+                File.AppendAllText(IOPath.Combine(Root,"restart-order"),"new window\n");
+                for(int n=0;n<200 && !File.Exists(IOPath.Combine(Root,"new-widget-finish"));n++)Thread.Sleep(25);
+                m.ReleaseMutex();return 0;
+            }
+        }""")
+    source=source.replace('    static Proc StartWidget(){',r"""
+    static Proc StartWidget(){
+        return Proc.Start(new ProcessStartInfo(App.Location,"--fixture-new-widget"){UseShellExecute=false});
+    }
+    static Proc OriginalStartWidget(){""")
+    source=source.replace('catch(Exception){return 1;}',
+        'catch(Exception error){File.WriteAllText(Path.Combine(Root,"last-error.txt"),error.ToString());return 1;}')
+    source=source.replace("MultiToolRelayWidget","RelayWidgetSandbox"+uid)
+    source=source.replace("MultiToolRelay.Setup","RelaySandbox"+uid)
     # Compile an offline transport in the temporary test assembly only. Never
     # expose a trust-pin or URL override in a production package.
     update = update.replace('static byte[] Download(string url,int limit){', r"""
@@ -503,6 +545,78 @@ def run(folder, sign):
     invoke(0,False,tag=NEW)
     print("PASS committed cleanup with opt-in off, no network, no deletion on incomplete or unknown files")
     print("PASS signed widget-only update with background client, both early and late, while Relay lease remains enforced")
+
+    # Standalone candidate is the newly downloaded wizard, old Setup is the
+    # already installed build. Keep a client marked running throughout and do
+    # not put a downloadable EXE in the fixture, only a signed manifest.
+    installed.write_bytes(old_binary)
+    for name in MODS:
+        (root/name).write_bytes(old[name])
+    for name in EXTRAS+("payload-manifest.json",):
+        (wizard/name).write_bytes(old[name])
+    standalone=folder/"Downloaded-Signed-Setup.exe"
+    standalone.write_bytes(new_binary)
+    (root/"client-running").touch()
+    def run_standalone(expected,*args):
+        result=subprocess.run([str(standalone),*args],cwd=root,timeout=20,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+        error=root/"last-error.txt"
+        details=error.read_text(encoding="utf-8-sig") if error.exists() else ""
+        if error.exists():error.unlink()
+        assert result.returncode==expected,(args,result.returncode,expected,details)
+    verb="--fixture-wizard-widget"
+    publish()
+    (remote/ASSET).unlink()
+    run_standalone(5,verb,"both","t3")  # Changing profile must use the ordinary wizard.
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1",port))
+        bound.listen()
+        run_standalone(3,verb,"t3","t3")
+    (remote/"relay-update.json.sig").write_bytes(os.urandom(384))
+    run_standalone(1,verb,"t3","t3")
+    publish(binary=new_binary[:-1])
+    (remote/ASSET).unlink()
+    run_standalone(1,verb,"t3","t3")
+    assert installed.read_bytes()==old_binary
+    publish(); (remote/ASSET).unlink()
+    run_standalone(4,verb,"t3","t3")
+    assert installed.read_bytes()==new_binary and preferences.read_bytes()==off
+    assert (root/"client-running").is_file() and (root/"worker.mjs").read_bytes()==old["worker.mjs"]
+    for name,value in preserved.items():
+        assert (root/name).read_bytes()==value
+    finish(0)
+    print("PASS downloaded signed wizard upgrades widget with background client, no profile change, no second EXE download")
+    run_standalone(5,"--fixture-restart-widget")  # Never starts an app that was not running.
+    witness=root/"restart-order"
+    assert not witness.exists()
+    with subprocess.Popen([str(standalone),"--fixture-old-widget"],cwd=root,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as prior:
+        import time
+        for _ in range(200):
+            if witness.exists():break
+            time.sleep(.025)
+        assert witness.read_bytes()==b"old window\n"
+        run_standalone(4,"--fixture-restart-widget")
+        assert prior.wait(timeout=5)==0
+        for _ in range(200):
+            if b"new window" in witness.read_bytes():break
+            time.sleep(.025)
+        assert witness.read_bytes()==b"old window\nold stopped\nnew window\n"
+    import ctypes
+    win=ctypes.WinDLL("kernel32",use_last_error=True)
+    win.OpenProcess.argtypes=(ctypes.c_ulong,ctypes.c_int,ctypes.c_ulong)
+    win.OpenProcess.restype=ctypes.c_void_p
+    win.WaitForSingleObject.argtypes=(ctypes.c_void_p,ctypes.c_ulong)
+    win.WaitForSingleObject.restype=ctypes.c_ulong
+    win.CloseHandle.argtypes=(ctypes.c_void_p,)
+    child_handle=win.OpenProcess(0x00100000,0,int((root/"new-widget-pid").read_text(encoding="utf-8")))
+    try:
+        assert child_handle,ctypes.get_last_error()
+        (root/"new-widget-finish").touch()
+        assert win.WaitForSingleObject(child_handle,5000)==0
+    finally:
+        if child_handle:win.CloseHandle(child_handle)
+    print("PASS soft stop and verified relaunch of only the already-running widget, in order")
 
 
 if __name__=="__main__":

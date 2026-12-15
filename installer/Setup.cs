@@ -395,6 +395,81 @@ internal sealed partial class Setup {
         T("Intro").Text="Закройте вручную: "+names+". Проверьте трей и терминал, затем повторите действие.";
         return false;
     }
+    // Bootstrap for the ordinary downloaded Setup. Older installed updaters
+    // can refuse on an idle desktop helper before even verifying suitability.
+    // Main holds the standard Setup mutex; the same UI transaction keeps the
+    // bridge lease and never calls the profile installer or shell registration.
+    static int TrySignedWizardWidgetUpdate(string selected,string registered){
+        if(selected!=registered || !new[]{"opencode","t3","both"}.Contains(selected) ||
+           !UpdateEnabled() || !File.Exists(Installed) ||
+           string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase))return 5;
+        try{
+            Require(Normal(Root) && Normal(IOPath.GetDirectoryName(Installed)) && Normal(Installed));
+            if(Directory.Exists(TransactionFolder()))return 3;
+            byte[] oldBytes=Data(Installed,PackageLimit);
+            var oldImage=Assembly.ReflectionOnlyLoad(oldBytes);
+            string current=TagOf(oldImage),next=TagOf(App);
+            if(!Later(next,current))return 5;
+            byte[] pin=Resource("UpdatePublic.xml");
+            Require(Hash(ResourceBytes(oldImage,"UpdatePublic.xml",4096))==Hash(pin));
+            var oldBundle=new Bundle(oldImage);
+            var newBundle=new Bundle(App);
+            if(!oldBundle.SameDependencies(newBundle) || !Unmodified(oldBundle))return 5;
+            byte[] incoming=Data(App.Location,PackageLimit);
+            Require(FileVersionInfo.GetVersionInfo(App.Location).ProductVersion==next.Substring(1));
+            // Do not infer authenticity from the self-reported product or UI.
+            // Verify the exact local bytes against the pinned release signature.
+            ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+            ServicePointManager.CheckCertificateRevocationList=true;
+            int size;
+            string digest=VerifiedManifest(current,next,out size);
+            Require(incoming.Length==size && Hash(incoming)==digest);
+            using(var lease=ReserveBridge()){
+                int port=((IPEndPoint)lease.LocalEndPoint).Port;
+                Require(Normal(Root) && Normal(IOPath.GetDirectoryName(Installed)) &&
+                        Hash(Data(Installed,PackageLimit))==Hash(oldBytes));
+                if(!UpdateEnabled())return 2;
+                if(Directory.Exists(TransactionFolder()) || BridgePort()!=port)return 3;
+                if(!Unmodified(oldBundle))return 5;
+                ApplyBundle(oldBundle,newBundle,incoming,next,port,true);
+                return 4;
+            }
+        }catch(SocketException){return 3;}
+         catch(ClickEligibilityChanged state){return state.Code;}
+         catch(WebException){return 5;} // offline downloads retain the original interactive installer
+         catch(Exception){return 1;}
+    }
+    static bool RestartOpenWidget(){
+        EventWaitHandle stop;
+        Mutex instance;
+        if(!EventWaitHandle.TryOpenExisting(@"Local\MultiToolRelayWidget.Stop",out stop))return false;
+        using(stop){
+            if(!Mutex.TryOpenExisting(@"Local\MultiToolRelayWidget",out instance))return false;
+            using(instance){
+                stop.Set();
+                bool released=false;
+                try{released=instance.WaitOne(6000);}
+                catch(AbandonedMutexException){released=true;}
+                if(!released)return false;
+                instance.ReleaseMutex();
+            }
+        }
+        using(var child=StartWidget()){
+            if(child==null)return false;
+            var timer=Stopwatch.StartNew();
+            while(!child.HasExited && timer.ElapsedMilliseconds<10000){
+                EventWaitHandle fresh;
+                if(EventWaitHandle.TryOpenExisting(@"Local\MultiToolRelayWidget.Stop",out fresh))
+                    using(fresh){if(!fresh.WaitOne(0))return true;}
+                Thread.Sleep(100);
+            }
+        }
+        return false;
+    }
+    sealed class WidgetUpdateBusy : IOException {}
+    sealed class WidgetUpdateUnverified : IOException {
+        public WidgetUpdateUnverified(string message):base(message){}
+    }
     async void Apply(string action){
         if(working||busy)return;
         bool install=action.StartsWith("install ");
@@ -403,9 +478,21 @@ internal sealed partial class Setup {
         Socket lease=null;
         working=true;
         var content=(UIElement)w.Content;content.IsEnabled=false;
+        bool quick=false;
         try{
-            if(!await PrepareClients(install))return;
-            if(install){
+            if(install && Flag(info,"installed")){
+                object value;info.TryGetValue("target",out value);
+                string selected=action.Substring(8),registered=value as string;
+                if(selected==registered){
+                    int result=await Task.Run(()=>TrySignedWizardWidgetUpdate(selected,registered));
+                    if(result==3)throw new WidgetUpdateBusy();
+                    if(result!=4 && result!=5)
+                        throw new WidgetUpdateUnverified("Не удалось проверить или применить подписанное обновление. Изменения не подтверждены.");
+                    quick=result==4;
+                }
+            }
+            if(!quick && !await PrepareClients(install))return;
+            if(install && !quick){
                 // Hold the endpoint until configuration and registration finish.
                 lease=await Task.Run(()=>ReserveBridge());
                 if((await Task.Run(()=>RunningClients())).Length!=0){
@@ -414,10 +501,24 @@ internal sealed partial class Setup {
             }
         }catch(Exception ex){
             if(lease!=null)lease.Dispose();
-            T("Intro").Text=ex is ActiveRequests?"В Relay есть активные запросы или очередь. Дождитесь завершения и повторите установку.":
+            T("Intro").Text=ex is WidgetUpdateUnverified?ex.Message:ex is WidgetUpdateBusy?
+                "Порт Relay занят. Дождитесь окончания работы или закройте MultiTool и повторите.":ex is ActiveRequests?"В Relay есть активные запросы или очередь. Дождитесь завершения и повторите установку.":
                 "Не удалось подтвердить простой Relay. Завершите задачи, закройте приложения и проверьте трей, затем повторите.";
             return;
         }finally{content.IsEnabled=true;working=false;}
+        if(quick){
+            working=true;done=true;canLaunch=true;notice=false;Page("Process");Visible("Next",false);
+            Get<ProgressBar>("Progress").Value=100;
+            Get<TextBox>("Log").Clear();
+            T("Heading").Text="Compic обновлён";
+            T("Intro").Text="OpenCode, T3 и MultiTool не закрывались. Настройки приложений не изменились.";
+            bool restarted=false;
+            try{restarted=await Task.Run(()=>RestartOpenWidget());}catch(Exception){}
+            working=false;canLaunch=!restarted;
+            B("Next").Content=restarted?"Готово":"Открыть виджет";
+            B("Next").IsEnabled=true;Visible("Next",true);Visible("Back",false);
+            return;
+        }
         working=true;Page("Process");Visible("Next",false);
         T("Heading").Text=install?"Подключаем MultiTool Relay":"Применяем изменения";
         T("Intro").Text="Не закрывайте мастер до завершения проверки.";
@@ -448,10 +549,14 @@ internal sealed partial class Setup {
     }
     static string PowerShell(){return IOPath.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");}
     static string WidgetArgs(){return "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "+Quote(IOPath.Combine(Root,"widget.ps1"))+" -Root "+Quote(Root);}
+    static Proc StartWidget(){
+        var start=new ProcessStartInfo(PowerShell(),WidgetArgs());Hidden(start);start.WorkingDirectory=Root;
+        return Proc.Start(start);
+    }
     void LaunchWidget(){
         try{
-            var start=new ProcessStartInfo(PowerShell(),WidgetArgs());Hidden(start);start.WorkingDirectory=Root;
-            Proc.Start(start);w.Close();
+            using(var child=StartWidget()){}
+            w.Close();
         }catch(Exception ex){MessageBox.Show(w,ex.Message,"MultiTool Relay");}
     }
     static void Link(string name,string path,string args){
