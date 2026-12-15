@@ -442,6 +442,9 @@ namespace MultiToolRelayWidget
             {"hide",TablerPaths("M10.585 10.587a2 2 0 0 0 2.829 2.828", "M16.681 16.673a8.717 8.717 0 0 1 -4.681 1.327c-3.6 0 -6.6 -2 -9 -6c1.272 -2.12 2.712 -3.678 4.32 -4.674m2.86 -1.146a9.055 9.055 0 0 1 1.82 -.18c3.6 0 6.6 2 9 6c-.666 1.11 -1.379 2.067 -2.138 2.87", "M3 3l18 18")}, // eye-off
             {"restore",TablerPaths("M9 14l-4 -4l4 -4", "M5 10h11a4 4 0 1 1 0 8h-1")}, // arrow-back-up
             {"search",TablerPaths("M10 10m-7 0a7 7 0 1 0 14 0a7 7 0 1 0 -14 0", "M21 21l-6 -6")}, // search
+            {"inbox",TablerPaths("M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z",
+                "M4 13h3l3 3h4l3 -3h3")}, // inbox
+            {"history",TablerPaths("M12 8l0 4l2 2","M3.05 11a9 9 0 1 1 .5 4m-.5 5v-5h5")}, // history
             {"options",TablerPaths("M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 6l8 0", "M16 6l4 0", "M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 12l2 0", "M10 12l10 0", "M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 18l11 0", "M19 18l1 0")}, // adjustments-horizontal
             {"close",TablerPaths("M18 6l-12 12", "M6 6l12 12")}, // x
             {"up",TablerPaths("M6 15l6 -6l6 6")}, // chevron-up
@@ -1204,7 +1207,8 @@ namespace MultiToolRelayWidget
                 quotasTab=ActionButton(T("Квоты","Quotas"),OpenHomeQuotas,homeQuota?Ink:Dim,T("Квоты","Quotas"),1);
                 ((StateButton)quotasTab).UpdateActive(homeQuota);
                 quotasTab.Background=homeQuota?BrushFromHex("#292A2F"):Clear;
-                quotasTab.Padding=new Thickness(5,0,5,0);
+                quotasTab.Padding=new Thickness(5,0,5,0);quotasTab.MinWidth=63;
+                PaintQuotaTab();
                 AutomationProperties.SetAutomationId(quotasTab,"relay-tab-quotas");
                 clearButton=Icon("read",T("Отметить просмотренными","Mark all read"),Acknowledge);
                 var tabs=ButtonGroup(newsTab,allTab,quotasTab,hiddenTab,clearButton);
@@ -1294,7 +1298,7 @@ namespace MultiToolRelayWidget
                 panelScroll.Resources.Add(typeof(ScrollBar),ScrollStyle()); shell.Child=windowLayout;
             } else shell.Child=body;
             ApplyWindowBounds(WorkArea());
-            DismissQuota();
+            HideModelQuotaHover();DismissQuota();
             if(!IsHome){cards=null;sessionScroll=null;meterLogo=null;queueBadge=null;queueCount=null;quotaBadge=null;quotaRows=null;quotaOptions=null;quotaHint=null;}
             if(_isExpanded){mini=null;miniAvatar=null;}
             headerAvatar=null;headerAvatarKey="";
@@ -1661,6 +1665,55 @@ namespace MultiToolRelayWidget
         private string footKey="";
         private Button quotaBadge;
         private Popup quotaPopup;
+        private Canvas modelQuotaHover;
+        private Border modelQuotaCard;
+        private TextBlock modelQuotaValue;
+        private Button modelHoverTarget;
+        private DispatcherTimer modelHoverTimer;
+        private void StartModelQuotaHover(Button target)
+        {
+            if(target!=quotaBadge || !IsHome || quotaPopup!=null)return;
+            modelHoverTarget=target;
+            if(modelHoverTimer==null){
+                modelHoverTimer=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(265)};
+                modelHoverTimer.Tick+=delegate{
+                    modelHoverTimer.Stop();
+                    if(modelHoverTarget!=null && modelHoverTarget.IsMouseOver)ShowModelQuotaHover();
+                    else HideModelQuotaHover();
+                };
+            }
+            modelHoverTimer.Start();
+        }
+        private void HideModelQuotaHover()
+        {
+            if(modelHoverTimer!=null)modelHoverTimer.Stop();
+            modelHoverTarget=null;
+            if(modelQuotaHover!=null)modelQuotaHover.Visibility=Visibility.Collapsed;
+        }
+        private void ShowModelQuotaHover()
+        {
+            if(_win==null || !_win.IsVisible || !IsHome || quotaBadge==null || modelHoverTarget!=quotaBadge ||
+                quotaPopup!=null || moving || folding || shell.Clip!=null || !quotaBadge.IsArrangeValid)return;
+            if(modelQuotaHover==null){
+                modelQuotaValue=Label("",12,Ink,true);
+                modelQuotaCard=Box(modelQuotaValue,BrushFromHex("#222329"),9,new Thickness(9,6,9,6));
+                modelQuotaCard.BorderBrush=BrushFromHex("#373942");modelQuotaCard.BorderThickness=new Thickness(1);
+                AutomationProperties.SetAutomationId(modelQuotaCard,"relay-model-quota-hover");
+                modelQuotaHover=new Canvas{IsHitTestVisible=false,ClipToBounds=true};
+                modelQuotaHover.Children.Add(modelQuotaCard);
+                // Canvas never sizes the layered HWND or participates in shell transitions.
+                Panel.SetZIndex(modelQuotaHover,50);frameHost.Children.Add(modelQuotaHover);
+            }
+            var frame=shell.TranslatePoint(new Point(),frameHost);
+            var badge=quotaBadge.TranslatePoint(new Point(quotaBadge.ActualWidth,0),frameHost);
+            modelQuotaValue.Text=QuotaModel(primaryQuota)+"  ·  "+
+                MeasuredQuotaText(WindowQuota(windowQuotas,primaryQuota,NowMs),true);
+            modelQuotaCard.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+            Canvas.SetLeft(modelQuotaCard,Math.Max(frame.X+5,badge.X-modelQuotaCard.DesiredSize.Width));
+            Canvas.SetTop(modelQuotaCard,Math.Max(frame.Y+5,badge.Y-modelQuotaCard.DesiredSize.Height-5));
+            modelQuotaHover.Visibility=Visibility.Visible;
+        }
+
         private StackPanel quotaRows;
         private string quotaKey="";
         private Dictionary<string,object> windowQuotas;
@@ -1706,6 +1759,62 @@ namespace MultiToolRelayWidget
         {
             return pct.HasValue?Math.Round(pct.Value,MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)+"%":"—";
         }
+        private string MeasuredQuotaText(double? pct,bool words=false)
+        {
+            if(!pct.HasValue)return words?T("Нет данных","No data"):"—";
+            return pct>0 && pct<1?"<1%":pct>99 && pct<100?">99%":QuotaText(pct);
+        }
+        private FrameworkElement BrandedQuotaRing(string id,double? pct)
+        {
+            var icon=new Grid{Width=26,Height=26,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false};
+            var track=new Ellipse{Width=22,Height=22,Stroke=Dim,StrokeThickness=1.35,Opacity=.27};
+            icon.Children.Add(track);
+            if(pct.HasValue){
+                var tint=QuotaColor(pct);
+                if(pct==100 || pct==0){track.Stroke=tint;track.Opacity=pct==0?.60:1;}
+                else{
+                    const double r=11,center=13;
+                    var angle=pct.Value*Math.PI*2/100;
+                    var figure=new PathFigure{StartPoint=new Point(center,center-r),IsFilled=false};
+                    figure.Segments.Add(new ArcSegment(new Point(center+r*Math.Sin(angle),center-r*Math.Cos(angle)),
+                        new Size(r,r),0,pct>50,SweepDirection.Clockwise,true));
+                    var geometry=new PathGeometry();geometry.Figures.Add(figure);geometry.Freeze();
+                    icon.Children.Add(new System.Windows.Shapes.Path{Data=geometry,Stroke=tint,StrokeThickness=1.55,
+                        StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round});
+                }
+            }
+            var logo=Logo(id,14);logo.HorizontalAlignment=HorizontalAlignment.Center;
+            icon.Children.Add(logo);
+            AutomationProperties.SetItemStatus(icon,MeasuredQuotaText(pct,true));
+            return icon;
+        }
+        private Dictionary<string,object> WindowQuotaSample(Dictionary<string,object> data,string id,long now)
+        {
+            var matches=GetList(data,"items").FindAll(x=>GetStr(x,"id","")==id);
+            if(matches.Count!=1)return null;
+            long at=Stamp(matches[0],"observed_ms");
+            if(at<=0)at=Stamp(data,"observed_ms");
+            if(at<=0 || at<now-4000 || at>now+1000)return null;
+            var pct=Percent(matches[0]);
+            return !pct.HasValue?null:new Dictionary<string,object>{{"id",id},{"remaining_pct",pct.Value},{"observed_ms",at}};
+        }
+        private double? WindowQuota(Dictionary<string,object> data,string id,long now)
+        {
+            return Percent(WindowQuotaSample(data,id,now));
+        }
+        private Dictionary<string,object> MergeWindowQuotas(Dictionary<string,object> previous,
+            Dictionary<string,object> current,long now)
+        {
+            var valid=new List<Dictionary<string,object>>();
+            foreach(var id in new[]{Quota41,Quota4}){
+                var before=WindowQuotaSample(previous,id,now);
+                var after=WindowQuotaSample(current,id,now);
+                var sample=after!=null && Stamp(after,"observed_ms")>=Stamp(before,"observed_ms")?after:before;
+                if(sample!=null)valid.Add(sample);
+            }
+            return valid.Count==0?null:new Dictionary<string,object>{{"items",valid.ToArray()}};
+        }
+
         private FrameworkElement QuotaRing(double? pct,double size)
         {
             const double line=2;double r=size/2-2.5, center=size/2;
@@ -1773,12 +1882,20 @@ namespace MultiToolRelayWidget
             var pop=new Popup{Child=card,Placement=PlacementMode.Top,VerticalOffset=-5,
                 AllowsTransparency=true,StaysOpen=true,Focusable=false};
             var b=ActionButton("",delegate{
+                HideModelQuotaHover();
                 if(!DismissQuota()){DrawQuotas(snap);quotaPopup=pop;pop.IsOpen=true;}
             },Soft,T("Лимиты MultiTool","MultiTool limits"));
             pop.PlacementTarget=b;
+            b.MinWidth=38;
+            AutomationProperties.SetAutomationId(b,"relay-quota-model");
+            b.MouseEnter+=delegate{StartModelQuotaHover(b);};
+            b.MouseLeave+=delegate{HideModelQuotaHover();};
+            b.Unloaded+=delegate{if(quotaBadge==b || modelHoverTarget==b)HideModelQuotaHover();};
+            b.PreviewMouseDown+=delegate{HideModelQuotaHover();};
             b.LostKeyboardFocus+=delegate{if(quotaPopup==pop)DismissQuota();};
             b.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){
                 if(e.Key==Key.Down || e.Key==Key.Up){
+                    HideModelQuotaHover();
                     int current=primaryQuota==Quota41?0:1;
                     quotaCursor=pop.IsOpen?1-(quotaCursor<0?current:quotaCursor):current;
                     DrawQuotas(snap);quotaPopup=pop;pop.IsOpen=true;e.Handled=true;
@@ -1853,8 +1970,8 @@ namespace MultiToolRelayWidget
                 if(_closing)return;
                 _win.Dispatcher.BeginInvoke(new Action(delegate{
                     quotaReading=false;nextQuotaRead=watch.ElapsedMilliseconds+1000;
-                    windowQuotas=data;
-                    if(IsHome)DrawQuotas(snap);
+                    windowQuotas=MergeWindowQuotas(windowQuotas,data,NowMs);
+                    if(IsHome && _win.IsVisible)DrawQuotas(snap);
                     else if(homeQuota && MultiToolQuotaKey()!=multiToolQuotaKey)DrawHarnessQuotas();
                 }));
             });
@@ -1862,25 +1979,15 @@ namespace MultiToolRelayWidget
         private void DrawQuotas(Dictionary<string,object> snapshot)
         {
             if(quotaBadge==null || quotaRows==null)return;
-            var data=windowQuotas;
-            long ms=0;
-            long.TryParse(GetStr(data,"observed_ms","0"),out ms);
-            long age=NowMs-ms;
-            bool expired=ms<=0 || age>4000 || age< -1000;
-            // Pin by model ID, not by native order. A stale/missing selected
-            // meter stays unknown even if the other model still has a value.
-            var rows=GetList(data,"items");
-            double? v41=expired?null:Percent(rows.Find(x=>GetStr(x,"id","")==Quota41));
-            double? v4=expired?null:Percent(rows.Find(x=>GetStr(x,"id","")==Quota4));
+            var now=NowMs;
+            double? v41=WindowQuota(windowQuotas,Quota41,now),v4=WindowQuota(windowQuotas,Quota4,now);
             string key=primaryQuota+"|"+quotaCursor+"|"+v41+"|"+v4;
             if(quotaKey==key)return;
             quotaKey=key;
             double? pct=primaryQuota==Quota4?v4:v41;
-            var text=Label(QuotaLabel(primaryQuota)+"  "+QuotaText(pct),12,QuotaColor(pct),true);
-            text.Margin=new Thickness(0,0,4,0);
-            var whale=Logo(primaryQuota,16);whale.Margin=new Thickness(0,0,4,0);
-            quotaBadge.Content=Stack(true,whale,text,QuotaRing(pct,23));
-            AutomationProperties.SetName(quotaBadge,QuotaModel(primaryQuota)+" · "+QuotaText(pct)+" · "+T("Лимиты MultiTool","MultiTool limits"));
+            quotaBadge.Content=BrandedQuotaRing(primaryQuota,pct);
+            AutomationProperties.SetName(quotaBadge,QuotaModel(primaryQuota)+" · "+MeasuredQuotaText(pct)+" · "+T("Лимиты MultiTool","MultiTool limits"));
+            if(modelQuotaHover!=null && modelQuotaHover.Visibility==Visibility.Visible)ShowModelQuotaHover();
             // Refresh content in place: keep both hit targets stable during a
             // native polling tick between mouse-down and mouse-up.
             for(int i=0;i<quotaOptions.Length;i++){
@@ -1892,10 +1999,10 @@ namespace MultiToolRelayWidget
                 option.Background=(quotaCursor<0?active:i==quotaCursor)?Layer:Clear;
                 var tick=Glyph("ok",Mint,16);tick.Margin=new Thickness(7,0,0,0);tick.Visibility=Visible(active);
                 var name=Stack(true,Label(QuotaLabel(id),13,active?Ink:Soft,active),tick);
-                var percent=Label(QuotaText(value),12,QuotaColor(value),true);
+                var percent=Label(MeasuredQuotaText(value),12,QuotaColor(value),true);
                 percent.Margin=new Thickness(0,0,5,0);
                 option.Content=Line(Prefix(Logo(id,16),name,7),Stack(true,percent,QuotaRing(value,17)),28);
-                AutomationProperties.SetName(option,QuotaModel(id)+" · "+QuotaText(value));
+                AutomationProperties.SetName(option,QuotaModel(id)+" · "+MeasuredQuotaText(value));
                 AutomationProperties.SetItemStatus(option,active?T("На панели","On bar"):"");
             }
             quotaHint.Visibility=Visible(!v41.HasValue && !v4.HasValue);
@@ -1951,8 +2058,12 @@ namespace MultiToolRelayWidget
             ((StateButton)b).UpdateActive(selected);
             b.Background=selected?BrushFromHex("#292A2F"):Clear;
             b.Foreground=selected?Ink:Dim;
-            b.Content=Stack(true,Label(label,12,b.Foreground,true),Label("  "+count,12,index==1 && count>0?Amber:b.Foreground,true));
             if(index==2)b.Content=Prefix(Glyph("hide",page==2?Ink:Dim,15),Label(count.ToString(),12,Dim,true),4);
+            else {
+                var mark=Glyph(index==1?"inbox":"history",b.Foreground,17);mark.IsHitTestVisible=false;
+                b.Content=Prefix(mark,Label(count.ToString(CultureInfo.InvariantCulture),11,index==1 && count>0?Amber:b.Foreground,true),4);
+                b.MinWidth=43;
+            }
             b.Padding=new Thickness(5,0,5,0);
             System.Windows.Automation.AutomationProperties.SetName(b,label+" "+count);
         }
@@ -3153,6 +3264,7 @@ namespace MultiToolRelayWidget
                 foreach(var provider in GetList(harnessQuotaData,"providers"))
                     foreach(var window in GetList(provider,"windows"))
                         window["resets"]=NowMs/1000+(GetInt(window,"minutes",0)==300?7200:259200);
+                AcceptHeaderQuotas(harnessQuotaData,NowMs);
                 DrawHarnessQuotas();return;
             }
             if(!harnessQuotaPending && watch.ElapsedMilliseconds<nextHarnessQuota)DrawHarnessQuotas();
@@ -3172,7 +3284,10 @@ namespace MultiToolRelayWidget
             Adapter(new Dictionary<string,object>{{"op","harness_quotas"}},delegate(Dictionary<string,object> result){
                 harnessQuotaPending=false;
                 harnessQuotaData=result;harnessQuotaDirty=true;
-                if(AtHarnessQuotas && _win.IsVisible && !_closing && !folding)DrawHarnessQuotas();
+                AcceptHeaderQuotas(result,NowMs);
+                if(!_win.IsVisible || _closing || folding)return;
+                if(AtHarnessQuotas)DrawHarnessQuotas();
+                else if(IsHome)PaintQuotaTab();
             });
         }
         private string QuotaPeriod(int minutes)
@@ -3236,20 +3351,72 @@ namespace MultiToolRelayWidget
         private Dictionary<string,object> MultiToolQuotaProvider()
         {
             var projected=new List<Dictionary<string,object>>();
-            long age=NowMs-Stamp(windowQuotas,"observed_ms");
-            if(age>=-1000 && age<=4000){
-                foreach(var row in GetList(windowQuotas,"items")){
-                    var id=GetStr(row,"id","");
-                    if(id!=Quota41 && id!=Quota4)continue;
-                    var value=Percent(row);
-                    if(value.HasValue)projected.Add(new Dictionary<string,object>{{"label",QuotaLabel(id)},{"remaining",value.Value}});
-                }
+            var now=NowMs;
+            foreach(var id in new[]{Quota41,Quota4}){
+                var value=WindowQuota(windowQuotas,id,now);
+                if(value.HasValue)projected.Add(new Dictionary<string,object>{{"label",QuotaLabel(id)},{"remaining",value.Value}});
             }
             return new Dictionary<string,object>{{"status","available"},{"windows",projected.ToArray()}};
         }
         private string MultiToolQuotaKey(){return _json.Serialize(MultiToolQuotaProvider());}
+        private sealed class HeaderQuota
+        {
+            public double Percent;
+            public long Observed,Reset;
+        }
+        private static readonly string[] HeaderQuotaClients={"Codex","Antigravity"};
+        private readonly Dictionary<string,HeaderQuota> headerQuotas=new Dictionary<string,HeaderQuota>(StringComparer.Ordinal);
+        private void AcceptHeaderQuotas(Dictionary<string,object> response,long now)
+        {
+            // This is fed by the explicit quota page only. No app-server or CLI
+            // invocation is allowed from painting or hovering the Home header.
+            var providers=GetList(response,"providers");
+            foreach(string client in HeaderQuotaClients){
+                var candidates=providers.FindAll(p=>GetStr(p,"client","")==client);
+                if(candidates.Count==0)continue;
+                if(candidates.Count!=1){headerQuotas.Remove(client);continue;}
+                var provider=candidates[0];string status=GetStr(provider,"status","");
+                if(status=="unavailable")continue; // The unrelated provider may still be current.
+                headerQuotas.Remove(client); // Explicit loss of access is not a transient read error.
+                if(status!="available")continue;
+                var windows=GetList(provider,"windows").FindAll(w=>MeasuredCount(w,"minutes",1)==300 &&
+                    (client!="Antigravity" || GetStr(w,"label","")=="Gemini"));
+                if(windows.Count!=1)continue;
+                var row=windows[0];object raw;
+                if(!row.TryGetValue("remaining",out raw) || !(raw is int || raw is long || raw is double || raw is decimal))continue;
+                var pct=QuotaValue(raw);
+                long reset=Stamp(row,"resets");
+                if(!pct.HasValue || reset<0 || reset>253402300799 || reset>0 && reset<=now/1000)continue;
+                headerQuotas[client]=new HeaderQuota{Percent=pct.Value,Observed=now,Reset=reset};
+            }
+        }
+        private double? HeaderQuotaPercent(string client,long now)
+        {
+            HeaderQuota value;
+            if(!headerQuotas.TryGetValue(client,out value))return null;
+            if(now<value.Observed || now-value.Observed>120000 ||
+                value.Reset>0 && now/1000>=value.Reset)return null;
+            return value.Percent;
+        }
+        private void PaintQuotaTab()
+        {
+            if(quotasTab==null)return;
+            var now=NowMs;
+            var codex=HeaderQuotaPercent("Codex",now);var gemini=HeaderQuotaPercent("Antigravity",now);
+            var key=codex+"|"+gemini;
+            if(key.Equals(quotasTab.Tag))return;
+            quotasTab.Tag=key;
+            var second=BrandedQuotaRing("Antigravity",gemini);second.Margin=new Thickness(3,0,0,0);
+            quotasTab.Content=Stack(true,BrandedQuotaRing("Codex",codex),second);
+            string name=T("Квоты","Quotas")+" · Codex · "+QuotaPeriod(300)+": "+MeasuredQuotaText(codex,true)+
+                " · Antigravity Gemini · "+QuotaPeriod(300)+": "+MeasuredQuotaText(gemini,true);
+            AutomationProperties.SetName(quotasTab,name);
+            AutomationProperties.SetHelpText(quotasTab,T("Откройте «Квоты», чтобы загрузить значения.","Open Quotas to load the values."));
+        }
+
         private void DrawHarnessQuotas()
         {
+            if(homeQuota)PaintQuotaTab();
             if(harnessHost==null)return;
             firstQuotaReset=0;harnessQuotaDirty=false;
             harnessHost.Children.Clear();
@@ -5018,10 +5185,11 @@ namespace MultiToolRelayWidget
             };tick.Start();
             var quotaClock=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(1250)};
             quotaClock.Tick+=delegate {
-                if(_win.IsVisible && (IsHome || homeQuota)){ReadQuotasIfDue();if(IsHome)DrawQuotas(snap);}
+                if(!_win.IsVisible){HideModelQuotaHover();return;}
+                if(IsHome || homeQuota){ReadQuotasIfDue();PaintQuotaTab();if(IsHome)DrawQuotas(snap);}
             };
             quotaClock.Start();
-            _win.Closed+=delegate{quotaClock.Stop();};
+            _win.Closed+=delegate{quotaClock.Stop();HideModelQuotaHover();};
             var look=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(33)};
             look.Tick+=delegate{FollowPointer();};look.Start();
             _win.Closed+=delegate{look.Stop();};
@@ -5042,7 +5210,7 @@ namespace MultiToolRelayWidget
                 } else Notice(T("Ctrl+Shift+M уже занято","Ctrl+Shift+M is unavailable"));
             };
             _win.Deactivated+=delegate{DismissQuota();};
-            _win.IsVisibleChanged+=delegate{if(!_win.IsVisible)DismissQuota();};
+            _win.IsVisibleChanged+=delegate{if(!_win.IsVisible){HideModelQuotaHover();DismissQuota();}};
             _win.PreviewMouseDown+=delegate(object sender,MouseButtonEventArgs e){
                 DismissQuota(e.ChangedButton==MouseButton.Left?e.OriginalSource as DependencyObject:null);
             };

@@ -127,6 +127,56 @@ PROBE = r"""
                         switch(++stage) {
                             case 1:
                                 if(!_demoMode || !IsHome || page!=1)throw new Exception("opening must land on session home");
+                                var initialQuotaTab=(StackPanel)quotasTab.Content;
+                                if(initialQuotaTab.Children.Count!=2 ||
+                                   ((Image)((Grid)initialQuotaTab.Children[0]).Children[1]).Source!=logos["codex"] ||
+                                   ((Image)((Grid)initialQuotaTab.Children[1]).Children[1]).Source!=logos["antigravity"] ||
+                                   AutomationProperties.GetName(quotasTab).Contains("0%") || harnessQuotaPending ||
+                                   !AutomationProperties.GetHelpText(quotasTab).Contains(T("Квоты","Quotas")))
+                                    throw new Exception("unknown provider quota needs genuine marks and a loading hint");
+                                foreach(var pair in new[]{Tuple.Create(newsTab,"inbox"),Tuple.Create(allTab,"history")}){
+                                    var mark=(Canvas)((DockPanel)pair.Item1.Content).Children[0];
+                                    if(((System.Windows.Shapes.Path)mark.Children[0]).Data!=icons[pair.Item2][0] ||
+                                        pair.Item1.MinWidth!=43)throw new Exception("icon navigation lost its native hit target");
+                                }
+                                var sampleClock=NowMs;
+                                Func<string,string,object[],Dictionary<string,object>> providerQuota=delegate(string source,string state,object[] rows){
+                                    return new Dictionary<string,object>{{"client",source},{"status",state},{"windows",rows}};
+                                };
+                                Func<string,object,double,long,Dictionary<string,object>> quotaWindow=delegate(string label,object period,double amount,long reset){
+                                    return new Dictionary<string,object>{{"label",label},{"minutes",period},{"remaining",amount},{"resets",reset}};
+                                };
+                                var codexEmpty=quotaWindow("",300,0,sampleClock/1000+100);
+                                var gg=quotaWindow("Gemini",300,84,sampleClock/1000+200);
+                                var unrelated=quotaWindow("Claude/GPT",300,8,sampleClock/1000+300);
+                                var off=new object[0];
+                                Action<Dictionary<string,object>[]> accept=delegate(Dictionary<string,object>[] providers){
+                                    AcceptHeaderQuotas(new Dictionary<string,object>{{"providers",providers}},sampleClock);
+                                };
+                                var oldQuotaControl=quotasTab;
+                                accept(new[]{providerQuota("Codex","available",new[]{codexEmpty,quotaWindow("",10080,99,sampleClock/1000+300)}),
+                                    providerQuota("Antigravity","available",new[]{gg,unrelated})});
+                                PaintQuotaTab();
+                                var headerRing=(Grid)((StackPanel)quotasTab.Content).Children[0];
+                                if(oldQuotaControl!=quotasTab || ((Ellipse)headerRing.Children[0]).Stroke!=Rose ||
+                                   HeaderQuotaPercent("Codex",sampleClock)!=0 ||
+                                   HeaderQuotaPercent("Antigravity",sampleClock)!=84 || harnessQuotaPending)
+                                    throw new Exception("zero, 5h Gemini, or clean polling contract lost");
+                                accept(new[]{providerQuota("Codex","unavailable",off),providerQuota("Antigravity","restricted",new[]{gg})});
+                                if(HeaderQuotaPercent("Codex",sampleClock)!=0 || HeaderQuotaPercent("Antigravity",sampleClock).HasValue ||
+                                   HeaderQuotaPercent("Codex",sampleClock+100000).HasValue)
+                                    throw new Exception("provider failure, revoked quota or reset crossed cache boundary");
+                                accept(new[]{providerQuota("Antigravity","available",new[]{unrelated})});
+                                if(HeaderQuotaPercent("Antigravity",sampleClock).HasValue)
+                                    throw new Exception("5h Gemini substituted another model");
+                                accept(new[]{providerQuota("Codex","available",new[]{codexEmpty,codexEmpty}),
+                                    providerQuota("Antigravity","available",new[]{quotaWindow("Gemini","300",98,0)})});
+                                if(HeaderQuotaPercent("Codex",sampleClock).HasValue || HeaderQuotaPercent("Antigravity",sampleClock).HasValue)
+                                    throw new Exception("ambiguous/damaged metering did not become unknown");
+                                accept(new[]{providerQuota("Antigravity","available",new[]{quotaWindow("Gemini",300,2,0)})});
+                                if(HeaderQuotaPercent("Antigravity",sampleClock+120001).HasValue)
+                                    throw new Exception("quota without a reset did not expire");
+                                headerQuotas.Clear();PaintQuotaTab();
                                 hoverProbe(CreateButtonTemplate(),true,false);
                                 hoverProbe(CreateButtonTemplate(8,false),false,false);
                                 hoverProbe(CreateButtonTemplate(16,false),false,false);
@@ -213,17 +263,39 @@ PROBE = r"""
                                    quotaOptions.Length!=2 || quotaHint.Visibility!=Visibility.Collapsed)
                                     throw new Exception("quota ring or detail rows");
                                 _win.UpdateLayout();
-                                var quotaLine=quotaBadge.Content as StackPanel;
-                                var whale=quotaLine==null?null:quotaLine.Children[0] as Image;
-                                if(whale==null || whale.Source!=logos["deepseek"] || whale.ActualWidth<15 ||
-                                   whale.ActualHeight<15 || quotaLine.Children.Count!=3 ||
-                                   !((TextBlock)quotaLine.Children[1]).Text.StartsWith("V4.1") ||
-                                   whale.TranslatePoint(new Point(whale.ActualWidth,0),quotaLine).X+3>
-                                       quotaLine.Children[1].TranslatePoint(new Point(),quotaLine).X)
-                                    throw new Exception("main quota needs the packaged DeepSeek mark before 4.1");
+                                var quotaLine=quotaBadge.Content as Grid;
+                                var whale=quotaLine==null?null:quotaLine.Children[quotaLine.Children.Count-1] as Image;
+                                if(whale==null || whale.Source!=logos["deepseek"] || whale.ActualWidth<13 ||
+                                   whale.ActualHeight<13 || quotaLine.Children.Count!=3 || quotaBadge.ActualWidth<38 ||
+                                   quotaLine.IsHitTestVisible || quotaLine.Children[0] is TextBlock ||
+                                   quotaLine.Children[1] is TextBlock || quotaLine.Children[2] is TextBlock)
+                                    throw new Exception("main quota needs icon and ring, without permanent values");
                                 noHover(quotaBadge);
                                 if(quotaPopup!=null || String.IsNullOrEmpty(AutomationProperties.GetHelpText(quotaBadge)))
                                     throw new Exception("quota appeared without a click or lost help");
+                                var selectedSize=shell.RenderSize;
+                                if(modelQuotaHover!=null && modelQuotaHover.IsVisible)
+                                    throw new Exception("model details visible without hover");
+                                quotaBadge.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,Environment.TickCount){RoutedEvent=UIElement.MouseEnterEvent});
+                                if(modelHoverTimer==null || !modelHoverTimer.IsEnabled)
+                                    throw new Exception("hover did not arm the short dwell");
+                                ShowModelQuotaHover();_win.UpdateLayout();
+                                if(modelQuotaHover==null || !modelQuotaHover.IsVisible || modelQuotaHover.IsHitTestVisible ||
+                                   modelQuotaValue.Text!=QuotaModel(Quota41)+"  ·  76%" || shell.RenderSize!=selectedSize)
+                                    throw new Exception("model hover shows wrong data, steals clicks, or changed geometry");
+                                quotaBadge.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice,Environment.TickCount){RoutedEvent=UIElement.MouseLeaveEvent});
+                                if(modelQuotaHover.IsVisible || modelHoverTimer.IsEnabled)
+                                    throw new Exception("hover lingered after pointer left");
+                                var s0=NowMs;
+                                var partial=new Dictionary<string,object>{{"observed_ms",s0+5},{"items",new object[]{
+                                    new Dictionary<string,object>{{"id",Quota41},{"remaining_pct",0}}
+                                }}};
+                                limits["observed_ms"]=s0;
+                                var cached=MergeWindowQuotas(limits,partial,s0+5);
+                                cached=MergeWindowQuotas(cached,null,s0+5);
+                                if(WindowQuota(cached,Quota41,s0+5)!=0 || WindowQuota(cached,Quota4,s0+5)!=100 ||
+                                   WindowQuota(cached,Quota4,s0+4001).HasValue || !WindowQuota(cached,Quota41,s0+4001).HasValue)
+                                    throw new Exception("MultiTool samples changed freshness/model on partial read");
                                 var beforeQuota=shell.RenderSize;
                                 click(quotaBadge);_win.UpdateLayout();
                                 var popup=quotaPopup;
@@ -260,11 +332,12 @@ PROBE = r"""
                                 if(!popup.IsOpen || v4Button!=quotaOptions[1])throw new Exception("quota refresh replaced pressed button");
                                 click(v4Button);_win.UpdateLayout();
                                 Action<string,string> pinnedQuota=delegate(string modelId,string expected){
-                                    var display=(StackPanel)quotaBadge.Content;
-                                    var label=((TextBlock)display.Children[1]).Text;
-                                    if(primaryQuota!=modelId || label!=QuotaLabel(modelId)+"  "+expected ||
-                                       AutomationProperties.GetName(quotaBadge)!=QuotaModel(modelId)+" · "+expected+" · "+T("Лимиты MultiTool","MultiTool limits") ||
-                                       ((Image)display.Children[0]).Source!=logos["deepseek"] || shell.RenderSize!=beforeQuota)
+                                    var display=(Grid)quotaBadge.Content;
+                                    var label=AutomationProperties.GetName(quotaBadge);
+                                    if(primaryQuota!=modelId ||
+                                       label!=QuotaModel(modelId)+" · "+expected+" · "+T("Лимиты MultiTool","MultiTool limits") ||
+                                       ((Image)display.Children[display.Children.Count-1]).Source!=logos["deepseek"] ||
+                                       shell.RenderSize!=beforeQuota)
                                         throw new Exception("wrong model, stale percentage or changed widget geometry: "+label);
                                     for(int k=0;k<2;k++){
                                         var choice=quotaOptions[k];
@@ -282,13 +355,13 @@ PROBE = r"""
                                 pinnedQuota(Quota4,"99%");
                                 meter4["remaining_pct"]=50;limits["observed_ms"]=NowMs;DrawQuotas(null);
                                 pinnedQuota(Quota4,"50%");
-                                var pinnedRing=(Canvas)((StackPanel)quotaBadge.Content).Children[2];
+                                var pinnedRing=(Grid)quotaBadge.Content;
                                 var pinnedArc=(ArcSegment)((PathGeometry)((System.Windows.Shapes.Path)pinnedRing.Children[1]).Data).Figures[0].Segments[0];
-                                if(pinnedArc.IsLargeArc || Math.Abs(pinnedArc.Point.Y-20.5)>.01)
+                                if(pinnedArc.IsLargeArc || Math.Abs(pinnedArc.Point.Y-24)>.01)
                                     throw new Exception("quota ring still tracks the wrong model");
                                 meter4.Remove("remaining_pct");DrawQuotas(null);pinnedQuota(Quota4,"—");
                                 meter4["remaining_pct"]=100;DrawQuotas(null);pinnedQuota(Quota4,"100%");
-                                if(((Ellipse)((Canvas)((StackPanel)quotaBadge.Content).Children[2]).Children[0]).Stroke!=Mint)
+                                if(((Ellipse)((Grid)quotaBadge.Content).Children[0]).Stroke!=Mint)
                                     throw new Exception("full quota is not rendered on pinned model");
                                 Action<Key> quotaKeyEvent=delegate(Key key){
                                     var evt=new KeyEventArgs(Keyboard.PrimaryDevice,PresentationSource.FromVisual(_win),Environment.TickCount,key){
