@@ -85,6 +85,10 @@ try {
     $names=$t.GetField('ClientNames',$sf)
     $names.SetValue($null,[string[]]@($name))
     if(($names.GetValue($null) -join ',') -cne $name){throw 'client isolation failed'}
+    $bases=$t.GetField("DesktopBases",$sf)
+    $bases.SetValue($null,[string[]]@($dir,$homeDir))
+    $folders=$t.GetField("DesktopFolders",$sf).GetValue($null)
+    $folders.Add($name,[IO.Path]::GetFileName($homeDir))
     $testExe=Join-Path $homeDir ($name+'.exe')
     $dummy=@"
 using System;
@@ -113,7 +117,8 @@ class NoFocusForm:Form {
             if(File.Exists("finish") || DateTime.UtcNow>end){Application.ExitThread();return;}
             if(File.Exists("show") && !form.Visible){form.Text="QA";form.Show();form.Hide();form.Show();}
         };
-        timer.Start();File.WriteAllText("ready","");Application.Run();form.Dispose();
+        timer.Start();File.AppendAllText("launch-args",Environment.GetCommandLineArgs().Length+"\n");
+        File.WriteAllText("ready","");Application.Run();form.Dispose();
     }
 }
 "@
@@ -164,10 +169,19 @@ public static class RelayTestListener {
             Start-Sleep -Milliseconds 50
         }
     }
+    $restartClient=$t.GetNestedType('RestartClient',[Reflection.BindingFlags]::NonPublic)
+    $listType=[Collections.Generic.List[object]].GetGenericTypeDefinition().MakeGenericType([type[]]@($restartClient))
+    $restartList=[Activator]::CreateInstance($listType)
     function Ask-Close($snapshot,[bool]$allowed,[int]$wait=500){
-        $parameters=New-Object object[] 3
-        $parameters[0]=$snapshot;$parameters[1]=$allowed;$parameters[2]=$wait
+        $parameters=New-Object object[] 4
+        $parameters[0]=$snapshot;$parameters[1]=$allowed;$parameters[2]=$wait;$parameters[3]=$restartList
         return ,$t.GetMethod('CloseApproved',$sf).Invoke($null,$parameters)
+    }
+    function Restore-ClosedApps {
+        $arguments=New-Object object[] 1
+        $arguments[0]=$restartList
+        $message=$t.GetMethod('RestoreClosedClients',$sf).Invoke($null,$arguments)
+        if($message -ne "" -or $restartList.Count -ne 0){throw "restore failed: $message"}
     }
     $scan=$t.GetMethod('RunningClients',$sf)
     $closeRequest=Join-Path $homeDir 'request'
@@ -207,14 +221,53 @@ public static class RelayTestListener {
         [IO.File]::WriteAllText($refuse,'')
         $left=Ask-Close $list $true
         if(!$left.Length -or $proc.HasExited -or [IO.File]::ReadAllText($closeRequest) -ne 'x'){throw 'refusal ignored'}
+        Restore-ClosedApps
+        if(@(Get-Process -Name $name).Count -ne 1){throw 'refusing app was restarted'}
         [IO.File]::Delete($refuse)
         $left=Ask-Close $list $true 4000
         if($left.Length -or !$proc.WaitForExit(1500) -or [IO.File]::ReadAllText($closeRequest) -ne 'xx'){throw 'normal close failed'}
         'PASS: consented windows only; tray, no, PID reuse, busy, queued, malformed, idle, refusal and graceful close'
+        Restore-ClosedApps
+        $argsLog=Join-Path $homeDir 'launch-args'
+        Wait-For {@([IO.File]::ReadAllLines($argsLog)).Count -eq 2} 'verified restart'
+        if(([IO.File]::ReadAllLines($argsLog) -join ',') -ne '1,1'){throw 'wizard replayed arguments'}
+        $revived=Get-Process -Name $name
+        if($revived.Id -eq $proc.Id){throw 'app was not rebuilt as a new process'}
+        'PASS: only the consented stopped process is relaunched, without arguments'
+
+        # Two distinct products. If one vetoes exit, installation is cancelled
+        # and only the other successfully stopped process is restored.
+        $otherName='RlyQA'+[Guid]::NewGuid().ToString("N").Substring(0,8)
+        $otherFolder=Join-Path $homeDir 'other'
+        [IO.Directory]::CreateDirectory($otherFolder)|Out-Null
+        $otherPath=Join-Path $otherFolder ($otherName+'.exe')
+        $folders.Add($otherName,'other')
+        Add-Type -TypeDefinition $dummy.Replace($name,$otherName).Replace('NoFocusForm','SecondNoFocusForm') -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $otherPath -OutputType WindowsApplication
+        $names.SetValue($null,[string[]]@($name,$otherName))
+        [IO.File]::WriteAllText((Join-Path $otherFolder 'show'),'')
+        [IO.File]::WriteAllText((Join-Path $otherFolder 'refuse'),'')
+        $other=Start-Process -FilePath $otherPath -WorkingDirectory $otherFolder -WindowStyle Hidden -PassThru
+        try{
+            Wait-For {$snapshot=$scan.Invoke($null,@()); $snapshot.Length -eq 2 -and @($snapshot|Where-Object Handle -NE ([IntPtr]::Zero)).Count -eq 2} 'two visible dummy apps'
+            $left=Ask-Close ($scan.Invoke($null,@())) $true 2000
+            if(@($left).Count -ne 1 -or $left[0].Id -ne $other.Id -or !$revived.WaitForExit(1000)){throw 'unexpected partial close result'}
+            Restore-ClosedApps
+            Wait-For {@([IO.File]::ReadAllLines($argsLog)).Count -eq 3} 'restoration after cancelled update'
+            if($other.HasExited -or @(Get-Process -Name $otherName).Count -ne 1){throw 'refusing second app was restarted'}
+            'PASS: a partial close restores only the closed app when the other app vetoes'
+        }finally{
+            [IO.File]::WriteAllText((Join-Path $otherFolder 'finish'),'')
+            if(!$other.WaitForExit(5000)){throw 'second dummy failed to exit'}
+            $other.Dispose()
+        }
     }finally{
         [IO.File]::WriteAllText((Join-Path $homeDir 'finish'),'')
         if(!$proc.WaitForExit(6000)){throw 'dummy did not exit normally'}
         $proc.Dispose()
+        if($revived){$revived.Dispose()}
+        foreach($remaining in @(Get-Process -Name $name -ErrorAction SilentlyContinue)){
+            try{if(!$remaining.WaitForExit(6000)){throw 'restored dummy still running'}}finally{$remaining.Dispose()}
+        }
     }
 } finally {
     if ([IO.Path]::GetDirectoryName($homeDir) -eq $dir -and [IO.Path]::GetFileName($homeDir) -match '^relay-wizard-test-[a-f0-9]{32}$' -and

@@ -7,6 +7,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -18,6 +20,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using IOPath=System.IO.Path;
 using Proc=System.Diagnostics.Process;
 [assembly:AssemblyTitle("MultiTool Relay Setup")]
@@ -265,13 +268,53 @@ internal sealed partial class Setup {
     // helper, another session or a new process that happens to reuse a PID.
     static readonly string[] ClientNames={"T3 Code","T3 Code (Beta)","T3 Code (Alpha)","T3 Code (Nightly)",
         "OpenCode","OpenCode Desktop","opencode-cli","opencode2","MultiTool"};
+    static readonly Dictionary<string,string> DesktopFolders=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase){
+        {"MultiTool","MultiTool"},{"OpenCode","ai.opencode.desktop"},{"OpenCode Desktop","ai.opencode.desktop"},
+        {"T3 Code","t3code"},{"T3 Code (Beta)","t3code"},{"T3 Code (Alpha)","t3code"},{"T3 Code (Nightly)","t3code"}};
+    static readonly string[] DesktopBases={
+        IOPath.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs"),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)};
+    [DllImport("advapi32.dll",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool OpenProcessToken(IntPtr process,uint rights,out SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetTokenInformation(SafeAccessTokenHandle token,int kind,out int value,int size,out int returned);
+    static bool SameWindowsUser(Proc process){
+        SafeAccessTokenHandle token;
+        if(!OpenProcessToken(process.Handle,0x8,out token))return false; // TOKEN_QUERY
+        using(token)
+        using(var owner=new WindowsIdentity(token.DangerousGetHandle()))
+        using(var user=WindowsIdentity.GetCurrent()){
+            // Do not relaunch a normal app at the elevated wizard's privilege
+            // (or the reverse); insist on corresponding admin-token state.
+            int ownerElevated,userElevated,ignored;
+            return owner.User!=null && owner.User.Equals(user.User) &&
+                   GetTokenInformation(token,20,out ownerElevated,4,out ignored) &&
+                   GetTokenInformation(user.AccessToken,20,out userElevated,4,out ignored) &&
+                   ownerElevated==userElevated;
+        }
+    }
+    static bool KnownDesktop(string name,string path){
+        string folder;
+        if(!DesktopFolders.TryGetValue(name,out folder)||!IOPath.IsPathRooted(path))return false;
+        foreach(string location in DesktopBases){
+            if(string.IsNullOrEmpty(location))continue;
+            string dir=IOPath.Combine(location,folder),candidate=IOPath.Combine(dir,name+".exe");
+            if(string.Equals(path,candidate,StringComparison.OrdinalIgnoreCase) &&
+               Normal(location) && Normal(dir) && Normal(candidate))return true;
+        }
+        return false;
+    }
     sealed class ClientWindow {
-        public string Name;
+        public string Name,Executable;
         public int Id;
         public long Started;
         public IntPtr Handle;
         public bool SameWindow(ClientWindow c){
-            return Handle!=IntPtr.Zero && Handle==c.Handle && Name==c.Name && Id==c.Id && Started==c.Started;
+            return Handle!=IntPtr.Zero && Handle==c.Handle && Name==c.Name && Id==c.Id && Started==c.Started &&
+                   string.Equals(Executable,c.Executable,StringComparison.OrdinalIgnoreCase);
         }
     }
     static ClientWindow WindowOf(Proc process,string name,int session){
@@ -280,13 +323,17 @@ internal sealed partial class Setup {
             if(name=="opencode-cli" || name=="opencode2" || process.SessionId!=session ||
                !string.Equals(process.ProcessName,name,StringComparison.OrdinalIgnoreCase) ||
                process.MainWindowHandle==IntPtr.Zero)return item;
-            string product=process.MainModule.FileVersionInfo.ProductName;
+            var module=process.MainModule;
+            string path=module.FileName,product=module.FileVersionInfo.ProductName;
+            if(!KnownDesktop(name,path) || !SameWindowsUser(process))return item;
             if(!string.Equals(product,name,StringComparison.OrdinalIgnoreCase) &&
                !(name=="OpenCode Desktop" && product=="OpenCode") &&
                !(name.StartsWith("T3 Code (") && product=="T3 Code"))return item;
             item.Started=process.StartTime.ToUniversalTime().Ticks;
             item.Handle=process.MainWindowHandle;
+            item.Executable=path;
         }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+         catch(IOException){}catch(UnauthorizedAccessException){}catch(System.Security.SecurityException){}
         return item;
     }
     static ClientWindow[] RunningClients(){
@@ -335,16 +382,41 @@ internal sealed partial class Setup {
                 throw new ActiveRequests();
         }
     }
-    static ClientWindow[] CloseApproved(ClientWindow[] approved,bool consent,int waitMs){
+    sealed class RestartClient {
+        public ClientWindow Window;
+        public Proc Original;
+        public DownloadIdentity Identity;
+        public string Digest;
+        public long Size;
+    }
+    static RestartClient RememberClient(ClientWindow window,Proc process){
+        using(var file=OpenDownloadPath(window.Executable,0x80000000,1,false))
+        using(var read=new FileStream(file,FileAccess.Read)){
+            var meta=DownloadInfo(file,false);
+            Require(read.Length>0 && read.Length<=512L*1024*1024);
+            return new RestartClient{Window=window,Original=process,Identity=meta,Size=read.Length,Digest=StreamDigest(read)};
+        }
+    }
+    static ClientWindow[] CloseApproved(ClientWindow[] approved,bool consent,int waitMs,List<RestartClient> restart){
         if(!consent)return approved;
         using(var self=Proc.GetCurrentProcess()){
             foreach(var item in approved.Where(c=>c.Handle!=IntPtr.Zero)){
                 CheckIdle(); // A request may have started while the prompt was open.
+                Proc p=null;
                 try{
-                    using(var p=Proc.GetProcessById(item.Id)){
-                        if(item.SameWindow(WindowOf(p,item.Name,self.SessionId)))p.CloseMainWindow();
+                    p=Proc.GetProcessById(item.Id);
+                    if(!item.SameWindow(WindowOf(p,item.Name,self.SessionId)))continue;
+                    var candidate=RememberClient(item,p);
+                    // Hashing may take a moment; recheck the same process and
+                    // the Relay queue before the only allowed close operation.
+                    CheckIdle();
+                    p.Refresh();
+                    if(item.SameWindow(WindowOf(p,item.Name,self.SessionId)) && p.CloseMainWindow()){
+                        restart.Add(candidate);p=null; // keep the live process handle for exit evidence
                     }
-                }catch(ArgumentException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+                }catch(ArgumentException){}catch(InvalidOperationException){}
+                 catch(System.ComponentModel.Win32Exception){}catch(IOException){}catch(UnauthorizedAccessException){}
+                finally{if(p!=null)p.Dispose();}
             }
         }
         var elapsed=Stopwatch.StartNew();
@@ -353,6 +425,52 @@ internal sealed partial class Setup {
             if(remaining.Length==0 || elapsed.ElapsedMilliseconds>=waitMs)return remaining;
             Thread.Sleep(200);
         }
+    }
+    static bool IsAlreadyRunning(ClientWindow window,int session){
+        var processes=Proc.GetProcessesByName(window.Name);
+        try{
+            foreach(var item in processes){
+                try{
+                    if(item.SessionId==session && SameWindowsUser(item) &&
+                       string.Equals(item.MainModule.FileName,window.Executable,StringComparison.OrdinalIgnoreCase))return true;
+                }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){
+                    return true; // unknown process of the same name: do not start a second copy
+                }
+            }
+            return false;
+        }finally{foreach(var item in processes)item.Dispose();}
+    }
+    static string RestoreClosedClients(List<RestartClient> restart){
+        var failures=new List<string>();
+        var started=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using(var self=Proc.GetCurrentProcess()){
+            foreach(var item in restart.OrderBy(r=>r.Window.Name=="MultiTool"?0:r.Window.Name.StartsWith("OpenCode")?1:2)){
+                using(item.Original){
+                    var window=item.Window;
+                    try{
+                        // Do not reopen an app that declined, is still leaving
+                        // slowly, was restarted by the user, or changed on disk.
+                        if(!item.Original.HasExited || started.Contains(window.Executable) ||
+                           IsAlreadyRunning(window,self.SessionId))continue;
+                        Require(KnownDesktop(window.Name,window.Executable));
+                        using(var file=OpenDownloadPath(window.Executable,0x80000000,1,false))
+                        using(var read=new FileStream(file,FileAccess.Read)){
+                            Require(DownloadInfo(file,false).Same(item.Identity) && read.Length==item.Size &&
+                                    StreamDigest(read)==item.Digest);
+                            if(IsAlreadyRunning(window,self.SessionId))continue;
+                            // Fixed absolute executable only. Never replay CLI
+                            // arguments, workspaces, URIs or shell commands.
+                            using(var process=Proc.Start(new ProcessStartInfo(window.Executable){
+                                UseShellExecute=false,WorkingDirectory=IOPath.GetDirectoryName(window.Executable)}))
+                                Require(process!=null);
+                            started.Add(window.Executable);
+                        }
+                    }catch(Exception){failures.Add(window.Name);}
+                }
+            }
+        }
+        restart.Clear();
+        return failures.Count==0?"":"Не удалось безопасно открыть снова: "+string.Join(", ",failures.Distinct())+". Откройте вручную.";
     }
     Window CloseDialog(ClientWindow[] clients){
         var dialog=new Window{Title="MultiTool Relay",Width=480,SizeToContent=SizeToContent.Height,
@@ -369,7 +487,7 @@ internal sealed partial class Setup {
                 Margin=new Thickness(0,10,0,0),FontWeight=FontWeights.SemiBold,
                 Foreground=(Brush)w.FindResource(canRequest?"Accent":"Quiet")});
         }
-        content.Children.Add(new TextBlock{Text="Сохраните работу и дождитесь завершения задач. Мастер попросит окна закрыться и продолжит установку только после выхода из приложений. Принудительного завершения не будет.",
+        content.Children.Add(new TextBlock{Text="Сохраните работу и убедитесь, что в перечисленных приложениях нет активных задач. Мастер попросит окна закрыться и продолжит установку только после выхода из приложений. Принудительного завершения не будет. Закрытые мастером приложения будут открыты снова.",
             TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,16,0,20),Foreground=(Brush)w.FindResource("Quiet")});
         var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
         var cancel=new Button{Content="Закрою сам",IsDefault=true,IsCancel=true,Margin=new Thickness(0,0,10,0)};
@@ -379,7 +497,7 @@ internal sealed partial class Setup {
         actions.Children.Add(cancel);actions.Children.Add(allow);content.Children.Add(actions);dialog.Content=content;
         return dialog;
     }
-    async Task<bool> PrepareClients(bool install){
+    async Task<bool> PrepareClients(bool install,List<RestartClient> restart){
         var list=await Task.Run(()=>RunningClients());
         if(list.Length==0)return true;
         if(install && list.Any(c=>c.Handle!=IntPtr.Zero)){
@@ -387,7 +505,7 @@ internal sealed partial class Setup {
             bool allowed=CloseDialog(list).ShowDialog()==true;
             if(allowed){
                 T("Intro").Text="Ждём выхода из приложений. Если появится запрос на сохранение, ответьте в самом приложении.";
-                list=await Task.Run(()=>CloseApproved(list,allowed,10000));
+                list=await Task.Run(()=>CloseApproved(list,allowed,10000,restart));
                 if(list.Length==0)return true;
             }
         }
@@ -478,7 +596,8 @@ internal sealed partial class Setup {
         Socket lease=null;
         working=true;
         var content=(UIElement)w.Content;content.IsEnabled=false;
-        bool quick=false;
+        bool quick=false,readyForFullInstall=false;
+        var restart=new List<RestartClient>();
         try{
             if(install && Flag(info,"installed")){
                 object value;info.TryGetValue("target",out value);
@@ -491,21 +610,31 @@ internal sealed partial class Setup {
                     quick=result==4;
                 }
             }
-            if(!quick && !await PrepareClients(install))return;
-            if(install && !quick){
-                // Hold the endpoint until configuration and registration finish.
-                lease=await Task.Run(()=>ReserveBridge());
-                if((await Task.Run(()=>RunningClients())).Length!=0){
-                    lease.Dispose();T("Intro").Text="Приложение снова запущено. Закройте его и повторите установку.";return;
-                }
+            if(!quick && await PrepareClients(install,restart)){
+                if(install){
+                    // Hold the endpoint until configuration and registration finish.
+                    lease=await Task.Run(()=>ReserveBridge());
+                    readyForFullInstall=(await Task.Run(()=>RunningClients())).Length==0;
+                    if(!readyForFullInstall)T("Intro").Text="Приложение снова запущено. Закройте его и повторите установку.";
+                }else readyForFullInstall=true;
             }
         }catch(Exception ex){
-            if(lease!=null)lease.Dispose();
+            readyForFullInstall=false;
             T("Intro").Text=ex is WidgetUpdateUnverified?ex.Message:ex is WidgetUpdateBusy?
                 "Порт Relay занят. Дождитесь окончания работы или закройте MultiTool и повторите.":ex is ActiveRequests?"В Relay есть активные запросы или очередь. Дождитесь завершения и повторите установку.":
                 "Не удалось подтвердить простой Relay. Завершите задачи, закройте приложения и проверьте трей, затем повторите.";
+        }finally{
+            if(!readyForFullInstall && lease!=null)lease.Dispose();
+        }
+        if(!quick && !readyForFullInstall){
+            if(restart.Count!=0){
+                string warningRestore=await Task.Run(()=>RestoreClosedClients(restart));
+                if(warningRestore!="")T("Intro").Text+=" "+warningRestore;
+            }
+            content.IsEnabled=true;working=false;
             return;
-        }finally{content.IsEnabled=true;working=false;}
+        }
+        content.IsEnabled=true;
         if(quick){
             working=true;done=true;canLaunch=true;notice=false;Page("Process");Visible("Next",false);
             Get<ProgressBar>("Progress").Value=100;
@@ -524,10 +653,14 @@ internal sealed partial class Setup {
         T("Intro").Text="Не закрывайте мастер до завершения проверки.";
         Get<TextBox>("Log").Clear();Get<ProgressBar>("Progress").Value=5;
         canLaunch=false;done=false;notice=false;
+        bool updateInstalled=false;
         try{
             await Task.Run(()=>Run(action,line=>w.Dispatcher.BeginInvoke(new Action(()=>Log(line)))));
             if(install){
-                try{RegisterShell();}catch(Exception ex){notice=true;Log("Ярлыки или регистрация: "+ex.Message);}
+                try{
+                    RegisterShell();
+                    updateInstalled=FileVersionInfo.GetVersionInfo(Installed).ProductVersion==TagOf(App).Substring(1);
+                }catch(Exception ex){notice=true;Log("Ярлыки или регистрация: "+ex.Message);}
             }else if(action=="purge")UnregisterShell();
             else {
                 if(!File.Exists(IOPath.Combine(Root,"enabled")))CleanWidgetLink();
@@ -540,12 +673,17 @@ internal sealed partial class Setup {
             canLaunch=install&&File.Exists(IOPath.Combine(Root,"widget.ps1"));
             T("Intro").Text=install?"Откройте MultiTool, войдите в аккаунт и запустите выбранные приложения. Для работы моста не закрывайте MultiTool.":"При следующем запуске приложения загрузят обновлённые настройки.";
         }catch(Exception ex){T("Heading").Text="Действие не завершено";T("Intro").Text="Подробности ниже. Проверьте приложения и повторите попытку.";Log(ex.Message);}
-        finally{
-            if(lease!=null)lease.Dispose();
-            done=true;working=false;
-            B("Next").Content=canLaunch?"Открыть виджет":"Закрыть";B("Next").IsEnabled=true;Visible("Next",true);
-            B("Back").Content=canLaunch?"Закрыть":"К настройке";B("Back").IsEnabled=true;
+        finally{if(lease!=null)lease.Dispose();}
+        if(restart.Count!=0){
+            string warningRestore=await Task.Run(()=>RestoreClosedClients(restart));
+            if(warningRestore!="")T("Intro").Text+=" "+warningRestore;
         }
+        if(updateInstalled){
+            try{if(await Task.Run(()=>RestartOpenWidget()))canLaunch=false;}catch(Exception){}
+        }
+        done=true;working=false;
+        B("Next").Content=canLaunch?"Открыть виджет":"Закрыть";B("Next").IsEnabled=true;Visible("Next",true);
+        B("Back").Content=canLaunch?"Закрыть":"К настройке";B("Back").IsEnabled=true;
     }
     static string PowerShell(){return IOPath.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");}
     static string WidgetArgs(){return "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "+Quote(IOPath.Combine(Root,"widget.ps1"))+" -Root "+Quote(Root);}
