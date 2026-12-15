@@ -1,12 +1,11 @@
 """Relay's Windows widget adapter. One request via stdin, one JSON result via stdout.
 
 Read the T3 projection and query the OpenCode CLI. A decision on a still-pending
-OpenCode or T3 permission decision or an explicit OpenCode compaction is the only write.
+OpenCode or T3 permission decision is the only write. Context and token statistics are read-only.
 """
 import concurrent.futures
 import datetime
 import json
-import hashlib
 import os
 import re
 import sqlite3
@@ -86,8 +85,8 @@ def command(args):
     return data
 
 
-def api(path, body=None, *, trusted_cli=None):
-    args = [str(trusted_cli or executable()), "api", "GET" if body is None else "POST", "/api/" + path]
+def api(path, body=None):
+    args = [str(executable()), "api", "GET" if body is None else "POST", "/api/" + path]
     if body is not None:
         args += ["--data", json.dumps(body, ensure_ascii=False)]
     result = command(args)
@@ -619,27 +618,12 @@ def text_parts(parts, kinds):
     return "\n".join(out)
 
 
-# Compaction is a native write. Pin the known Authenticode-verified
-# Windows OpenCode 2.5.1-x64 CLI; a new release must be verified before enabling.
-COMPACT_CLI_SHA256 = frozenset({
-    "435545fa956faebbe10314a73258dc50100a0f7420d3868c9e54254fea4e6e37",
-})
-
-
-def compact_cli():
-    binary = executable()
-    with binary.open("rb") as file:
-        fingerprint = hashlib.file_digest(file, "sha256").hexdigest()
-    return binary if fingerprint in COMPACT_CLI_SHA256 else None
-
-
 def context_count(value, minimum=0):
     return value if type(value) is int and minimum <= value <= 2147483647 else None
 
 
-def context_record(source, used=None, limit=None, can_compact=False):
-    return dict(used=context_count(used), limit=context_count(limit, 1),
-                source=source, can_compact=bool(can_compact))
+def context_record(source, used=None, limit=None):
+    return dict(used=context_count(used), limit=context_count(limit, 1), source=source)
 
 
 def native_model_id(model):
@@ -704,55 +688,15 @@ def open_context_limit(item, model):
     return context_count(limit.get("input") if "input" in limit else limit.get("context"), 1)
 
 
-def open_context_target(sid, call=None):
-    call = api if call is None else call
+def open_context_target(sid):
     if not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,120}", sid):
         raise ValueError("invalid OpenCode id")
-    session = call("session/" + sid)
+    session = api("session/" + sid)
     stamp = session.get("time") if isinstance(session, dict) else None
     if (not isinstance(stamp, dict) or session.get("id") != sid or session.get("parentID")
             or stamp.get("archived") or stamp.get("deleted")):
         raise StaleRequest("missing OpenCode session")
     return session
-
-
-def open_context_idle(session, active):
-    if not isinstance(active, dict):
-        return False
-    stamp = session["time"]
-    return (session["id"] not in active and epoch_ms(stamp.get("idle")) > 0
-            and 0 < epoch_ms(stamp.get("busy")) <= epoch_ms(stamp.get("idle"))
-            and session.get("outcome") == "succeeded")
-
-
-def open_context_owned(sid):
-    if conversation_origins("OpenCode", sid) != [sid]:
-        return False
-    if not (T3 / "userdata/statev2.sqlite").is_file():
-        return True
-    # Also reject any other T3 OpenCode instance with a matching native
-    # thread; conversation_origins covers Relay's registered instance.
-    try:
-        db = database()
-        try:
-            mapped = db.execute(f"""select 1 from {PREFIX}provider_threads
-                where driver='opencode' and
-                (provider_session_id=? or json_extract(payload_json,'$.nativeThreadRef.nativeId')=?)
-                limit 1""", (sid, sid)).fetchone()
-            return mapped is None
-        finally:
-            db.close()
-    except (OSError, sqlite3.Error):
-        return False
-
-
-def open_context_revision(session):
-    # Only native identity and run clocks; no chat text, credentials or path.
-    model = session["model"]
-    stamp = session["time"]
-    binding = [session["id"], model.get("providerID"), native_model_id(model), model.get("variant"),
-               epoch_ms(stamp.get("busy")), epoch_ms(stamp.get("idle")), session.get("outcome")]
-    return hashlib.sha256(json.dumps(binding, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
 
 
 def open_context(sid, messages):
@@ -765,16 +709,7 @@ def open_context(sid, messages):
         limit = open_context_limit(session, model)
     except Exception:
         limit = None
-    try:
-        can = (used is not None and model.get("providerID") == PROVIDER
-               and open_context_owned(sid) and open_context_idle(session, api("session/active"))
-               and compact_cli() is not None)
-    except Exception:
-        can = False
-    result = context_record("OpenCode", used, limit, can)
-    if can:
-        result["compact_revision"] = open_context_revision(session)
-    return result
+    return context_record("OpenCode", used, limit)
 
 
 def t3_context(sid):
@@ -804,45 +739,85 @@ def t3_context(sid):
         db.close()
 
 
-def compact_open_context(sid, revision):
-    if not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,120}", sid):
-        raise ValueError("invalid OpenCode id")
-    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
-        raise StaleRequest("missing OpenCode revision")
-    if not open_context_owned(sid):
-        return {"error": "unsupported"}
-    binary = compact_cli()
-    if binary is None:
-        return {"error": "unsupported"}
+def response_usage(prompt, completion):
+    a, b = context_count(prompt), context_count(completion)
+    if a is None or b is None or not (a or b):
+        return None
+    total = context_count(a + b)
+    if total is None:
+        return None
+    return dict(prompt_tokens=a, completion_tokens=b, total_tokens=total)
 
-    def call(path, body=None):
-        return api(path, body, trusted_cli=binary)
 
-    session = open_context_target(sid, call)
-    model = session.get("model")
-    if native_model_id(model) is None or model.get("providerID") != PROVIDER:
-        return {"error": "unsupported"}
-    if open_context_revision(session) != revision:
-        raise StaleRequest("OpenCode session changed since display")
-    if session.get("outcome") != "succeeded":
-        return {"error": "busy" if sid in (call("session/active") or {}) else "unsupported"}
-    messages = call("session/" + sid + "/message?limit=40")
-    if open_context_used(messages, sid, model, epoch_ms(session["time"].get("busy"))) is None:
-        return {"error": "unsupported"}
-    rechecked = open_context_target(sid, call)
-    if not isinstance(rechecked.get("model"), dict) or open_context_revision(rechecked) != revision:
-        raise StaleRequest("OpenCode session changed")
-    if not open_context_owned(sid):
-        raise StaleRequest("OpenCode session ownership changed")
-    if not open_context_idle(rechecked, call("session/active")):
-        return {"error": "busy"}
-    # Queue never interrupts a prompt that begins between the check and POST.
-    request_id = "msg_" + uuid.uuid4().hex
-    receipt = call("session/" + sid + "/compact", {"id": request_id, "delivery": "queue"})
-    if (not isinstance(receipt, dict) or receipt.get("type") != "compaction"
-            or receipt.get("id") != request_id or receipt.get("sessionID") != sid):
-        return {"error": "unconfirmed"}
-    return {"requested": True}
+def open_response_usage(item, sid):
+    stamp = item.get("time")
+    if (item.get("sessionID", sid) != sid or not isinstance(stamp, dict)
+            or not epoch_ms(stamp.get("completed")) or item.get("error")
+            or item.get("summary") is True or item.get("finish") in ("error","unknown")):
+        return None
+    parts = item.get("content")
+    steps = [x for x in parts if isinstance(x, dict) and x.get("type")=="step-finish"] if isinstance(parts, list) else []
+    # A multi-step projection can contain cumulative, repeated context.
+    # With no unambiguous one-response attribution, leave usage absent.
+    if len(steps) > 1:
+        return None
+    tokens = steps[0].get("tokens") if steps else item.get("tokens")
+    if not isinstance(tokens, dict) or not isinstance(tokens.get("cache"), dict):
+        return None
+    cache = tokens["cache"]
+    fields = [context_count(v) for v in (tokens.get("input"), cache.get("read"), cache.get("write"),
+                                      tokens.get("output"), tokens.get("reasoning"))]
+    if None in fields:
+        return None
+    usage = response_usage(sum(fields[:3]),sum(fields[3:]))
+    if usage and tokens.get("total") is not None and context_count(tokens["total"]) != usage["total_tokens"]:
+        return None
+    return usage
+
+
+def t3_response_usages(db, sid, message_ids):
+    """Exact attribution only: one assistant output, one terminal provider turn,
+    complete single-model main-agent usage matching its one measured step."""
+    if not message_ids:
+        return {}
+    slots = ",".join("?" for _ in message_ids)
+    rows = db.execute(f"""select json_extract(i.payload_json,'$.messageId'), v.payload_json
+                from {PREFIX}turn_items i
+                join {PREFIX}provider_turns v on v.thread_id=i.thread_id
+                     and v.provider_thread_id=i.provider_thread_id
+                     and v.provider_turn_id=i.provider_turn_id
+                join {PREFIX}provider_threads p on p.thread_id=v.thread_id
+                     and p.provider_thread_id=v.provider_thread_id
+                where i.thread_id=? and p.driver='opencode' and i.type='assistant_message'
+                  and i.status='completed' and v.status='completed' and v.completed_at is not null
+                  and json_extract(i.payload_json,'$.messageId') in ({slots})
+                  and (select count(*) from {PREFIX}turn_items j where j.thread_id=i.thread_id
+                       and j.provider_turn_id=i.provider_turn_id and j.type='assistant_message')=1""",
+                      (sid, *message_ids))
+    results = {}
+    seen = set()
+    for mid, raw in rows:
+        if mid in seen:
+            results.pop(mid, None)
+            continue
+        seen.add(mid)
+        data = json.loads(raw)
+        step, turn = data.get("tokenUsage"), data.get("turnTokenUsage")
+        if not isinstance(step, dict) or not isinstance(turn, dict):
+            continue
+        models = turn.get("models")
+        if (turn.get("usageScope")!="main_agent" or turn.get("usageStatus")!="complete"
+                or turn.get("hasSubagents") is not False or not isinstance(models,list)
+                or len(models)!=1 or not isinstance(models[0],str) or not models[0]):
+            continue
+        values = [context_count(v) for v in (step.get("inputTokens"),step.get("outputTokens"),
+                       step.get("reasoningOutputTokens"),turn.get("inputTokens"),turn.get("outputTokens"))]
+        if None in values or values[0]!=values[3] or values[1]+values[2]!=values[4]:
+            continue
+        usage = response_usage(values[3],values[4])
+        if usage:
+            results[mid] = usage
+    return results
 
 
 def transcript(client, sid, *, include_context=False):
@@ -855,11 +830,21 @@ def transcript(client, sid, *, include_context=False):
             # order for ties, and do not let tool events displace chat messages.
             rows=db.execute(f"select role,payload_json from {PREFIX}messages where thread_id=? "
                             "and role in ('user','assistant') order by created_at desc, rowid desc limit 24",(sid,))
-            for role, raw in reversed(list(rows)):
-                data=json.loads(raw)
+            rows = [(role,json.loads(raw)) for role,raw in rows]
+            usages = {}
+            if include_context:
+                try:
+                    keys = [data["id"] for role,data in rows if role=="assistant" and isinstance(data.get("id"),str)]
+                    usages = t3_response_usages(db,sid,keys)
+                except (OSError,ValueError,sqlite3.Error):
+                    pass
+            for role, data in reversed(rows):
                 content=data.get("text","")
                 if isinstance(content,str) and content.strip():
-                    lines.append(dict(role=role,text=content))
+                    line = dict(role=role,text=content)
+                    if role=="assistant" and isinstance(data.get("id"),str) and data["id"] in usages:
+                        line["usage"] = usages[data["id"]]
+                    lines.append(line)
         finally:
             db.close()
         if include_context:
@@ -882,7 +867,11 @@ def transcript(client, sid, *, include_context=False):
                 answer=parts if isinstance(parts,str) else text_parts(parts,("text",))
                 reasoning=text_parts(parts,("reasoning","reasoning_summary"))
                 if answer or reasoning:
-                    lines.append(dict(role="assistant",text=answer,reasoning=reasoning))
+                    line = dict(role="assistant",text=answer,reasoning=reasoning)
+                    usage = open_response_usage(msg,sid) if include_context else None
+                    if usage is not None:
+                        line["usage"] = usage
+                    lines.append(line)
     # Transcript content is never an attribution signal.
     for line in lines:
         for field in ("text","reasoning"):
@@ -1033,10 +1022,6 @@ def handle(req):
         if req.get("relay") is True:
             result["relay_origins"]=conversation_origins(client,sid)
         return result
-    if op=="compact":
-        if req["client"]!="OpenCode":
-            return {"error":"unsupported"}
-        return compact_open_context(req["id"],req.get("revision"))
     if op=="decide":
         return decide(req)
     raise ValueError("unknown operation")
@@ -1055,6 +1040,6 @@ if __name__=="__main__":
     except (ValueError, KeyError, TypeError):
         result={"error":"invalid"}
     except Exception:
-        result={"error":"unconfirmed" if req.get("op") in ("decide","compact") else "unavailable"}
+        result={"error":"unconfirmed" if req.get("op")=="decide" else "unavailable"}
     print(json.dumps(result,ensure_ascii=True))
 

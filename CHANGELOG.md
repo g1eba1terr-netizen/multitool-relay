@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.11 · 2026-12-15
+
+- Keep context in the widget read-only. Compaction is controlled from native OpenCode or T3, not from Relay.
+- Show measured token usage for each supported response separately from the session context window.
+- Install a verified release once from the update notification, without enabling automatic updates for future releases. Relay waits for idle clients and falls back to the interactive installer for incompatible changes.
+- Preserve the existing signed update channel and custom model limits.
+
 ## 0.1.0-beta.10 · 2026-12-15
 
 - Extend the existing Windows widget with unified history and quotas for OpenCode, T3, Codex and Antigravity, wherever the application exposes real data.

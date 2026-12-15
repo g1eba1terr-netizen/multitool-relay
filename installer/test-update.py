@@ -21,7 +21,7 @@ ASSET = "MultiTool-Relay-Setup.exe"
 MODS = ("worker.mjs", "engine.mjs", "legacy-engine.mjs", "bridge.py",
         "widget.ps1", "widget-icons.json", "relay_sessions.py", "relay_harness_overview.py","relay_t3_native.py","relay_antigravity.py","relay_antigravity_activity.py","relay_codex.py","relay_antigravity_quota.py","relay_opencode_quota.py")
 EXTRAS = ("LICENSE", "THIRD_PARTY_NOTICES.md", "PYTHON-NOTICE.txt", "relay-windows-guide.html")
-OLD, NEW = "v0.1.0-beta.9", "v0.1.0-beta.10"
+OLD, NEW = "v0.1.0-beta.11", "v0.1.0-beta.12"
 
 
 def sha(raw):
@@ -73,18 +73,32 @@ try{
             proc.wait(timeout=10)
 
 
-def fixture(folder, tag, dependencies=b"runtime", pin=None):
+def fixture(folder, tag, dependencies=b"runtime", pin=None, payload_overrides=None, stock=None):
     compiler = Path(os.environ["WINDIR"]) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     directory = folder / ('compile-' + uuid.uuid4().hex)
     directory.mkdir()
-    source = (HERE / 'Setup.cs').read_text(encoding='utf-8-sig')
-    update = (HERE / 'Update.cs').read_text(encoding='utf-8-sig')
-    uid = uuid.uuid4().hex
+    source, update = stock or tuple((HERE/name).read_text(encoding="utf-8-sig") for name in ("Setup.cs","Update.cs"))
+    # Child Setup.Main is real, and opens only for the incompatible path.
+    # Replace the interactive body in the sandbox so unattended CI needs no clicks.
+    entry='public static int Main(string[] args){'
+    assert entry in source
+    source=source.replace(entry,entry+r"""
+        if(args.Length==0){
+            File.WriteAllText(IOPath.Combine(Root,"handoff-started"),App.Location);
+            for(int n=0;n<200 && !File.Exists(IOPath.Combine(Root,"handoff-close"));n++)
+                Thread.Sleep(50);
+            return 0;
+        }""")
+    ver=tag.split("-beta.")
+    file_ver=ver[0][1:]+"."+(ver[1] if len(ver)==2 else "0")
+    source=re.sub(r'AssemblyFileVersion\(".*?"\)', 'AssemblyFileVersion("'+file_ver+'")', source)
+    uid = sha(os.fsencode(str(folder.resolve())))[:32]
     source = source.replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)',
                             '@"'+str(folder / "local")+'"')
     source = re.sub(r'const string UninstallKey=.*?;', 'const string UninstallKey="RelayTest'+uid+'";', source)
     source = re.sub(r'AssemblyInformationalVersion\(".*?"\)', 'AssemblyInformationalVersion("'+tag[1:]+'")', source)
     update = update.replace('@"Local\\MultiToolRelay.Setup"', '@"Local\\RelaySandbox'+uid+'"')
+    update = update.replace('@"Local\\MultiToolRelay.ClickWizard"', '@"Local\\RelayClickSandbox'+uid+'"')
     update = update.replace('static bool ClientsClosed(){', r"""
     static bool ClientsClosed(){return !File.Exists(Path.Combine(Root,"client-running"));}
     static bool OriginalClientsClosed(){""")
@@ -122,6 +136,14 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None):
                     }
                 }
                 File.Replace(Path.Combine(staging,name+".new"),target,Path.Combine(staging,name+".old"));""")
+    update = update.replace("if(name==UpdateAsset)CheckApplyEligibility(explicitClick,reservedPort,explicitClick);",r"""
+                if(name==UpdateAsset){
+                    if(File.Exists(Path.Combine(Root,"late-client")))
+                        File.WriteAllText(Path.Combine(Root,"client-running"),"");
+                    CheckApplyEligibility(explicitClick,reservedPort,explicitClick);
+                }""")
+    update = update.replace("try{CleanTransaction();}catch(IOException){}catch(UnauthorizedAccessException){}",
+        'if(!File.Exists(Path.Combine(Root,"keep-committed"))){try{CleanTransaction();}catch(IOException){}catch(UnauthorizedAccessException){}}')
     update = update.replace('}catch(Exception){return 1;}',
         '}catch(Exception error){File.WriteAllText(Path.Combine(Root,"last-error.txt"),error.ToString());return 1;}')
     assert 'OriginalDownload' in update and 'OriginalClientsClosed' in update and 'injected write error' in update
@@ -133,6 +155,7 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None):
         payload["bridge.py"]=dependencies
         dependencies=b"runtime"
     payload['python/python.exe'] = dependencies
+    payload.update(payload_overrides or {})
     payload['payload-manifest.json'] = json.dumps({k.lower(): sha(v) for k, v in payload.items()}).encode()
     with ZipFile(directory / 'payload.zip', 'w', ZIP_DEFLATED) as z:
         for n, data in payload.items():
@@ -190,8 +213,9 @@ def run(folder, sign):
         (remote / ASSET).write_bytes(binary)
         return raw
 
-    def invoke(expected, check_old=True):
-        proc = subprocess.run([str(installed), "--auto-update"], cwd=root, timeout=20,
+    def invoke(expected, check_old=True, tag=None):
+        args=["--auto-update"] if tag is None else ["--install-update",tag]
+        proc = subprocess.run([str(installed), *args], cwd=root, timeout=20,
                               creationflags=subprocess.CREATE_NO_WINDOW)
         error = root / 'last-error.txt'
         assert proc.returncode == expected, (proc.returncode, expected, error.read_text('utf-8-sig') if error.exists() else '')
@@ -282,7 +306,7 @@ def run(folder, sign):
     publish(size=134217729)
     check(1)
     invoke(1)
-    publish("v0.1.0-beta.11", new_binary)
+    publish("v0.1.0-beta.13", new_binary)
     invoke(1)
     (folder / 'other-pin.xml').write_bytes(b"other key")
     wrong_pin, _ = fixture(folder, NEW, pin=folder / 'other-pin.xml')
@@ -341,7 +365,137 @@ def run(folder, sign):
     check(0,'v0.1.0')
     invoke(0, False)
     assert installed.read_bytes()==stable and preferences.read_bytes()==consent
-    print("PASS .9 -> .10 -> stable; stable rejects later betas, preserves preferences/limits/history/key")
+    print("PASS compatible background updates; stable rejects later betas and preserves preferences/limits/history/key")
+
+    # Fresh isolated .11 installation. Do not reset our installer path until
+    # the previous process exits; a mapped executable may keep its backup busy.
+    assert not (wizard / "AutoUpdate.pending").exists()
+    installed.write_bytes(old_binary)
+    for name in MODS:
+        (root / name).write_bytes(old[name])
+    for name in EXTRAS + ("payload-manifest.json",):
+        (wizard / name).write_bytes(old[name])
+    original_journal=b'{"t3":{"before":"keep this previous configuration backup"}}'
+    (root / "rollback-local.json").write_bytes(original_journal)
+    off=b'{"autoUpdate":false, "history":"keep exact bytes"}\n'
+    preferences.write_bytes(off)
+    publish()
+    invoke(2,False)
+    invoke(0,False,tag=OLD)
+    invoke(1,False,tag="v0.1.0-beta.10")
+    invoke(1,False,tag="v0.1.0-beta.012")
+    (root / "enabled").unlink()
+    invoke(2,False,tag=NEW)
+    (root / "enabled").touch()
+    (root / "client-running").touch()
+    invoke(3,False,tag=NEW)
+    (root / "client-running").unlink()
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1",port))
+        bound.listen()
+        invoke(3,False,tag=NEW)
+    raw=publish()
+    (remote / "relay-update.json.sig").write_bytes(os.urandom(384))
+    invoke(1,False,tag=NEW)
+    (remote / "relay-update.json.sig").write_bytes(sign(raw))
+    (remote / ASSET).write_bytes(new_binary[:-1])
+    invoke(1,False,tag=NEW)
+    publish("v0.1.0-beta.13",new_binary)
+    invoke(1,False,tag="v0.1.0-beta.13")  # Win32 tag must match requested signed tag
+    publish()
+    (remote/'releases.json').write_text(json.dumps([
+        dict(tag_name="v0.1.0-beta.99",prerelease=True,draft=False),
+        dict(tag_name=NEW,prerelease=True,draft=False)]),encoding='utf-8')
+    (root/"late-client").touch()
+    invoke(3,False,tag=NEW)
+    (root/"late-client").unlink()
+    (root/"client-running").unlink()
+    assert installed.read_bytes()==old_binary
+    assert all((root/n).read_bytes()==old[n] for n in MODS)
+    assert (root/"rollback-local.json").read_bytes()==original_journal
+    assert not (wizard/"AutoUpdate.pending").exists()
+    (root / "power-cut").touch()
+    invoke(89,False,tag=NEW)
+    (root / "power-cut").unlink()
+    assert installed.read_bytes()==old_binary
+    assert (wizard/"AutoUpdate.pending/intent.json").is_file()
+    def finish(code):
+        command=subprocess.run([str(installed),"--finish-update"],cwd=root,timeout=15,
+                               capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
+        assert (command.returncode,command.stdout,command.stderr)==(code,b"",b""), command
+        assert preferences.read_bytes()==off
+    finish(3)
+    assert (wizard/"AutoUpdate.pending/intent.json").is_file()
+    invoke(3,False,tag=NEW)
+    assert (root/"widget.ps1").read_bytes()==old["widget.ps1"]
+    assert not (wizard/"AutoUpdate.pending").exists()
+    assert (root/"rollback-local.json").read_bytes()==original_journal
+    print("PASS explicit exact tag with auto off; watchdog, invalid tag, disabled, busy, tampering and durable recovery")
+
+    # An incompatible package must not execute unless given an explicit exact
+    # click. While its real child is running, the staged EXE cannot be edited.
+    incompatible,_=fixture(folder,NEW,dependencies=b"new bridge")
+    publish(binary=incompatible)
+    invoke(2,False)
+    assert not (root/"handoff-started").exists()
+    preferences.write_bytes(consent)
+    invoke(5,False)
+    assert not (root/"handoff-started").exists()
+    preferences.write_bytes(off)
+    with subprocess.Popen([str(installed),"--install-update",NEW],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as call:
+        import time
+        for _ in range(200):
+            if (root/"handoff-started").exists() or call.poll() is not None:
+                break
+            time.sleep(.05)
+        try:
+            marker=root/"handoff-started"
+            assert marker.exists(),(call.poll(), (root/"last-error.txt").read_text("utf-8-sig") if (root/"last-error.txt").exists() else "")
+            staged=Path(marker.read_text(encoding="utf-8-sig"))
+            assert staged.parent.parent==wizard and staged.parent.name.startswith("RelayUpdate-")
+            assert staged.read_bytes()==incompatible
+            try:
+                with staged.open("r+b"):
+                    raise AssertionError("The staged executable opened for writing while in use")
+            except PermissionError:
+                pass
+            assert installed.read_bytes()==old_binary
+        finally:
+            (root/"handoff-close").touch()
+        stdout,stderr=call.communicate(timeout=15)
+        assert (call.returncode,stdout,stderr)==(7,json.dumps({"handoff":NEW},separators=(",",":")).encode()+b"\n",b""), (call.returncode,stdout,stderr)
+    assert not list(wizard.glob("RelayUpdate-*")),list(wizard.glob("RelayUpdate-*"))
+    assert preferences.read_bytes()==off
+    assert (root/"rollback-local.json").read_bytes()==original_journal
+    print("PASS signed incompatible package opens only on explicit click; locks and cleans staged file")
+    publish()
+    (root/"keep-committed").touch()
+    invoke(4,False,tag=NEW)
+    (root/"keep-committed").unlink()
+    assert installed.read_bytes()==new_binary and preferences.read_bytes()==off
+    after=json.loads((root/"rollback-local.json").read_bytes())
+    assert set(after)=={"widget.ps1","widget-icons.json","relay_sessions.py"}
+    assert base64.b64decode(after["widget.ps1"]["old"])==old["widget.ps1"]
+    assert all((root/n).read_bytes()==new[n] for n in MODS)
+    assert (root/"handoff-started").exists()
+    pending=wizard/"AutoUpdate.pending"
+    assert pending.exists()
+    extra=pending/"do-not-delete.txt"
+    extra.write_bytes(b"unowned")
+    finish(1)
+    assert extra.read_bytes()==b"unowned"
+    extra.unlink()
+    error=root/"last-error.txt"
+    if error.exists():error.unlink()
+    (remote/"releases.json").unlink()
+    finish(0)
+    assert not pending.exists()
+    assert after==json.loads((root/"rollback-local.json").read_bytes())
+    finish(0)
+    invoke(0,False,tag=NEW)
+    print("PASS committed cleanup with opt-in off, no network, no deletion on incomplete or unknown files")
+    print("PASS exact explicit update with auto opt-in off and ordinary widget rollback snapshot")
 
 
 if __name__=="__main__":

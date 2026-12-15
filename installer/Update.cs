@@ -7,12 +7,14 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 // This code runs in the EXISTING local installation. No arbitrary update URL,
 // public key, target directory, script or executable can be passed on the CLI.
@@ -187,9 +189,12 @@ internal sealed partial class Setup {
     static Dictionary<string,object> Settings(string file){
         return Json.Deserialize<Dictionary<string,object>>(Utf8Strict.GetString(Data(Path.Combine(Root,file))).TrimStart('\ufeff'));
     }
-    static bool OptedIn(){
+    static bool UpdateEnabled(){
         var enabled=Path.Combine(Root,"enabled");
-        return File.Exists(enabled) && Normal(enabled) && File.Exists(Path.Combine(Root,"widget-prefs.json")) &&
+        return File.Exists(enabled) && Normal(enabled);
+    }
+    static bool OptedIn(){
+        return UpdateEnabled() && File.Exists(Path.Combine(Root,"widget-prefs.json")) &&
                Flag(Settings("widget-prefs.json"),"autoUpdate");
     }
     static int BridgePort(){
@@ -261,7 +266,17 @@ internal sealed partial class Setup {
             }
         }catch(UnauthorizedAccessException){}catch(System.Security.SecurityException){}catch(IOException){}
     }
-    static void ApplyBundle(Bundle installed,Bundle next,byte[] installer,string version,int reservedPort){
+    sealed class ClickEligibilityChanged : Exception {
+        public readonly int Code;
+        public ClickEligibilityChanged(int code){Code=code;}
+    }
+    static void CheckApplyEligibility(bool explicitClick,int port,bool checkPort){
+        if(explicitClick){
+            if(!UpdateEnabled())throw new ClickEligibilityChanged(2);
+            if((checkPort && BridgePort()!=port) || !ClientsClosed())throw new ClickEligibilityChanged(3);
+        }else Require(OptedIn() && (!checkPort || BridgePort()==port) && ClientsClosed());
+    }
+    static void ApplyBundle(Bundle installed,Bundle next,byte[] installer,string version,int reservedPort,bool explicitClick){
         var staging=TransactionFolder();
         Require(!Directory.Exists(staging) && !File.Exists(staging));
         var replacements=new Dictionary<string,byte[]>();
@@ -287,16 +302,17 @@ internal sealed partial class Setup {
                 string tmp=Path.Combine(staging,pair.Key+".new");
                 SaveNew(tmp,pair.Value);plan[pair.Key]=Hash(pair.Value);
                 Require(Hash(Data(tmp,PackageLimit))==plan[pair.Key]);
+                if(pair.Key==UpdateAsset)Require(FileVersionInfo.GetVersionInfo(tmp).ProductVersion==version.Substring(1));
             }
             SaveNew(Path.Combine(staging,"intent.json"),Utf8Strict.GetBytes(Json.Serialize(plan)));
-            Require(OptedIn() && BridgePort()==reservedPort && ClientsClosed());
+            CheckApplyEligibility(explicitClick,reservedPort,true);
             foreach(var name in ManagedNames()){
                 if(!replacements.ContainsKey(name))continue;
                 var target=PathFor(name);
                 string before=name==UpdateAsset?plan["before"]:name=="rollback-local.json"?
                     plan["previousJournal"]:Hash(installed.Files[name]);
                 Require(Hash(Data(target,PackageLimit))==before);
-                if(name==UpdateAsset)Require(OptedIn() && ClientsClosed());
+                if(name==UpdateAsset)CheckApplyEligibility(explicitClick,reservedPort,explicitClick);
                 File.Replace(Path.Combine(staging,name+".new"),target,Path.Combine(staging,name+".old"));
             }
         }catch{
@@ -314,6 +330,49 @@ internal sealed partial class Setup {
     static bool Unmodified(Bundle installed){
         return Modules.Concat(Extras).All(name=>File.Exists(PathFor(name)) &&
                Hash(Data(PathFor(name)))==Hash(installed.Files[name]));
+    }
+    // After the old (mapped) Setup exits, only clean a proven commit. This
+    // separate verb neither looks for a release nor attempts an uncommitted
+    // recovery and needs no stored preference or bridge traffic.
+    static int FinishUpdate(){
+        try{
+            if(!InstalledUpdater() || !UpdateEnabled())return 5;
+            bool mine;
+            using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
+                if(!mine)return 3;
+                if(!InstalledUpdater() || !UpdateEnabled() ||
+                   FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=TagOf(App).Substring(1))return 5;
+                string dir=TransactionFolder(),marker=Path.Combine(dir,"intent.json");
+                if(!Directory.Exists(dir))return File.Exists(dir)?1:0;
+                Require(Normal(dir));
+                if(!File.Exists(marker))return 3;
+                string raw=Utf8Strict.GetString(Data(marker,65536));
+                var plan=Json.Deserialize<Dictionary<string,string>>(raw);
+                var allowed=new HashSet<string>(ManagedNames().Concat(new[]{"before","previousJournal"}),StringComparer.Ordinal);
+                Require(plan!=null && plan.Count>=2 && plan.ContainsKey("before") && plan.ContainsKey(UpdateAsset) &&
+                        plan.ContainsKey("previousJournal")==plan.ContainsKey("rollback-local.json") &&
+                        plan.All(p=>allowed.Contains(p.Key) && p.Value!=null && Regex.IsMatch(p.Value,@"\A[0-9a-f]{64}\z")) &&
+                        Json.Serialize(plan)==raw);
+                if(Hash(Data(Installed,PackageLimit))!=plan[UpdateAsset])return 3;
+                // Install bytes match the written commit record. Refuse unexpected,
+                // edited or linked staging entries before deleting any of them.
+                var backups=new HashSet<string>(ManagedNames().Where(n=>plan.ContainsKey(n)).Select(n=>n+".old"),
+                                               StringComparer.Ordinal);
+                foreach(string file in Directory.EnumerateFileSystemEntries(dir)){
+                    string name=Path.GetFileName(file);
+                    Require((name=="intent.json" || backups.Contains(name)) && File.Exists(file) && Normal(file));
+                    if(name==UpdateAsset+".old")Require(Hash(Data(file,PackageLimit))==plan["before"]);
+                    if(name=="rollback-local.json.old")Require(Hash(Data(file))==plan["previousJournal"]);
+                }
+                var installed=new Bundle(App);
+                foreach(var name in ManagedNames().Where(n=>n!=UpdateAsset && plan.ContainsKey(n))){
+                    Require(Hash(Data(PathFor(name)))==plan[name]);
+                    if(name!="rollback-local.json")Require(Hash(installed.Files[name])==plan[name]);
+                }
+                CleanTransaction();
+                return 0;
+            }
+        }catch(Exception){return 1;}
     }
     // Notification channel: never download the EXE, acquire a lease, write files
     // or start maintenance. "available" means a newer manifest was authenticated;
@@ -340,14 +399,138 @@ internal sealed partial class Setup {
             return code;
         }catch(Exception){ return 1; }
     }
-    // 0 current, 1 unavailable/untrusted, 2 disabled, 3 in use, 4 updated,
-    // 5 incompatible installation (use the normal interactive installer).
-    static int RunUpdate(){
+    // One-click fallback for an incompatible signed bundle. We hold a read lock
+    // (no writes/deletes) through the child's lifetime and verify file identity
+    // again through a delete handle. An unexpected replacement is never deleted.
+    [StructLayout(LayoutKind.Sequential)]
+    struct DownloadIdentity {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint Volume, SizeHigh, SizeLow, Links, IdHigh, IdLow;
+        public bool Same(DownloadIdentity other){
+            return Volume==other.Volume && IdHigh==other.IdHigh && IdLow==other.IdLow &&
+                   Created.dwHighDateTime==other.Created.dwHighDateTime && Created.dwLowDateTime==other.Created.dwLowDateTime;
+        }
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,
+                                             uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool CreateDirectoryW(string name,IntPtr security);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle,out DownloadIdentity info);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,ref byte remove,uint size);
+    static SafeFileHandle OpenDownloadPath(string path,uint access,uint share,bool directory){
+        // OPEN_EXISTING, OPEN_REPARSE_POINT, and BACKUP_SEMANTICS (directories).
+        return CreateFileW(path,access,share,IntPtr.Zero,3,directory?0x02200000u:0x00200000u,IntPtr.Zero);
+    }
+    static DownloadIdentity DownloadInfo(SafeFileHandle handle,bool directory){
+        Require(!handle.IsInvalid);
+        DownloadIdentity result;
+        Require(GetFileInformationByHandle(handle,out result));
+        Require((result.Attributes&0x400)==0 && ((result.Attributes&0x10)!=0)==directory &&
+                (directory || result.Links==1));
+        return result;
+    }
+    static string StreamDigest(Stream stream){
+        using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
+    }
+    static void CleanDownload(string file,DownloadIdentity? expected,long size,string digest){
         try{
+            if(!expected.HasValue)return;
+            using(var handle=OpenDownloadPath(file,0x80010000,0,false)){
+                var found=DownloadInfo(handle,false);
+                if(!found.Same(expected.Value))return;
+                using(var stream=new FileStream(handle,FileAccess.Read)){
+                    if(stream.Length!=size || StreamDigest(stream)!=digest)return;
+                    byte remove=1;
+                    SetFileInformationByHandle(handle,4,ref remove,1); // FileDispositionInfo
+                }
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    static void CleanDownloadFolder(string dir,DownloadIdentity? expected){
+        try{
+            if(!expected.HasValue)return;
+            using(var handle=OpenDownloadPath(dir,0x10000,0,true)){
+                if(!DownloadInfo(handle,true).Same(expected.Value))return;
+                byte remove=1;
+                SetFileInformationByHandle(handle,4,ref remove,1); // empty directories only
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    static int OpenVerifiedWizard(byte[] bytes,string tag,string current,int port){
+        bool mine;
+        using(var single=new Mutex(true,@"Local\MultiToolRelay.ClickWizard",out mine)){
+            if(!mine)return 3;
+            string parent=Path.GetDirectoryName(Installed);
+            string dir=Path.Combine(parent,"RelayUpdate-"+Guid.NewGuid().ToString("N"));
+            string file=Path.Combine(dir,UpdateAsset);
+            DownloadIdentity? dirId=null,fileId=null;
+            string digest=Hash(bytes);
+            try{
+                // No reparse points, and deny renames of the installation
+                // directories until the target has exited and cleanup is done.
+                using(var rootPin=OpenDownloadPath(Root,0,3,true))
+                using(var setupPin=OpenDownloadPath(parent,0,3,true)){
+                    DownloadInfo(rootPin,true);DownloadInfo(setupPin,true);
+                    Require(CreateDirectoryW(dir,IntPtr.Zero)); // CREATE_NEW semantics
+                    try{
+                        using(var dirPin=OpenDownloadPath(dir,0,3,true)){
+                            dirId=DownloadInfo(dirPin,true);
+                            try{
+                                SaveNew(file,bytes);
+                                using(var readOnly=OpenDownloadPath(file,0x80000000,1,false))
+                                using(var stream=new FileStream(readOnly,FileAccess.Read)){
+                                    var owned=DownloadInfo(readOnly,false);
+                                    Require(stream.Length==bytes.Length && StreamDigest(stream)==digest);
+                                    fileId=owned;
+                                    Require(FileVersionInfo.GetVersionInfo(file).ProductVersion==tag.Substring(1));
+                                    if(!InstalledUpdater() || FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=current.Substring(1))return 5;
+                                    if(!UpdateEnabled())return 2;
+                                    if(!ClientsClosed() || Directory.Exists(TransactionFolder()) || BridgePort()!=port)return 3;
+                                    using(var lease=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp)){
+                                        lease.ExclusiveAddressUse=true;
+                                        try{lease.Bind(new IPEndPoint(IPAddress.Loopback,port));}catch(SocketException){return 3;}
+                                        if(!ClientsClosed())return 3;
+                                    }
+                                    // The interactive Setup validates its own mutex and
+                                    // runtime state again, and never changes settings
+                                    // before the user explicitly approves in that UI.
+                                    using(var child=Process.Start(new ProcessStartInfo(file){WorkingDirectory=dir,UseShellExecute=false})){
+                                        Require(child!=null);
+                                        try{
+                                            byte[] line=Utf8Strict.GetBytes(Json.Serialize(new {handoff=tag})+"\n");
+                                            using(var stdout=Console.OpenStandardOutput())stdout.Write(line,0,line.Length);
+                                        }catch(IOException){}catch(UnauthorizedAccessException){}
+                                        child.WaitForExit();
+                                        return 7;
+                                    }
+                                }
+                            }finally{CleanDownload(file,fileId,bytes.Length,digest);}
+                        }
+                    }finally{CleanDownloadFolder(dir,dirId);}
+                }
+            }catch(IOException){return 5;}catch(UnauthorizedAccessException){return 5;}
+             catch(System.ComponentModel.Win32Exception){return 5;}
+        }
+    }
+    // 0 current, 1 unavailable/untrusted, 2 disabled, 3 in use/recovery,
+    // 4 updated, 5 use the normal installer, 7 verified installer was opened.
+    // Explicit clicks authorize exactly one tag in memory, not a newer feed entry
+    // and not a change to the stored automatic update preference.
+    static int RunUpdate(string explicitTag=null){
+        try{
+            bool explicitClick=explicitTag!=null;
             if(!InstalledUpdater())return 5;
-            if(!OptedIn())return 2;
+            if(!(explicitClick?UpdateEnabled():OptedIn()))return 2;
             if(!ClientsClosed())return 3;
             string current=TagOf(App);Require(ReleaseVersion(current)!=null);
+            if(explicitClick && !Later(explicitTag,current))return explicitTag==current?0:1;
             // No lock around network IO. A user starting work during download
             // always wins. Reread all mutable state after acquiring the lease.
             string candidate=null;
@@ -355,35 +538,41 @@ internal sealed partial class Setup {
             if(!Directory.Exists(TransactionFolder())){
                 ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
                 ServicePointManager.CheckCertificateRevocationList=true;
-                candidate=Newest(current);
+                candidate=explicitClick?explicitTag:Newest(current);
                 if(candidate==current)return 0;
                 binary=VerifiedInstaller(current,candidate);
             }
             bool mine;
+            int port;
             using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
                 if(!mine || !ClientsClosed())return 3;
-                if(!OptedIn())return 2;
+                if(!(explicitClick?UpdateEnabled():OptedIn()))return 2;
                 var installed=new Bundle(App);
-                int port=BridgePort();
+                port=BridgePort();
                 using(var lease=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp)){
                     lease.ExclusiveAddressUse=true;
                     try{lease.Bind(new IPEndPoint(IPAddress.Loopback,port));}catch(SocketException){return 3;}
                     // A stale updater that raced with a repair/update may not overwrite it.
-                    if(FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=current.Substring(1))return 5;
+                    if(!InstalledUpdater() || FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=current.Substring(1))return 5;
                     if(Directory.Exists(TransactionFolder())){Recover(installed);return 3;}
                     if(binary==null || !ClientsClosed())return 3;
-                    // Load metadata/resources ONLY, after authenticating the complete byte array.
-                    // No downloaded assembly is ever executed by the updater.
+                    // Reflection only, and only after authenticating the complete byte array.
                     var metadata=Assembly.ReflectionOnlyLoad(binary);
                     Require(metadata.ReflectionOnly && TagOf(metadata)==candidate);
                     Require(Hash(ResourceBytes(metadata,"UpdatePublic.xml",4096))==Hash(Resource("UpdatePublic.xml")));
                     var next=new Bundle(metadata);
-                    if(!installed.SameDependencies(next) || !Unmodified(installed))return 5;
-                    ApplyBundle(installed,next,binary,candidate,port);
-                    return 4;
+                    if(installed.SameDependencies(next) && Unmodified(installed)){
+                        ApplyBundle(installed,next,binary,candidate,port,explicitClick);
+                        return 4;
+                    }
+                    if(!explicitClick)return 5;
                 }
             }
-        }catch(Exception){return 1;}
+            // Only the explicit command reaches this branch. The verified standard
+            // wizard uses the same Setup mutex/lease and requests its own install
+            // consent. Release our locks before opening it; never automate its UI.
+            return OpenVerifiedWizard(binary,candidate,current,port);
+        }catch(ClickEligibilityChanged state){return state.Code;}
+         catch(Exception){ return 1;}
     }
 }
-

@@ -24,8 +24,8 @@ using Proc=System.Diagnostics.Process;
 [assembly:AssemblyProduct("MultiTool Relay")]
 [assembly:AssemblyDescription("Personal installation and maintenance for MultiTool Relay")]
 [assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("0.1.0.10")]
-[assembly:AssemblyInformationalVersion("0.1.0-beta.10")]
+[assembly:AssemblyFileVersion("0.1.0.11")]
+[assembly:AssemblyInformationalVersion("0.1.0-beta.11")]
 
 internal sealed partial class Setup {
     static readonly Assembly App=Assembly.GetExecutingAssembly();
@@ -108,6 +108,8 @@ internal sealed partial class Setup {
     public static int Main(string[] args){
         if(args.Length==1 && args[0]=="--check-update")return CheckUpdate();
         if(args.Length==1 && args[0]=="--auto-update")return RunUpdate();
+        if(args.Length==2 && args[0]=="--install-update")return RunUpdate(args[1]);
+        if(args.Length==1 && args[0]=="--finish-update")return FinishUpdate();
         bool automation=args.Length==2 && (args[0]=="--probe"||args[0]=="--self-test"||args[0]=="--preview");
         try{
             if(!Environment.Is64BitOperatingSystem||Environment.OSVersion.Version.Major<10)

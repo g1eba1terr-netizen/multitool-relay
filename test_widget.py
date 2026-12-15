@@ -964,7 +964,8 @@ PROBE = r"""
                                 if(CheckReport(6,"v0.1.0-beta.6",report)!="v0.1.0-beta.10" ||
                                    LaterTag("v0.1.1-beta.1","v0.1.0") || LaterTag("v1.0.0/invalid","v0.0.1") ||
                                    !LaterTag("v0.1.0","v0.1.0-beta.10"))throw new Exception("version or release-channel ordering");
-                                foreach(string invalid in new[]{report.Replace("beta.10","beta.5"),report.Replace("available","current"),report.Replace("beta.6","beta.1")}){
+                                foreach(string invalid in new[]{report.Replace("beta.10","beta.5"),report.Replace("available","current"),report.Replace("beta.6","beta.1"),"not JSON",
+                                                          report.Replace("\"latest\"","\"unknown\""),report.Replace("\"v0.1.0-beta.10\"","true")}){
                                     bool failed=false;
                                     try{CheckReport(6,"v0.1.0-beta.6",invalid);}catch(InvalidDataException){failed=true;}
                                     if(!failed)throw new Exception("malformed update report accepted");
@@ -1232,125 +1233,6 @@ PROBE = r"""
                                     throw new Exception("deferred refresh leaked into another session");
                                 items[0]["state"]="ask";_hasCustomPos=true;_customX=300;_customY=18;expandedAnchor=null;
                                 testWorkArea=new Rect(0,0,344,490);
-                                // Isolated read and adapter fixtures: no process or network call.
-                                {
-                                    var savedBoard=board;
-                                    var target=new Dictionary<string,object>(items[3]);
-                                    target["id"]="ses_context_test";target["state"]="done";target["updated"]=NowMs;
-                                    board=new Dictionary<string,object>{{"sessions",new object[]{target}}};
-                                    testContext=new Dictionary<string,object>{{"source","OpenCode"},{"used",6425},{"limit",128000},
-                                        {"can_compact",true},{"compact_revision",new string('a',64)}};
-                                    Inspect(target);
-                                    var strip=contextStrip;
-                                    if(strip==null || strip.Percent.Text!="5%" || strip.Track.Visibility!=Visibility.Visible ||
-                                        !strip.Amount.Text.Contains(TokenCount(6425)+" / "+TokenCount(128000)) ||
-                                        strip.Action.Visibility!=Visibility.Visible || !strip.Action.IsEnabled)
-                                        throw new Exception("missing measured OpenCode context");
-                                    Action measureContext=delegate{
-                                        _win.UpdateLayout();
-                                        foreach(var el in new FrameworkElement[]{contextStrip.Amount,contextStrip.Hint,contextStrip.Action}){
-                                            if(el.Visibility!=Visibility.Visible)continue;
-                                            Point pt=el.TranslatePoint(new Point(),body);
-                                            if(pt.X< -1 || pt.X+el.ActualWidth>body.ActualWidth+1 ||
-                                                el.ActualWidth<=0 || el.ActualHeight<=0)
-                                                throw new Exception("context clipped at "+body.ActualWidth);
-                                            var txt=el as TextBlock;
-                                            var sample=new TextBlock{
-                                                Text=txt!=null?txt.Text:contextStrip.Action.Content.ToString(),
-                                                FontFamily=txt!=null?txt.FontFamily:contextStrip.Action.FontFamily,
-                                                FontWeight=txt!=null?txt.FontWeight:contextStrip.Action.FontWeight,
-                                                FontSize=txt!=null?txt.FontSize:contextStrip.Action.FontSize};
-                                            sample.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
-                                            if(sample.DesiredSize.Width+(txt!=null?0:10)>el.ActualWidth+1 ||
-                                                sample.DesiredSize.Height>el.ActualHeight+1)
-                                                throw new Exception("context text clipped: "+sample.Text+" at "+el.ActualWidth);
-                                        }
-                                        if(panelScroll.ScrollableWidth>1 || panelScroll.ScrollableHeight>1)
-                                            throw new Exception("extra transcript scrollbar for context");
-                                    };
-                                    measureContext();
-                                    double chatTop=chat.TranslatePoint(new Point(),body).Y;
-                                    var sameTurn=chat.Document.Blocks.LastBlock;
-                                    click(strip.Action);
-                                    if(strip.ConfirmUntil!=0 || compactReceipts.Count!=0)
-                                        throw new Exception("demo compaction was not isolated");
-                                    foreach(object invalid in new object[]{null,false,0,-1,"128000",1.5,2147483648L}){
-                                        testContext["limit"]=invalid;ReadMessages();
-                                        if(strip.Percent.Text!="" || strip.Track.Visibility==Visibility.Visible ||
-                                            !strip.Amount.Text.Contains(TokenCount(6425)))
-                                            throw new Exception("made up limit or lost valid used count");
-                                    }
-                                    testContext["limit"]=128000;testContext["used"]=null;ReadMessages();
-                                    if(strip.Percent.Text!="" || strip.Action.IsEnabled || !strip.Amount.Text.Contains(TokenCount(128000)))
-                                        throw new Exception("missing usage cannot be zero or compactable");
-                                    testContext["used"]=0;ReadMessages();
-                                    if(strip.Percent.Text!="0%")throw new Exception("lost real zero context");
-                                    testContext["used"]=1;ReadMessages();
-                                    if(strip.Percent.Text!="<1%")throw new Exception("rounded nonzero usage to zero");
-                                    testContext["used"]=6425;testContext["can_compact"]="true";ReadMessages();
-                                    if(strip.Action.IsEnabled)throw new Exception("non-boolean capability accepted");
-                                    testContext["can_compact"]=true;testContext.Remove("compact_revision");ReadMessages();
-                                    if(strip.Action.IsEnabled)throw new Exception("missing revision accepted");
-                                    testContext["compact_revision"]=new string('b',64);ReadMessages();
-                                    if(chat.Document.Blocks.LastBlock!=sameTurn || Math.Abs(chatTop-chat.TranslatePoint(new Point(),body).Y)>.5)
-                                        throw new Exception("a metrics-only poll rebuilt or moved the chat");
-                                    int compactCalls=0;
-                                    Action<Dictionary<string,object>> completeCompact=null;
-                                    testCompactRpc=delegate(Dictionary<string,object> command,Action<Dictionary<string,object>> deliver){
-                                        if(GetStr(command,"op","")!="compact" || GetStr(command,"client","")!="OpenCode" ||
-                                            GetStr(command,"id","")!="ses_context_test" ||
-                                            GetStr(command,"revision","")!=GetStr(testContext,"compact_revision","") || command.Count!=4)
-                                            throw new Exception("compaction targeted wrong chat or revision");
-                                        ++compactCalls;completeCompact=deliver;
-                                    };
-                                    click(strip.Action);ReadMessages();
-                                    if(strip.ConfirmUntil==0 || compactCalls!=0)throw new Exception("poll cleared manual confirmation");
-                                    measureContext();
-                                    testContext["compact_revision"]=new string('c',64);ReadMessages();
-                                    if(strip.ConfirmUntil!=0)throw new Exception("confirmation survived a revision change");
-                                    click(strip.Action);target["state"]="running";RefreshContextAction();
-                                    CompactChat(strip);target["state"]="done";RefreshContextAction();
-                                    if(compactCalls!=0 || strip.ConfirmUntil!=0)throw new Exception("compact ran while busy");
-                                    board["sessions"]=new object[0];CompactChat(strip);
-                                    if(strip.ConfirmUntil!=0 || compactCalls!=0)throw new Exception("compact targeted missing chat");
-                                    board["sessions"]=new object[]{target};RefreshContextAction();
-                                    foreach(string compactError in new[]{"busy","stale","unsupported"}){
-                                        click(strip.Action);click(strip.Action);
-                                        if(completeCompact==null || strip.Action.IsEnabled)throw new Exception("compact submission guard");
-                                        completeCompact(new Dictionary<string,object>{{"error",compactError}});
-                                        completeCompact=null;
-                                        if(strip.Hint.Text=="")throw new Exception("failure not surfaced");
-                                        ReadMessages();
-                                        if(!strip.Action.IsEnabled)throw new Exception("preflight rejection locked a confirmed retry");
-                                    }
-                                    click(strip.Action);click(strip.Action);CompactChat(strip);
-                                    if(compactCalls!=4 || strip.Action.IsEnabled)throw new Exception("duplicate queue request");
-                                    completeCompact(new Dictionary<string,object>{{"requested",true}});
-                                    if(!strip.Hint.Text.Contains(T("в очереди","queued")) || !strip.Hint.Text.Contains("OpenCode") ||
-                                        strip.Action.IsEnabled)throw new Exception("receipt mistaken for completion");
-                                    measureContext();
-                                    Inspect(target);CompactChat(strip);CompactChat(contextStrip);
-                                    if(compactCalls!=4 || contextStrip.Action.IsEnabled)throw new Exception("navigation lost queue guard");
-                                    target["updated"]=Stamp(target)+1000;testContext["compact_revision"]=new string('d',64);ReadMessages();
-                                    if(!contextStrip.Action.IsEnabled)throw new Exception("new turn failed to release compact lock");
-                                    click(contextStrip.Action);click(contextStrip.Action);
-                                    testContext=new Dictionary<string,object>{{"source","T3/OpenCode"},{"used",13547},{"limit",128000},{"can_compact",true}};
-                                    board=savedBoard;Inspect(items[2]);completeCompact(new Dictionary<string,object>{{"error","timeout"}});
-                                    if(contextStrip.Action.IsEnabled || contextStrip.Action.Visibility!=Visibility.Collapsed ||
-                                        !contextStrip.Hint.Text.Contains("/compact") || contextStrip.Percent.Text!="11%" ||
-                                        !contextStrip.Amount.Text.Contains(TokenCount(13547)))
-                                        throw new Exception("T3 must be a command hint, not an action or an old receipt");
-                                    measureContext();
-                                    testContext["source"]="Other";ReadMessages();
-                                    if(contextStrip.Hint.Text.Contains("/compact"))throw new Exception("wrong T3 provider command hint");
-                                    board=new Dictionary<string,object>{{"sessions",new object[]{target}}};
-                                    testContext=new Dictionary<string,object>{{"source","OpenCode"},{"used",6425},{"limit",128000},
-                                        {"can_compact",true},{"compact_revision",new string('d',64)}};
-                                    Inspect(target);ReadMessages();CompactChat(contextStrip);
-                                    if(compactCalls!=5 || contextStrip.Action.IsEnabled || contextStrip.Hint.Text!=T("Не подтверждено","Unconfirmed"))
-                                        throw new Exception("timeout allowed a duplicate submission");
-                                    compactReceipts.Clear();testCompactRpc=null;testContext=null;board=savedBoard;
-                                }
                                 Inspect(items[0]);
                                 break;
                             case 10:
@@ -1635,6 +1517,211 @@ PROBE = r"""
 """
 
 
+READ_ONLY_UPDATE_PROBE = r"""
+                timer.Tick+=delegate{
+                    timer.Stop();
+                    try {
+                        var items=GetList(board,"sessions");
+                        Action<Button> click=delegate(Button b){b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));};
+                Func<DependencyObject,string,FrameworkElement> widgetPart=delegate(DependencyObject parent,string id){
+                    var pending=new Queue<DependencyObject>();
+                    pending.Enqueue(parent);
+                    while(pending.Count!=0){
+                        var v=pending.Dequeue();
+                        var action=v as FrameworkElement;
+                        if(action!=null && AutomationProperties.GetAutomationId(action)==id)return action;
+                        foreach(object child in LogicalTreeHelper.GetChildren(v))
+                            if(child is DependencyObject)pending.Enqueue((DependencyObject)child);
+                    }
+                    return null;
+                };
+                        _hasCustomPos=true;_customX=300;_customY=18;expandedAnchor=null;
+                        testWorkArea=new Rect(0,0,344,490);
+                        motionPreference=false;Build();_win.UpdateLayout();
+                                // Use only selected-chat metadata from the read response.
+                                {
+                                    var target=new Dictionary<string,object>(items[3]);
+                                    target["id"]="ses_context_test";target["state"]="done";target["updated"]=NowMs;
+                                    var openContext=new Dictionary<string,object>{{"source","OpenCode"},{"used",6425},{"limit",128000}};
+                                    var firstUsage=new Dictionary<string,object>{{"prompt_tokens",110},{"completion_tokens",13},{"total_tokens",123}};
+                                    var secondUsage=new Dictionary<string,object>{{"prompt_tokens",218},{"completion_tokens",3},{"total_tokens",221}};
+                                    var responsePackets=new List<Dictionary<string,object>>{
+                                        new Dictionary<string,object>{{"role","user"},{"text","Question"},{"usage",firstUsage}},
+                                        new Dictionary<string,object>{{"role","assistant"},{"text","Unmeasured chunk"}},
+                                        new Dictionary<string,object>{{"role","assistant"},{"text","First exact"},{"usage",firstUsage}},
+                                        new Dictionary<string,object>{{"role","assistant"},{"text","Second exact"},{"usage",secondUsage}},
+                                        new Dictionary<string,object>{{"role","assistant"},{"reasoning","Late note"}},
+                                        new Dictionary<string,object>{{"role","user"},{"text","Another question"}},
+                                        new Dictionary<string,object>{{"role","assistant"},{"text","No counts"}}};
+                                    testRead=new Dictionary<string,object>{{"messages",responsePackets},{"context",openContext}};
+                                    Inspect(target);
+                                    var strip=contextStrip;
+                                    var metricPanel=widgetPart(body,"relay-chat-context");
+                                    if(strip==null || strip.Percent.Text!="5%" || strip.Track.Visibility!=Visibility.Visible ||
+                                        !strip.Amount.Text.Contains(TokenCount(6425)+" / "+TokenCount(128000)) ||
+                                        metricPanel==null || metricPanel.IsHitTestVisible)
+                                        throw new Exception("missing passive OpenCode context");
+                                    if(answerHeaders.Count!=4 || answerHeaders[0].Stats.Visibility!=Visibility.Collapsed ||
+                                        answerHeaders[1].Stats.Text!="· "+TokenCount(123)+T(" ток."," tokens") ||
+                                        answerHeaders[2].Stats.Text!="· "+TokenCount(221)+T(" ток."," tokens") ||
+                                        answerHeaders[2].NativeReasoning==null || answerHeaders[2].NativeReasoning.IsExpanded ||
+                                        answerHeaders[3].Stats.Visibility!=Visibility.Collapsed ||
+                                        AutomationProperties.GetHelpText(answerHeaders[1].Stats).Contains(TokenCount(6425)))
+                                        throw new Exception("per-response totals are missing, combined or synthesized");
+                                    var usageSnapshot=BuildDemoSnapshot();
+                                    usageSnapshot["active_jobs"]=new object[0];
+                                    usageSnapshot["history"]=new[]{new Dictionary<string,object>{{"id","stats-provenance"},
+                                        {"origin_session",GetStr(target,"id","")},{"origin_harness","OpenCode"},{"kind","answer"},
+                                        {"duration_sec",42},{"prompt_full","Question"},{"output_full","Second exact"},
+                                        {"usage",new Dictionary<string,object>{{"prompt_tokens",900},{"completion_tokens",10},{"total_tokens",910}}}}};
+                                    chatOrigins.Add(GetStr(target,"id",""));Receive(usageSnapshot);
+                                    if(answerHeaders[0].Stats.Visibility!=Visibility.Collapsed ||
+                                        answerHeaders[1].Stats.Text!="· "+TokenCount(123)+T(" ток."," tokens") ||
+                                        answerHeaders[2].Stats.Text!="· "+T("42 с","42 s")+" · "+TokenCount(221)+T(" ток."," tokens"))
+                                        throw new Exception("Relay fallback leaked across answers or double counted native usage");
+                                    Action measureContext=delegate{
+                                        _win.UpdateLayout();
+                                        foreach(var value in new TextBlock[]{contextStrip.Amount,contextStrip.Percent}){
+                                            if(value.Text=="")continue;
+                                            Point pt=value.TranslatePoint(new Point(),body);
+                                            if(pt.X< -1 || pt.X+value.ActualWidth>body.ActualWidth+1 ||
+                                               value.ActualWidth<=0 || value.ActualHeight<=0)throw new Exception("context clipped");
+                                            var sample=new TextBlock{Text=value.Text,FontFamily=value.FontFamily,
+                                                FontWeight=value.FontWeight,FontSize=value.FontSize};
+                                            sample.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+                                            if(sample.DesiredSize.Width>value.ActualWidth+1)
+                                                throw new Exception("context text clipped: "+sample.Text+" at "+value.ActualWidth);
+                                        }
+                                        if(panelScroll.ScrollableWidth>1 || panelScroll.ScrollableHeight>1)
+                                            throw new Exception("extra transcript scrollbar for context");
+                                    };
+                                    measureContext();
+                                    double chatTop=chat.TranslatePoint(new Point(),body).Y;
+                                    var latestBlock=chat.Document.Blocks.LastBlock;
+                                    foreach(object badLimit in new object[]{null,false,0,-1,"128000",1.5,2147483648L}){
+                                        openContext["limit"]=badLimit;ReadMessages();
+                                        if(strip.Percent.Text!="" || strip.Track.Visibility==Visibility.Visible ||
+                                            !strip.Amount.Text.Contains(TokenCount(6425)))
+                                            throw new Exception("made up limit or lost valid used count");
+                                    }
+                                    openContext["limit"]=128000;openContext["used"]=null;ReadMessages();
+                                    if(strip.Percent.Text!="" || !strip.Amount.Text.Contains(TokenCount(128000)) ||
+                                        !strip.Amount.Text.StartsWith(T("Лимит:", "Limit:")))
+                                        throw new Exception("missing usage must not become zero");
+                                    foreach(var count in new[]{0,1,127999,128001,160000}){
+                                        openContext["used"]=count;ReadMessages();
+                                        string expectedPct=count==0?"0%":count==1?"<1%":count==127999?">99%":count==128001?">100%":"125%";
+                                        if(strip.Percent.Text!=expectedPct || strip.Track.Visibility!=Visibility.Visible)
+                                            throw new Exception("invalid truthful percentage "+count);
+                                    }
+                                    if(chat.Document.Blocks.LastBlock!=latestBlock || Math.Abs(chatTop-chat.TranslatePoint(new Point(),body).Y)>.5 ||
+                                        answerHeaders[2].Stats.Text!=("· "+T("42 с","42 s")+" · "+TokenCount(221)+T(" ток."," tokens")))
+                                        throw new Exception("context-only refresh rebuilt, moved or rewrote transcript");
+                                    UpdateChatContext(items[2],testRead);
+                                    var staleTarget=new Dictionary<string,object>(target);
+                                    staleTarget["updated"]=Stamp(target)-1;
+                                    UpdateChatContext(staleTarget,testRead);
+                                    if(strip.Percent.Text!="125%")throw new Exception("stale or different chat changed the context");
+                                    testRead["error"]="unavailable";ReadMessages();testRead.Remove("error");
+                                    if(strip.Percent.Text!="" || strip.Amount.Text!=T("Нет данных","Unavailable"))
+                                        throw new Exception("read failure leaked an old measurement");
+                                    testRead["context"]=new Dictionary<string,object>{{"source","T3/OpenCode"},{"used",13547},{"limit",128000}};
+                                    Inspect(items[2]);measureContext();
+                                    if(contextStrip.Percent.Text!="11%" || !contextStrip.Amount.Text.Contains(TokenCount(13547)))
+                                        throw new Exception("T3 exact context missing");
+                                    testRead["context"]=openContext;ReadMessages();
+                                    if(contextStrip.Percent.Text!="" || contextStrip.Amount.Text!=T("Нет данных","Unavailable"))
+                                        throw new Exception("used a foreign harness's meter");
+                                    foreach(object bogus in new object[]{false,1.25,"123",-1,124}){
+                                        var badUsage=new Dictionary<string,object>(firstUsage);badUsage["total_tokens"]=bogus;
+                                        if(ResponseUsage(new Dictionary<string,object>{{"usage",badUsage}})!=null)
+                                            throw new Exception("fabricated per-response measurement");
+                                    }
+                                    testRead=null;Receive(BuildDemoSnapshot());
+                                }
+                                // Exercise the real notice, Settings and state transitions,
+                                // replacing only process launch/restart in the isolated copy.
+                                Home();_win.UpdateLayout();
+                                testUpdates=true;supportsUpdates=true;autoUpdate=false;updateResult=-1;availableTag="";
+                                lastNotified="";authenticatedRelease="";
+                                var requestsMade=new List<string>();string restartedTag="";
+                                testLaunchExact=delegate(string tag){requestsMade.Add(tag);};
+                                testRestartRelease=delegate(string tag){restartedTag=tag;};
+                                const string offer1="v0.1.0-beta.71",offer2="v0.1.0-beta.72",offer3="v0.1.0-beta.73";
+                                motionPreference=false;Build();_win.UpdateLayout();
+                                _win.Dispatcher.Invoke(DispatcherPriority.Loaded,new Action(delegate{}));
+                                UpdateFinished(6,offer1,true,true);
+                                if(releaseNotice==null || !releaseNotice.IsOpen ||
+                                   widgetPart(releaseNotice.Child,"relay-update-install")!=noticeInstall ||
+                                   widgetPart(releaseNotice.Child,"relay-update-later")!=noticeLater ||
+                                   noticeInstall.Visibility!=Visibility.Visible ||
+                                   !AutomationProperties.GetHelpText(noticeInstall).EndsWith(offer1))
+                                    throw new Exception("signed release didn't expose exact Install / Later: "+(releaseNotice!=null)+
+                                        " / "+ExactOffer(offer1)+" / loaded "+(headerAvatar!=null && headerAvatar.IsLoaded)+
+                                        " / state "+_win.IsVisible+" : "+moving+" : "+folding+" : "+(shell.Clip!=null));
+                                var staleClick=noticeInstall;
+                                click(noticeLater);RetryExactRelease();
+                                if(acceptedRelease!="" || exactRetry!=0 || requestsMade.Count!=0 || releaseNotice!=null ||
+                                   !notifyUpdates || autoUpdate)
+                                    throw new Exception("Later wrote an update or changed the auto option");
+                                UpdateFinished(6,offer2,true,true);click(staleClick);
+                                if(requestsMade.Count!=0 || ExactOffer(offer1) || releaseNotice==null)
+                                    throw new Exception("stale notice installed another version");
+                                click(noticeInstall);click(noticeInstall);
+                                if(!installingExact || acceptedRelease!=offer2 || requestsMade.Count!=1 || requestsMade[0]!=offer2 ||
+                                   restartedTag!="" || noticeLater.Visibility!=Visibility.Collapsed)
+                                    throw new Exception("confirmed exact request was not dispatched once: installing "+installingExact+
+                                        ", accepted="+acceptedRelease+", auth="+authenticatedRelease+", target="+noticeTag+
+                                        ", called "+requestsMade.Count+", later "+noticeLater.Visibility+" resumed "+restartedTag);
+                                ExactReleaseFinished(offer2,3,false,false);
+                                if(installingExact || acceptedRelease!=offer2 || exactRetry<=watch.ElapsedMilliseconds ||
+                                   releaseNotice==null || noticeLater.Visibility!=Visibility.Visible || ExactOffer(offer2))
+                                    throw new Exception("busy case didn't expose cancellable waiting");
+                                exactRetry=1;RetryExactRelease();
+                                if(requestsMade.Count!=2 || requestsMade[1]!=offer2 || restartedTag!="")
+                                    throw new Exception("busy retry did not use the consented version");
+                                ExactReleaseFinished(offer2,3,false,false);click(noticeLater);RetryExactRelease();
+                                if(acceptedRelease!="" || exactRetry!=0 || requestsMade.Count!=2)
+                                    throw new Exception("cancel did not revoke pending consent");
+                                UpdateFinished(7,offer3,true,false);
+                                if(releaseNotice==null || noticeInstall.Visibility!=Visibility.Collapsed ||
+                                   noticeManual.Visibility!=Visibility.Visible || ExactOffer(offer3))
+                                    throw new Exception("public tag was treated as a signed manifest");
+                                RequestExactRelease(offer3);
+                                if(requestsMade.Count!=2)throw new Exception("unverified release dispatched");
+                                CloseReleaseNotice();
+                                _showSettings=true;Build();_win.UpdateLayout();
+                                if(!manualRelease.IsVisible || installRelease.IsVisible)
+                                    throw new Exception("Settings omitted manual fallback for unverified release");
+                                UpdateFinished(5,offer3,true,true);click(installRelease);
+                                if(requestsMade.Count!=3 || requestsMade[2]!=offer3 || restartedTag!="" ||
+                                   !HandoffReport(offer3,"{\"handoff\":\""+offer3+"\"}") ||
+                                   HandoffReport(offer3,"{\"handoff\":\""+offer2+"\"}") ||
+                                   HandoffReport(offer3,"{\"handoff\":\""+offer3+"\",\"installed\":true}") ||
+                                   HandoffReport(offer3,"{\"handoff\":\""+offer2+"\",\"handoff\":\""+offer3+"\"}") ||
+                                   HandoffReport(offer3,"not JSON"))
+                                    throw new Exception("signed wizard dispatch or exact receipt validation failed");
+                                ExactReleaseFinished(offer3,7,false,true);
+                                if(acceptedRelease!="" || restartedTag!="" || exactRetry!=0 || !manualRelease.IsVisible)
+                                    throw new Exception("wizard launch was claimed as installed");
+                                UpdateFinished(6,offer3,true,true);click(installRelease);
+                                ExactReleaseFinished(offer3,4,false,false);
+                                if(restartedTag!="" || acceptedRelease!="" || exactRetry!=0)
+                                    throw new Exception("unverified success was claimed as installed");
+                                UpdateFinished(6,offer3,true,true);click(installRelease);
+                                ExactReleaseFinished(offer3,4,true,false);
+                                if(restartedTag!=offer3 || requestsMade.Count!=5 || acceptedRelease!="")
+                                    throw new Exception("verified exact install didn't trigger safe reload");
+                                CloseReleaseNotice();supportsUpdates=false;checkingUpdate=false;testUpdates=false;
+                                updateResult=-1;availableTag=lastNotified=authenticatedRelease=exactStatus="";
+                                testLaunchExact=null;testRestartRelease=null;DrawUpdateStatus();
+                        File.WriteAllText(_capturePath,"PASS");
+                    }catch(Exception ex){File.WriteAllText(_capturePath,ex.ToString());}
+                    finally{CloseWidget();}
+                };
+"""
+
+
 def run():
     root = Path(__file__).parent
     source = (root / "widget.ps1").read_text(encoding="utf-8-sig")
@@ -1651,41 +1738,53 @@ def run():
     source = source.replace("private Rect WorkArea()", "private Rect? testWorkArea; private Rect WorkArea()")
     source = source.replace("var primary=SystemParameters.WorkArea;",
                             "if(testWorkArea.HasValue)return testWorkArea.Value;var primary=SystemParameters.WorkArea;")
-    # Inject a callback-only fake compact adapter in this isolated copy.
-    # A production -Demo never enables compaction; probe the guard before opting in.
+    assert all(mark not in source for mark in ('{"op","compact"}', "compact_revision", "can_compact", "/compact",
+                                                "CompactChat(", "relay-context-compact", "compactReceipts"))
+    main_source = source
     source = source.replace("private ContextStrip contextStrip;", """
-        private Dictionary<string,object> testContext;
-        private Action<Dictionary<string,object>,Action<Dictionary<string,object>>> testCompactRpc;
+        private Dictionary<string,object> testRead;
         private ContextStrip contextStrip;""")
-    source = source.replace("if(_demoMode || !CompactReady(row))return;",
-                            "if((_demoMode && testCompactRpc==null) || !CompactReady(row))return;")
     source = source.replace("                UpdateChatContext(s,result);", """
-                if(testContext!=null)result["context"]=testContext;
+                if(testRead!=null)result=testRead;
                 UpdateChatContext(s,result);""")
-    adapter = "private void Adapter(Dictionary<string,object> input, Action<Dictionary<string,object>> callback)\n        {"
-    source = source.replace(adapter, adapter + """
-            if(GetStr(input,"op","")=="compact"){
-                if(!_demoMode || testCompactRpc==null)throw new Exception("live adapter entered test");
-                testCompactRpc(input,callback);return;
-            }""")
-    start = source.index("timer.Tick+=delegate { timer.Stop(); CaptureWindowPng")
-    end = source.index("timer.Start();", start)
+    # Route the explicit dispatch/reload to the local probe. Legacy background
+    # auto-update and check traffic stay disabled; no actual install process.
+    source = source.replace("private long exactRetry;", """
+        private bool testUpdates;
+        private Action<string> testLaunchExact,testRestartRelease;
+        private long exactRetry;""")
+    source = source.replace("get{return !_demoMode && String.IsNullOrEmpty(_capturePath) && !_closing;}",
+                            "get{return testUpdates || (!_demoMode && String.IsNullOrEmpty(_capturePath) && !_closing);}")
+    source = source.replace('if(!LiveUpdates || checkingUpdate || installingExact || acceptedRelease!="")return;',
+                            'if(testUpdates || !LiveUpdates || checkingUpdate || installingExact || acceptedRelease!="")return;')
+    source = source.replace("installingExact=true;wizardOpen=false;exactRetry=0;DrawUpdateStatus();",
+                            "installingExact=true;wizardOpen=false;exactRetry=0;DrawUpdateStatus();\n"
+                            "            if(testUpdates){testLaunchExact(tag);return;}")
+    source = source.replace("private void RestartAfterRelease(string latest)\n        {",
+                            "private void RestartAfterRelease(string latest)\n        {\n"
+                            "            if(testUpdates){testRestartRelease(latest);return;}")
     with tempfile.TemporaryDirectory() as folder:
-        script = Path(folder, "ui-probe.ps1")
-        script.write_text(source[:start] + PROBE + source[end:], encoding="utf-8-sig")
         shutil.copyfile(root / "widget-icons.json", Path(folder, "widget-icons.json"))
-        for lang in ("ru", "en"):
-            result = Path(folder, lang + ".txt")
-            subprocess.run([
-                "powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
-                "-File", str(script), "-Demo", "-Expanded", "-Lang", lang,
-                "-Root", folder, "-CapturePath", str(result)
-            ], check=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
-            assert result.is_file(), "No UI test result"
-            status = result.read_text(encoding="utf-8-sig")
-            assert status == "PASS", status
-            assert not Path(folder, "widget-prefs.json").exists(), "Demo changed preferences"
-            print("PASS", lang, "WPF icons, transitions, decisions, filters, sessions, reader and history")
+        for name, baseline, probe in (("layout", main_source, PROBE),
+                                      ("read-update", source, READ_ONLY_UPDATE_PROBE)):
+            start = baseline.index("timer.Tick+=delegate { timer.Stop(); CaptureWindowPng")
+            end = baseline.index("timer.Start();", start)
+            script = Path(folder, name + "-probe.ps1")
+            script.write_text(baseline[:start] + probe + baseline[end:], encoding="utf-8-sig")
+            for lang in ("ru", "en"):
+                result = Path(folder, name + "-" + lang + ".txt")
+                completed = subprocess.run([
+                    "powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+                    "-File", str(script), "-Demo", "-Expanded", "-Lang", lang,
+                    "-Root", folder, "-CapturePath", str(result)
+                ], capture_output=True, timeout=50, creationflags=subprocess.CREATE_NO_WINDOW)
+                assert completed.returncode == 0, (completed.stderr or completed.stdout).decode("cp866", errors="replace")
+                assert result.is_file(), "No UI test result"
+                status = result.read_text(encoding="utf-8-sig")
+                assert status == "PASS", f"{name} {lang}: {status}"
+                assert not Path(folder, "widget-prefs.json").exists(), "Demo changed preferences"
+                print("PASS", lang, name)
+
 
 
 if __name__ == "__main__":

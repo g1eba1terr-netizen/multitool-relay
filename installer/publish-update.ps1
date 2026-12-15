@@ -33,6 +33,7 @@ try{
     Invoke-Checked 'powershell.exe' @('-NoProfile','-STA','-File',(Join-Path $PSScriptRoot 'test-package.ps1'),'-Executable',$exe)
     Invoke-Checked 'python.exe' @('-B',(Join-Path $repo 'test_widget.py'))
     Invoke-Checked 'python.exe' @('-B',(Join-Path $PSScriptRoot 'test-update.py'))
+    Invoke-Checked 'python.exe' @('-I','-B',(Join-Path $PSScriptRoot 'test-click-update.py'))
     Invoke-Checked 'powershell.exe' @('-NoProfile','-File',(Join-Path $PSScriptRoot 'sign-update.ps1'),'-Executable',$exe,'-Tag',$Tag)
     if(@(Invoke-Checked 'git.exe' @('status','--porcelain','--untracked-files=no')).Count -or
        (Invoke-Checked 'git.exe' @('rev-parse','HEAD')|Out-String).Trim() -cne $head){throw 'Checkout changed during build.'}

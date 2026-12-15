@@ -2249,7 +2249,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.10";
+        private const string WidgetVersion="0.1.0-beta.11";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
@@ -2260,6 +2260,12 @@ namespace MultiToolRelayWidget
         private Button manualRelease, checkRelease;
         private Ellipse updateDot;
         private ToolTip updateTip;
+        private Popup releaseNotice;
+        private TextBlock releaseNoticeDetail;
+        private Button noticeInstall,noticeManual,noticeLater,installRelease,cancelRelease;
+        private string noticeTag="",authenticatedRelease="",acceptedRelease="",exactStatus="";
+        private bool installingExact,wizardOpen;
+        private long exactRetry;
         public bool StartInTray { get; set; }
         public string ResumeView { get; private set; }
         private static Version ReleaseVersion(string tag)
@@ -2355,11 +2361,16 @@ namespace MultiToolRelayWidget
         private static string CheckReport(int code,string current,string json)
         {
             if((code!=0 && code!=5 && code!=6) || String.IsNullOrEmpty(json) || json.Length>256)throw new InvalidDataException();
-            var d=new JavaScriptSerializer{RecursionLimit=4,MaxJsonLength=256}.Deserialize<Dictionary<string,string>>(json);
-            if(d==null || d.Count!=3 || d["current"]!=current ||
-                d["applicability"]!=(code==0?"current":code==5?"manual":"available") ||
-                (code==0?d["latest"]!=current:!LaterTag(d["latest"],current)))throw new InvalidDataException();
-            return d["latest"];
+            Dictionary<string,object> d;
+            try {d=new JavaScriptSerializer{RecursionLimit=4,MaxJsonLength=256}.DeserializeObject(json) as Dictionary<string,object>;}
+            catch(ArgumentException){throw new InvalidDataException();}
+            catch(InvalidOperationException){throw new InvalidDataException();}
+            object latest;
+            if(d==null || d.Count!=3 || !d.ContainsKey("current") || !current.Equals(d["current"]) ||
+                !d.ContainsKey("applicability") || !(code==0?"current":code==5?"manual":"available").Equals(d["applicability"]) ||
+                !d.TryGetValue("latest",out latest) || !(latest is string) ||
+                (code==0?!current.Equals(latest):!LaterTag((string)latest,current)))throw new InvalidDataException();
+            return (string)latest;
         }
         private static int SetupCommand(string setup,bool check,out string output)
         {
@@ -2372,17 +2383,169 @@ namespace MultiToolRelayWidget
                 return child.ExitCode;
             }
         }
+
+        private bool ExactOffer(string tag)
+        {
+            return supportsUpdates && !checkingUpdate && !installingExact && acceptedRelease=="" &&
+                authenticatedRelease==tag && availableTag==tag && LaterTag(tag,installedTag) &&
+                (!autoUpdate || updateResult!=3);
+        }
+        private static bool HandoffReport(string tag,string json)
+        {
+            if(ReleaseVersion(tag)==null || String.IsNullOrEmpty(json) || json.Length>256)return false;
+            return System.Text.RegularExpressions.Regex.IsMatch(json,@"\A\s*\{\s*""handoff""\s*:\s*"""+
+                System.Text.RegularExpressions.Regex.Escape(tag)+@"""\s*\}\s*\z");
+        }
+        private static int SetupInstall(string setup,string tag,Action handoff,out string output)
+        {
+            if(ReleaseVersion(tag)==null)throw new InvalidDataException();
+            var start=new ProcessStartInfo(setup,"--install-update "+tag){
+                WorkingDirectory=System.IO.Path.GetDirectoryName(setup),RedirectStandardOutput=true,
+                UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden};
+            using(var child=Process.Start(start)){
+                var bytes=new StringBuilder();
+                bool truncated=false;
+                int handoffSeen=0;
+                child.OutputDataReceived+=delegate(object sender,DataReceivedEventArgs e){
+                    if(e.Data==null || truncated)return;
+                    if(bytes.Length+e.Data.Length+1>256){truncated=true;return;}
+                    if(bytes.Length==0 && HandoffReport(tag,e.Data)){
+                        System.Threading.Volatile.Write(ref handoffSeen,1);handoff();
+                    }
+                    bytes.AppendLine(e.Data);
+                };
+                child.BeginOutputReadLine();
+                // Native preflight has its own network limits. If it is still
+                // silent after three minutes, stop waiting without killing an
+                // updater that might be in its atomic apply/recovery section.
+                // A verified interactive handoff can stay open until the user exits.
+                if(!child.WaitForExit(180000) && System.Threading.Volatile.Read(ref handoffSeen)==0){
+                    output="";return 1;
+                }
+                child.WaitForExit();
+                output=truncated?"!":bytes.ToString().Trim();
+                return child.ExitCode;
+            }
+        }
+        private static void FinishInstalledRelease(string setup)
+        {
+            // The old Setup image must already have exited. This verb only
+            // removes a verified, committed recovery record, never fetches a release.
+            if(!PendingRepair(setup))return;
+            try {
+                for(int attempt=0;attempt<2;attempt++){
+                    if(!PendingRepair(setup))return;
+                    var start=new ProcessStartInfo(setup,"--finish-update"){
+                        WorkingDirectory=System.IO.Path.GetDirectoryName(setup),UseShellExecute=false,CreateNoWindow=true};
+                    using(var child=Process.Start(start)){
+                        if(!child.WaitForExit(2500) || child.ExitCode!=3)return;
+                    }
+                    if(attempt==0)Thread.Sleep(200);
+                }
+            }catch {} // Cleanup does not change whether the release was installed.
+        }
+        private void RequestExactRelease(string tag)
+        {
+            if(!LiveUpdates || !ExactOffer(tag))return;
+            acceptedRelease=tag;
+            StartExactRelease();
+        }
+        private void StartExactRelease()
+        {
+            if(!LiveUpdates || checkingUpdate || installingExact || acceptedRelease!=authenticatedRelease ||
+               acceptedRelease!=availableTag || !LaterTag(acceptedRelease,installedTag))return;
+            string tag=acceptedRelease,current=installedTag;
+            installingExact=true;wizardOpen=false;exactRetry=0;DrawUpdateStatus();
+            ThreadPool.QueueUserWorkItem(delegate{
+                int result=1;bool applied=false,handedOff=false;
+                try {
+                    string local,output="";
+                    string setup=InstalledUpdater(out local);
+                    if(setup!=null && LiveUpdates){
+                        if(local==tag)result=0;
+                        else if(local==current)result=SetupInstall(setup,tag,delegate{
+                            UpdateOnUi(delegate{
+                                if(installingExact && acceptedRelease==tag){wizardOpen=true;DrawUpdateStatus();}
+                            });
+                        },out output);
+                        handedOff=result==7 && HandoffReport(tag,output);
+                        if(result==7?!handedOff:output!="")result=1;
+                        if(result==0 || result==4 || handedOff){
+                            string after;
+                            var installed=InstalledUpdater(out after);
+                            applied=installed!=null && after==tag;
+                            if(applied && result==4)FinishInstalledRelease(installed);
+                        }
+                        if((result==0 || result==4) && !applied)result=1;
+                    }
+                } catch { result=1;applied=false;handedOff=false; }
+                UpdateOnUi(delegate{ExactReleaseFinished(tag,result,applied,handedOff);});
+            });
+        }
+        private void UpdateOnUi(Action action)
+        {
+            if(_closing || _win.Dispatcher.HasShutdownStarted)return;
+            try {_win.Dispatcher.BeginInvoke(DispatcherPriority.Background,action);}
+            catch(InvalidOperationException){} // Dispatcher closed during handoff.
+        }
+        private void ExactReleaseFinished(string tag,int result,bool applied,bool handedOff)
+        {
+            if(!LiveUpdates || !installingExact || acceptedRelease!=tag)return;
+            installingExact=false;wizardOpen=false;exactRetry=0;
+            if(applied && (result==0 || result==4 || result==7 && handedOff)){
+                acceptedRelease="";
+                RestartAfterRelease(tag);
+                return;
+            }
+            if(result==3 && authenticatedRelease==tag && availableTag==tag && LaterTag(tag,installedTag)){
+                exactRetry=watch.ElapsedMilliseconds+5*60000L;
+            }else{
+                acceptedRelease="";authenticatedRelease="";updateResult=7;
+                exactStatus=handedOff?T("Версия не установлена","Version not installed"):
+                    T("Установка не подтверждена","Install unconfirmed");
+                nextUpdate=watch.ElapsedMilliseconds+360*60000L;
+            }
+            DrawUpdateStatus();
+        }
+        private void LaterRelease(string tag)
+        {
+            if(tag!=availableTag || installingExact)return;
+            if(acceptedRelease==tag){
+                acceptedRelease="";exactRetry=0;
+                nextUpdate=watch.ElapsedMilliseconds+360*60000L;
+            }
+            CloseReleaseNotice();DrawUpdateStatus();
+        }
+        private void RetryExactRelease()
+        {
+            if(exactRetry<=0 || watch.ElapsedMilliseconds<exactRetry)return;
+            if(acceptedRelease!=availableTag || acceptedRelease!=authenticatedRelease ||
+               !LaterTag(acceptedRelease,installedTag)){
+                acceptedRelease="";exactRetry=0;DrawUpdateStatus();return;
+            }
+            StartExactRelease();
+        }
+        private void RestartAfterRelease(string latest)
+        {
+            if(_stopSignal!=null && _stopSignal.WaitOne(0)){CloseWidget();return;}
+            // Confirmation comes from the installed Setup, not the release listing.
+            if(notifyUpdates && LaterTag(latest,installedTag)){pendingInstalled=latest;SavePrefs();}
+            ResumeView=!_win.IsVisible?"Tray":!_isExpanded?"Compact":_showSettings?"Settings":"Expanded";
+            CloseWidget();
+        }
+
         private void CheckUpdates(bool manual=false)
         {
-            if(!LiveUpdates || checkingUpdate)return;
+            if(!LiveUpdates || checkingUpdate || installingExact || acceptedRelease!="")return;
             bool install=!manual && autoUpdate && supportsUpdates;
             if(!manual && ((!notifyUpdates && !install) || watch.ElapsedMilliseconds<nextUpdate))return;
             bool retry=install && updateResult==3 && LaterTag(availableTag,installedTag);
-            string current=installedTag, previous=availableTag;
-            checkingUpdate=true;DrawUpdateStatus();
+            string current=installedTag, previous=availableTag, verified=authenticatedRelease;
+            checkingUpdate=true;exactStatus="";DrawUpdateStatus();
             ThreadPool.QueueUserWorkItem(delegate {
                 int result=1;
                 string latest="";
+                bool signed=false;
                 try {
                     string local;
                     string setup=InstalledUpdater(out local);
@@ -2393,10 +2556,11 @@ namespace MultiToolRelayWidget
                         result=latest==current?0:7;
                     } else if(setup!=null && local==current && LiveUpdates){
                         string output;
-                        if(recover || retry){latest=previous;result=6;}
+                        if(recover || retry){latest=previous;result=6;signed=verified==previous;}
                         else {
                             result=SetupCommand(setup,true,out output);
                             latest=CheckReport(result,current,output);
+                            signed=result==5 || result==6;
                         }
                         if(install && result==6 && autoUpdate && LiveUpdates){
                             result=SetupCommand(setup,false,out output);
@@ -2408,27 +2572,25 @@ namespace MultiToolRelayWidget
                             } else if(result<0 || result>5)result=1;
                         }
                     }
-                } catch {result=1;}
-                if(_closing || _win.Dispatcher.HasShutdownStarted)return;
-                try {_win.Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{UpdateFinished(result,latest,manual);}));}
-                catch(InvalidOperationException){} // Dispatcher shut down during the hand-off.
+                } catch {result=1;signed=false;}
+                if(result==1 && LiveUpdates){
+                    try {latest=LatestPublicTag(current);result=latest==current?0:7;}
+                    catch {result=1;}
+                }
+                UpdateOnUi(delegate{UpdateFinished(result,latest,manual,signed);});
             });
         }
-        private void UpdateFinished(int result,string latest,bool manual)
+        private void UpdateFinished(int result,string latest,bool manual,bool signed)
         {
             checkingUpdate=false;
             if(!LiveUpdates)return;
             if(!manual)nextUpdate=watch.ElapsedMilliseconds+(result==3?5L:360L)*60000L;
             updateResult=result;
-            if(result==4 && autoUpdate && supportsUpdates){
-                if(_stopSignal!=null && _stopSignal.WaitOne(0)){CloseWidget();return;}
-                // Report the actually installed version after restart, not the older check result.
-                if(notifyUpdates && LaterTag(latest,installedTag)){pendingInstalled=latest;SavePrefs();}
-                ResumeView=!_win.IsVisible?"Tray":!_isExpanded?"Compact":_showSettings?"Settings":"Expanded";
-                CloseWidget();return;
-            }
+            if(result==4 && autoUpdate && supportsUpdates){RestartAfterRelease(latest);return;}
             if(result==0 || result==4)availableTag="";
             else if(LaterTag(latest,installedTag))availableTag=latest;
+            authenticatedRelease=signed && (result==5 || result==6) && LaterTag(latest,installedTag)?latest:"";
+            if(noticeTag!="" && noticeTag!=availableTag)CloseReleaseNotice();
             DrawUpdateStatus();
             if(LaterTag(availableTag,installedTag) && result!=1)NotifyRelease(availableTag,false);
         }
@@ -2445,22 +2607,81 @@ namespace MultiToolRelayWidget
             Build();
             if(install?autoUpdate:notifyUpdates){nextUpdate=0;CheckUpdates();}
         }
+        private void CloseReleaseNotice()
+        {
+            if(releaseNotice!=null)releaseNotice.IsOpen=false;
+            releaseNotice=null;noticeTag="";releaseNoticeDetail=null;
+            noticeInstall=noticeManual=noticeLater=null;
+        }
         private void CloseUpdateTip()
         {
+            CloseReleaseNotice();
             if(updateTip!=null){updateTip.IsOpen=false;updateTip=null;}
+        }
+        private string ExactProgress()
+        {
+            return installingExact?(wizardOpen?T("Открыт мастер установки","Setup wizard opened"):
+                T("Проверяем обновление…","Verifying update…")):
+                acceptedRelease!=""?T("Ждём простоя. Повтор через 5 мин.","Waiting for idle. Retry in 5 min."):exactStatus;
+        }
+        private void DrawReleaseNotice()
+        {
+            if(releaseNotice==null)return;
+            if(noticeTag!=availableTag){CloseReleaseNotice();return;}
+            bool install=ExactOffer(noticeTag), inProgress=installingExact || acceptedRelease!="";
+            noticeInstall.Visibility=Visible(install);
+            noticeManual.Visibility=Visible(!install && !inProgress);
+            noticeLater.Visibility=Visible(!installingExact);
+            string later=acceptedRelease!=""?T("Отменить","Cancel"):T("Позже","Later");
+            noticeLater.Content=later;AutomationProperties.SetName(noticeLater,later);
+            string progress=ExactProgress();
+            releaseNoticeDetail.Text=progress!=""?progress:T("Доступна версия ","Version ")+noticeTag.Substring(1)+T(""," is available");
+        }
+        private bool ShowReleaseNotice(string tag)
+        {
+            var target=_isExpanded?headerAvatar:miniAvatar;
+            if(target==null || !target.IsLoaded || moving || folding || shell.Clip!=null)return false;
+            CloseUpdateTip();
+            noticeTag=tag;
+            var title=Label(T("Обновление Relay","Relay update"),13,Ink,true);
+            releaseNoticeDetail=Paragraph("",12,Soft);
+            releaseNoticeDetail.Margin=new Thickness(0,2,0,8);
+            noticeInstall=ActionButton(T("Установить","Install"),delegate{RequestExactRelease(tag);},Black);
+            noticeInstall.Background=Mint;
+            noticeManual=ActionButton("GitHub ↗",delegate{OpenRelease(tag);},Sky);
+            noticeManual.Background=Layer;
+            noticeLater=ActionButton(T("Позже","Later"),delegate{LaterRelease(tag);},Soft);
+            AutomationProperties.SetAutomationId(noticeInstall,"relay-update-install");
+            AutomationProperties.SetAutomationId(noticeManual,"relay-update-link");
+            AutomationProperties.SetAutomationId(noticeLater,"relay-update-later");
+            AutomationProperties.SetHelpText(noticeInstall,T("Установить только версию ","Install this version only: ")+tag);
+            var actions=ButtonGroup(noticeLater,noticeInstall,noticeManual);
+            actions.HorizontalAlignment=HorizontalAlignment.Right;
+            var content=Box(Stack(false,title,releaseNoticeDetail,actions),Paper,12,new Thickness(12,9,6,9));
+            content.Width=242;content.BorderBrush=Edge;content.BorderThickness=new Thickness(1);
+            AutomationProperties.SetAutomationId(content,"relay-update-notice");
+            var area=WorkArea();
+            var anchor=EffectiveAnchor(area);
+            releaseNotice=new Popup{PlacementTarget=target,Placement=OpensUp(area,anchor)?PlacementMode.Top:PlacementMode.Bottom,
+                VerticalOffset=OpensUp(area,anchor)?-6:6,
+                StaysOpen=true,AllowsTransparency=true,PopupAnimation=PopupAnimation.None,Child=content};
+            DrawReleaseNotice();
+            releaseNotice.IsOpen=true;
+            return true;
         }
         private void NotifyRelease(string tag,bool installed)
         {
             if(!LiveUpdates || !notifyUpdates || ReleaseVersion(tag)==null ||
-                (ReleaseVersion(lastNotified)!=null && ReleaseVersion(lastNotified)>=ReleaseVersion(tag)))return;
+                (!installed && (ReleaseVersion(lastNotified)!=null && ReleaseVersion(lastNotified)>=ReleaseVersion(tag))))return;
             string title=installed?T("Relay обновлён","Relay updated"):T("Обновление Relay","Relay update");
             string detail=(installed?T("Установлена версия ","Installed "):T("Доступна версия ","Available "))+tag.Substring(1);
             try {
                 if(!_win.IsVisible){
                     if(_trayIcon==null || !_trayIcon.Visible)return;
                     _trayIcon.ShowBalloonTip(6500,title,detail,System.Windows.Forms.ToolTipIcon.Info);
+                } else if(!installed) {
+                    if(_showSettings || !ShowReleaseNotice(tag))return;
                 } else {
-                    // A separate non-activating tip: never move the mascot, switch tabs or show a second tray icon.
                     CloseUpdateTip();
                     var content=Stack(false,Label(title,13,Mint,true),Label(detail,12,Ink));
                     updateTip=new ToolTip{PlacementTarget=_isExpanded?headerAvatar:miniAvatar,
@@ -2470,7 +2691,9 @@ namespace MultiToolRelayWidget
                     hideUpdateTip=watch.ElapsedMilliseconds+6500;
                     updateTip.IsOpen=true;
                 }
-                lastNotified=tag;pendingInstalled="";SavePrefs();
+                if(installed)pendingInstalled="";
+                else lastNotified=tag;
+                SavePrefs();
             } catch {CloseUpdateTip();}
         }
         private void StartUpdates()
@@ -2494,10 +2717,17 @@ namespace MultiToolRelayWidget
         {
             bool newer=LaterTag(availableTag,installedTag);
             if(updateDot!=null)updateDot.Visibility=Visible(notifyUpdates && newer);
+            DrawReleaseNotice();
             if(!_showSettings || AtHarnesses || !_isExpanded || updateStatus==null)return;
-            checkRelease.IsEnabled=LiveUpdates && !checkingUpdate;
-            bool link=newer && !checkingUpdate && updateResult!=1;
-            manualRelease.Visibility=Visible(link);updateStatus.Visibility=Visible(!link);
+            bool inProgress=installingExact || acceptedRelease!="";
+            checkRelease.IsEnabled=LiveUpdates && !checkingUpdate && !inProgress;
+            bool install=ExactOffer(availableTag);
+            bool link=newer && !checkingUpdate && updateResult!=1 && !inProgress && !install;
+            installRelease.Visibility=Visible(install);
+            installRelease.IsEnabled=LiveUpdates && install;
+            AutomationProperties.SetHelpText(installRelease,install?T("Установить только версию ","Install this version only: ")+availableTag:"");
+            cancelRelease.Visibility=Visible(!installingExact && acceptedRelease!="");
+            manualRelease.Visibility=Visible(link);updateStatus.Visibility=Visible(!link && !install);
             manualRelease.Content=link?T("Открыть ","Get ")+availableTag.Substring(1)+" ↗":"";
             if(link)AutomationProperties.SetName(manualRelease,T("Открыть релиз на GitHub ","Open GitHub release ")+availableTag);
             updateStatus.Text=checkingUpdate?T("Проверяем…","Checking…"):
@@ -2507,23 +2737,29 @@ namespace MultiToolRelayWidget
                 updateResult==4?T("Обновлено · перезапустите виджет","Updated · restart the widget"):
                 !supportsUpdates?T("Автоустановка доступна через EXE","Auto-install requires Setup"):
                 T("Проверка каждые 6 часов","Checks every 6 hours");
+            string exact=ExactProgress();
+            if(inProgress)updateStatus.Text=installingExact?(wizardOpen?T("Мастер открыт","Setup is open"):T("Проверяем…","Verifying…")):
+                T("Ждём простоя","Waiting for idle");
             updateStatus.Foreground=updateResult==1?Amber:Dim;
-            updateInfo.Text=checkingUpdate?T("Установлено","Installed"):
+            updateInfo.Text=install?availableTag.Substring(1):
+                exactStatus!=""?exactStatus:checkingUpdate?T("Установлено","Installed"):
                 updateResult==3 && autoUpdate?T("Ждём простоя","Waiting for idle"):
                 updateResult==5 || updateResult==7?T("Нужен новый EXE","New EXE needed"):
                 newer && updateResult!=1?T("Доступна версия","Update available"):
                 T("Установлено","Installed");
-            updateInfo.Visibility=Visible(link);
-            AutomationProperties.SetHelpText(updateInfo,updateResult==3?T("Закройте MultiTool, OpenCode и T3. Повтор каждые 5 минут.",
-                "Close MultiTool, OpenCode and T3. Retrying every 5 minutes."):"");
+            updateInfo.Visibility=Visible(link || install);
+            var retryHint=updateResult==3?T("Закройте MultiTool, OpenCode и T3. Повтор каждые 5 минут.",
+                "Close MultiTool, OpenCode and T3. Retrying every 5 minutes."):exact;
+            AutomationProperties.SetHelpText(updateInfo,retryHint);
+            AutomationProperties.SetHelpText(updateStatus,retryHint);
             if(!link && !checkingUpdate && updateResult<0 && !notifyUpdates && !(autoUpdate && supportsUpdates))
                 updateStatus.Text=T("Только ручная проверка","Manual checks only");
         }
         private TextBlock updateInfo;
-        private void OpenRelease()
+        private void OpenRelease(string tag)
         {
-            if(!LiveUpdates || !LaterTag(availableTag,installedTag))return;
-            try {using(Process.Start(new ProcessStartInfo(ReleasePage+"/tag/"+availableTag){UseShellExecute=true})){}}
+            if(!LiveUpdates || tag!=availableTag || !LaterTag(tag,installedTag))return;
+            try {using(Process.Start(new ProcessStartInfo(ReleasePage+"/tag/"+tag){UseShellExecute=true})){}}
             catch {JumpNotice("Не удалось открыть GitHub","Could not open GitHub");}
         }
         private DockPanel UpdateOption(bool install)
@@ -2558,10 +2794,16 @@ namespace MultiToolRelayWidget
             var options=new UniformGrid{Rows=1,Columns=2};
             options.Children.Add(UpdateOption(false));options.Children.Add(UpdateOption(true));
             updateInfo=Label("",12,Soft);updateStatus=Label("",12,Dim);
-            manualRelease=ActionButton("",OpenRelease,Sky,T("Открыть релиз на GitHub","Open GitHub release"));
+            manualRelease=ActionButton("",delegate{OpenRelease(availableTag);},Sky,T("Открыть релиз на GitHub","Open GitHub release"));
             manualRelease.Height=24;manualRelease.Padding=new Thickness(4,0,4,0);
             AutomationProperties.SetAutomationId(manualRelease,"relay-manual-release");
-            var details=Line(Stack(true,updateStatus,updateInfo),manualRelease,25);
+            installRelease=ActionButton(T("Установить","Install"),delegate{RequestExactRelease(availableTag);},Mint);
+            installRelease.Height=24;
+            AutomationProperties.SetAutomationId(installRelease,"relay-updates-install");
+            cancelRelease=ActionButton(T("Отменить","Cancel"),delegate{LaterRelease(availableTag);},Soft);
+            cancelRelease.Height=24;
+            AutomationProperties.SetAutomationId(cancelRelease,"relay-updates-cancel");
+            var details=Line(Stack(true,updateStatus,updateInfo),Stack(true,manualRelease,installRelease,cancelRelease),25);
             DrawUpdateStatus();
             return SettingsCard(Stack(false,title,details,options),"relay-settings-updates");
         }
@@ -3229,26 +3471,16 @@ namespace MultiToolRelayWidget
         }
 
 
-        // This is the last measured window of ONE turn, not the conversation's
-        // token bill. Unknown halves stay unknown, never a zero or a guessed %.
+        // Latest measured context window, not usage billed for a response.
+        // This panel is read-only; missing numbers never become 0 or a guessed %.
         private const double ContextExtra=37; // 46 DIP row less 9 DIP of path padding.
         private sealed class ContextStrip
         {
-            public string Key,Revision;
-            public long Stamp,ConfirmUntil;
-            public bool Supported,T3Hint;
-            public TextBlock Amount,Percent,Hint;
+            public string Key;
+            public TextBlock Amount,Percent;
             public Border Track,Fill;
-            public Button Action;
-        }
-        private sealed class CompactReceipt
-        {
-            public long Stamp;
-            public bool Pending,Retryable;
-            public string Note;
         }
         private ContextStrip contextStrip;
-        private readonly Dictionary<string,CompactReceipt> compactReceipts=new Dictionary<string,CompactReceipt>();
         private FrameworkElement ChatContext(Dictionary<string,object> session)
         {
             var row=contextStrip=new ContextStrip{Key=Identity(session)};
@@ -3261,23 +3493,16 @@ namespace MultiToolRelayWidget
             row.Track.Visibility=Visibility.Hidden;
             var top=Prefix(Label(T("Контекст","Context"),12,Ink,true),Line(row.Track,row.Percent,18),9);
             var values=Stack(false,top,row.Amount);
+            values.Margin=new Thickness(2,0,2,0);
+            var line=new Grid{Height=46,IsHitTestVisible=false};
             values.VerticalAlignment=VerticalAlignment.Center;
-            row.Hint=Label("",12,Dim);row.Hint.TextAlignment=TextAlignment.Right;
-            row.Action=ActionButton(T("Сжать","Compact"),delegate{CompactChat(row);},Lavender);
-            row.Action.Visibility=Visibility.Collapsed;row.Action.Background=Layer;
-            row.Action.Width=82;row.Action.Height=28;row.Action.Padding=new Thickness(4,0,4,0);
-            var commands=Stack(true,row.Hint,row.Action);
-            commands.Margin=new Thickness(12,0,0,0);
-            var line=Line(values,commands,46);
-            line.Margin=new Thickness(2,0,2,0);
+            line.Children.Add(values);
             AutomationProperties.SetAutomationId(line,"relay-chat-context");
             AutomationProperties.SetAutomationId(row.Amount,"relay-context-amount");
             AutomationProperties.SetAutomationId(row.Percent,"relay-context-percent");
-            AutomationProperties.SetAutomationId(row.Action,"relay-context-compact");
-            AutomationProperties.SetAutomationId(row.Hint,"relay-context-hint");
             return line;
         }
-        private static int? ContextCount(Dictionary<string,object> data,string key,int min)
+        private static int? MeasuredCount(Dictionary<string,object> data,string key,int min)
         {
             object n;
             if(data==null || !data.TryGetValue(key,out n) || !(n is int || n is long))return null;
@@ -3291,21 +3516,16 @@ namespace MultiToolRelayWidget
                 Stamp(session)!=Stamp(focused) || GetStr(session,"model","")!=GetStr(focused,"model","") ||
                 GetStr(session,"path","")!=GetStr(focused,"path",""))return;
             var data=result==null || result.ContainsKey("error")?null:GetDict(result,"context");
-            bool oc=GetStr(session,"client","")=="OpenCode";
-            if(GetStr(data,"source","")!=(oc?"OpenCode":"T3/OpenCode"))data=null;
-            int? used=ContextCount(data,"used",0),limit=ContextCount(data,"limit",1);
+            string client=GetStr(session,"client","");
+            string source=client=="OpenCode"?"OpenCode":client=="T3"?"T3/OpenCode":null;
+            if(source==null || GetStr(data,"source","")!=source)data=null;
+            int? used=MeasuredCount(data,"used",0),limit=MeasuredCount(data,"limit",1);
             bool measured=used.HasValue && limit.HasValue;
-            string revision=GetStr(data,"compact_revision","");
-            bool supported=oc && used.HasValue && data.ContainsKey("can_compact") && true.Equals(data["can_compact"]) &&
-                System.Text.RegularExpressions.Regex.IsMatch(revision,@"\A[0-9a-f]{64}\z");
-            if(row.Stamp!=Stamp(session) || row.Revision!=revision || !supported)row.ConfirmUntil=0;
-            row.Stamp=Stamp(session);row.Revision=revision;row.Supported=supported;
-            row.T3Hint=GetStr(session,"client","")=="T3" && GetStr(data,"source","")=="T3/OpenCode";
             string units=T(" ток."," tokens");
             row.Amount.Text=measured?TokenCount(used.Value)+" / "+TokenCount(limit.Value)+units:
                 used.HasValue?T("Занято: ","Used: ")+TokenCount(used.Value)+units:
                 limit.HasValue?T("Лимит: ","Limit: ")+TokenCount(limit.Value)+units:T("Нет данных","Unavailable");
-            AutomationProperties.SetHelpText(row.Amount,T("Контекст последнего шага: ","Last step context: ")+row.Amount.Text);
+            AutomationProperties.SetHelpText(row.Amount,T("Контекст последнего замера: ","Last measured context: ")+row.Amount.Text);
             row.Track.Visibility=measured?Visibility.Visible:Visibility.Hidden;
             row.Percent.Text="";
             if(measured){
@@ -3315,77 +3535,6 @@ namespace MultiToolRelayWidget
                 row.Fill.Background=row.Percent.Foreground=pct>=90?Rose:pct>=75?Amber:Mint;
                 row.Fill.RenderTransform=new ScaleTransform(Math.Min(1,pct/100),1);
             }
-            CompactReceipt receipt;
-            // A preflight rejection may be retried after a fresh read. Keep a
-            // queued/ambiguous submission locked until another completed turn.
-            if(compactReceipts.TryGetValue(row.Key,out receipt) && !receipt.Pending && data!=null &&
-                (receipt.Retryable || row.Stamp>receipt.Stamp && GetStr(session,"state","")=="done"))
-                compactReceipts.Remove(row.Key);
-            RefreshContextAction();
-        }
-        private bool CompactReady(ContextStrip row)
-        {
-            if(row==null || row!=contextStrip || !AtDetail || !row.Supported || syncFailed || acting ||
-                readingGeneration==generation || deferredReadGeneration==generation || compactReceipts.ContainsKey(row.Key) ||
-                row.Key!=Identity(focused) || row.Stamp!=Stamp(focused) || GetStr(focused,"client","")!="OpenCode" ||
-                GetStr(focused,"state","")!="done" || GetDict(focused,"request")!=null || IsNativeRow(focused) ||
-                !System.Text.RegularExpressions.Regex.IsMatch(GetStr(focused,"id",""),@"\Ases_[A-Za-z0-9_-]{1,120}\z"))return false;
-            var matches=GetList(board,"sessions").FindAll(x=>Identity(x)==row.Key);
-            if(matches.Count!=1)return false;
-            var item=matches[0];
-            return GetStr(item,"state","")=="done" && Stamp(item)==row.Stamp && GetDict(item,"request")==null &&
-                !IsNativeRow(item) && !true.Equals(item.ContainsKey("read_only")?item["read_only"]:null) &&
-                GetStr(item,"model","")==GetStr(focused,"model","") && GetStr(item,"path","")==GetStr(focused,"path","");
-        }
-        private void RefreshContextAction()
-        {
-            var row=contextStrip;
-            if(row==null || !AtDetail || row.Key!=Identity(focused))return;
-            bool ready=CompactReady(row);
-            if(!row.Supported || row.Stamp!=Stamp(focused) || GetStr(focused,"state","")!="done" ||
-                watch.ElapsedMilliseconds>=row.ConfirmUntil)row.ConfirmUntil=0;
-            bool confirm=row.ConfirmUntil>0;
-            string label=confirm?T("Да, сжать","Confirm"):T("Сжать","Compact");
-            bool rechecking=row.Supported && readingGeneration==generation && !compactReceipts.ContainsKey(row.Key) &&
-                GetStr(focused,"state","")=="done";
-            row.Action.Visibility=Visible(ready || rechecking);row.Action.IsEnabled=ready;
-            row.Action.Content=label;row.Action.Foreground=confirm?Amber:Lavender;
-            AutomationProperties.SetName(row.Action,confirm?T("Подтвердить сжатие в OpenCode","Confirm compaction in OpenCode"):
-                T("Сжать контекст в OpenCode","Compact context in OpenCode"));
-            CompactReceipt receipt;
-            row.Hint.Text=row.T3Hint?T("/compact в T3","/compact in T3"):
-                compactReceipts.TryGetValue(row.Key,out receipt)?receipt.Note:
-                GetStr(focused,"state","")=="running"?T("В работе","Running"):"";
-            row.Hint.Visibility=Visible(row.Hint.Text!="");
-        }
-        private void CompactChat(ContextStrip row)
-        {
-            if(_demoMode || !CompactReady(row))return;
-            if(row.ConfirmUntil<=watch.ElapsedMilliseconds){
-                row.ConfirmUntil=watch.ElapsedMilliseconds+5000;
-                RefreshContextAction();return;
-            }
-            // A queue receipt is not completion. Keep a per-chat guard across
-            // navigation and uncertain timeouts; never submit again on a poll.
-            var receipt=new CompactReceipt{Stamp=row.Stamp,Pending=true,Note=T("Отправка…","Sending…")};
-            compactReceipts[row.Key]=receipt;
-            RefreshContextAction();
-            Adapter(new Dictionary<string,object>{{"op","compact"},{"client","OpenCode"},{"id",focused["id"]},{"revision",row.Revision}},
-                delegate(Dictionary<string,object> result){
-                    receipt.Pending=false;
-                    bool accepted=result!=null && !result.ContainsKey("error") &&
-                        result.ContainsKey("requested") && true.Equals(result["requested"]);
-                    string error=GetStr(result,"error","");
-                    receipt.Retryable=error=="busy" || error=="stale" || error=="unsupported";
-                    receipt.Note=accepted?T("Сжатие в очереди\nПродолжи в OpenCode","Compaction queued\nContinue in OpenCode"):
-                        error=="busy"?T("Чат занят","Chat is busy"):
-                        error=="stale"?T("Откройте заново","Reopen chat"):
-                        error=="unsupported"?T("Недоступно","Not supported"):
-                        error=="unavailable"?T("Нет связи","Unavailable"):
-                        T("Не подтверждено","Unconfirmed");
-                    nextSync=0;
-                    if(contextStrip!=null && contextStrip.Key==row.Key)RefreshContextAction();
-                });
         }
 
         private RichTextBox chat;
@@ -3500,11 +3649,14 @@ namespace MultiToolRelayWidget
             public DockPanel Model;
             public TextBlock Name,Stats,Branch;
             public string ModelId;
+            public Dictionary<string,object> NativeUsage;
         }
         private readonly List<AnswerHeader> answerHeaders=new List<AnswerHeader>();
-        private Block ChatModelHeader(Dictionary<string,object> session,string question,Block tail,string answer,bool latest)
+        private Block ChatModelHeader(Dictionary<string,object> session,string question,Block tail,string answer,bool latest,
+            Dictionary<string,object> nativeUsage)
         {
-            var h=new AnswerHeader{Question=question,QuestionTail=tail,Answer=NormalizeRelayPrompt(answer),Latest=latest,ModelId=""};
+            var h=new AnswerHeader{Question=question,QuestionTail=tail,Answer=NormalizeRelayPrompt(answer),Latest=latest,
+                ModelId="",NativeUsage=nativeUsage};
             h.Name=Label("",12,Soft,true);h.Name.TextTrimming=TextTrimming.CharacterEllipsis;
             h.Model=new DockPanel{Height=22};
             h.Model.Children.Add(h.Name);
@@ -3538,11 +3690,13 @@ namespace MultiToolRelayWidget
                 }
                 h.ModelId=id;
             }
-            var duration=GetInt(entry,"duration_sec",-1);
-            var usage=GetDict(entry,"usage");
-            var total=GetInt(usage,"total_tokens",0);
-            var input=GetInt(usage,"prompt_tokens",-1);
-            var output=GetInt(usage,"completion_tokens",-1);
+            var duration=MeasuredCount(entry,"duration_sec",0)??-1;
+            // Trust this response's native measurement, or the existing exact
+            // Relay match if the source did not report one. Never add them.
+            var usage=h.NativeUsage??ResponseUsage(entry);
+            var total=MeasuredCount(usage,"total_tokens",1)??0;
+            var input=MeasuredCount(usage,"prompt_tokens",0)??-1;
+            var output=MeasuredCount(usage,"completion_tokens",0)??-1;
             string spent=duration<0?"":duration==0?T("<1 с","<1 s"):duration<60?duration+T(" с"," s"):
                 (duration/60)+T(" мин "," min ")+(duration%60)+T(" с"," s");
             string tokens=total>0?TokenCount(total)+T(" ток."," tokens"):"";
@@ -3554,15 +3708,23 @@ namespace MultiToolRelayWidget
                 (tokens==""?"":(spent==""?"":"\n")+T("Токенов всего: ","Total tokens: ")+TokenCount(total)+
                  (input>=0 && output>=0?"\n"+T("Вход: ","Input: ")+TokenCount(input)+"  ·  "+T("Выход: ","Output: ")+TokenCount(output):"")));
         }
+        private static Dictionary<string,object> ResponseUsage(Dictionary<string,object> response)
+        {
+            var usage=GetDict(response,"usage");
+            int? total=MeasuredCount(usage,"total_tokens",1),
+                input=MeasuredCount(usage,"prompt_tokens",0),output=MeasuredCount(usage,"completion_tokens",0);
+            return total.HasValue && input.HasValue && output.HasValue &&
+                (long)input.Value+output.Value==total.Value?usage:null;
+        }
         private string TokenCount(int value)
         {
             return value.ToString("N0",System.Globalization.CultureInfo.GetCultureInfo(T("ru-RU","en-US")));
         }
-        private void UpdateAnswerHeaders(Dictionary<Block,Dictionary<string,object>> paired)
+        private void UpdateAnswerHeaders(Dictionary<AnswerHeader,Dictionary<string,object>> paired)
         {
             foreach(var h in answerHeaders){
                 Dictionary<string,object> found=null;
-                if(h.QuestionTail!=null)paired.TryGetValue(h.QuestionTail,out found);
+                paired.TryGetValue(h,out found);
                 SetAnswerHeader(h,found);
                 // Hide only an exact, already displayed copy on a uniquely paired, completed turn.
                 // Keep both when pairing is ambiguous, content differs, or the user opened the original.
@@ -3674,19 +3836,26 @@ namespace MultiToolRelayWidget
                         FontSize=12,FontWeight=FontWeights.SemiBold,Foreground=Sky,
                         TextAlignment=TextAlignment.Right,Margin=new Thickness(0,10,0,6)});
                 }else if(role=="assistant"){
-                    // Some harnesses emit answer chunks and a final reasoning-only
-                    // packet. Do not let it become another reply below the answer.
+                    // Retain chunk/reasoning folding where there is no telemetry.
+                    // A measured message is its own answer: never attach its
+                    // tokens to another text packet or roll two usages together.
                     var parts=new List<string>();var notes=new List<string>();
+                    var nativeUsage=ResponseUsage(msg);
                     while(true){
                         string piece=GetStr(msgs[i],"text","").Trim();
                         string note=NormalizeRelayPrompt(GetStr(msgs[i],"reasoning",""));
                         if(piece!="")parts.Add(piece);
                         if(note!="" && !notes.Contains(note))notes.Add(note);
                         if(i+1>=msgs.Count || GetStr(msgs[i+1],"role","")!="assistant")break;
+                        var following=msgs[i+1];
+                        var followingUsage=ResponseUsage(following);
+                        if(followingUsage!=null && (nativeUsage!=null || parts.Count>0) ||
+                           nativeUsage!=null && GetStr(following,"text","").Trim()!="")break;
+                        if(followingUsage!=null)nativeUsage=followingUsage;
                         i++;
                     }
                     hasAssistant=true;text=String.Join("\n\n",parts);
-                    var heading=ChatModelHeader(s,question,questionTail,text,i==lastReply);
+                    var heading=ChatModelHeader(s,question,questionTail,text,i==lastReply,nativeUsage);
                     if(notes.Count>0){
                         hasReasoning=true;
                         chat.Document.Blocks.Add(ChatReasoning(String.Join("\n\n",notes),answerHeaders[answerHeaders.Count-1]));
@@ -3836,14 +4005,12 @@ namespace MultiToolRelayWidget
             var entries=new List<Dictionary<string,object>>();
             var positions=new Dictionary<string,int>(StringComparer.Ordinal);
             var anchors=new Dictionary<string,Block>(StringComparer.Ordinal);
-            var paired=new Dictionary<Block,Dictionary<string,object>>();
+            var paired=new Dictionary<AnswerHeader,Dictionary<string,object>>();
             // Ownership always comes from the adapter, never from text. Inside that
             // chat, a complete answer may identify a turn if the harness decorated
             // the prompt. It must be unique on both sides and agree with known IDs.
             var byOutput=new Dictionary<string,AnswerHeader>(StringComparer.Ordinal);
-            var byTail=new Dictionary<Block,AnswerHeader>();
             foreach(var h in answerHeaders){
-                if(h.QuestionTail!=null)byTail[h.QuestionTail]=h;
                 if(h.Answer!="" && h.Answer.Length<8192)
                     byOutput[h.Answer]=byOutput.ContainsKey(h.Answer)?null:h;
             }
@@ -3865,8 +4032,14 @@ namespace MultiToolRelayWidget
                     if(known && !ReferenceEquals(anchor,exact.QuestionTail) && request!=exact.Question)return;
                     if(anchor==null && !repeated.Contains(output) && exact.Question!="")anchor=exact.QuestionTail;
                 }
-                if(anchor!=null && output!="" && byTail.TryGetValue(anchor,out exact) && exact.Answer==output)
-                    paired[anchor]=paired.ContainsKey(anchor)?null:e;
+                if(anchor!=null && output!=""){
+                    // One question may have multiple measured assistant replies.
+                    // Use the one matching full answer; never share stats by prompt.
+                    var matches=answerHeaders.FindAll(h=>ReferenceEquals(h.QuestionTail,anchor) && h.Answer==output);
+                    if(matches.Count==1){
+                        var answer=matches[0];paired[answer]=paired.ContainsKey(answer)?null:e;
+                    }
+                }
                 // Unresolved completed records are still in the Relay log, not
                 // appended to a different answer. Only live work gets a separate tail.
                 if(anchor==null && GetStr(e,"phase","")!="running")return;
@@ -4310,7 +4483,7 @@ namespace MultiToolRelayWidget
                     if(homeBusy!=busy || homeOffline!=connectionLost)DrawCards();
                     Footer(state,tint,name,timer,queued);UpdateTimers();
                 }
-                else if(AtDetail){UpdateRelayThoughts();RefreshContextAction();}
+                else if(AtDetail)UpdateRelayThoughts();
             } else if(streamView) {
                 var stats=GetDict(snap,"stats");
                 if(!offline && busy && !stalled && !retry && GetStr(GetDict(snap,"live"),"text","")=="" && GetStr(GetDict(snap,"live"),"reasoning","")!="") state=T("Размышляет","Thinking");
@@ -4698,7 +4871,10 @@ namespace MultiToolRelayWidget
             tick.Tick+=delegate{
                 if(_stopSignal!=null && _stopSignal.WaitOne(0)){CloseWidget();return;}
                 if(updateTip!=null && (moving || !_win.IsVisible || watch.ElapsedMilliseconds>=hideUpdateTip))CloseUpdateTip();
-                CheckUpdates();
+                if(releaseNotice!=null && (moving || !_win.IsVisible))CloseReleaseNotice();
+                RetryExactRelease();CheckUpdates();
+                if(releaseNotice==null && updateTip==null && !checkingUpdate && !installingExact &&
+                   LaterTag(availableTag,installedTag) && updateResult!=1)NotifyRelease(availableTag,false);
                 if(!_win.IsVisible)return;
                 if(AtHarnesses || IsHome)PollHarnesses();
                 if(IsHome)UpdateTimers();else if(AtDetail)UpdateReasoningClocks();

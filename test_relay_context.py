@@ -42,7 +42,7 @@ class TestRelayContext(unittest.TestCase):
             self.assertIsNone(relay.open_context_limit(selected, MODEL))
 
     def test_context_attached_to_read_not_board(self):
-        response = relay.context_record("OpenCode", 19, 128000, True)
+        response = relay.context_record("OpenCode", 19, 128000)
         with patch.object(relay, "api", return_value=[MESSAGE]), patch.object(relay,"open_context",return_value=response):
             self.assertEqual(relay.handle({"op":"read","client":"OpenCode","id":SID})["context"], response)
 
@@ -64,64 +64,63 @@ class TestRelayContext(unittest.TestCase):
             con.commit()
             with patch.object(relay,"database",side_effect=lambda:sqlite3.connect(dbpath)):
                 actual=relay.t3_context("t")
-                self.assertEqual(actual,relay.context_record("T3/OpenCode",14000,128000,False))
+                self.assertEqual(actual,relay.context_record("T3/OpenCode",14000,128000))
                 con.execute(f"insert into {p}provider_turns values ('t','p','failed',126,'{{}}',3)")
                 con.commit()
                 self.assertEqual(relay.t3_context("t"),relay.context_record("T3/OpenCode"))
                 self.assertIsNone(relay.t3_context("missing"))
             con.close()
 
-    def run_compact(self, *, busy=False, changed=False, receipt=True, response=SESSION, msgs=None, expected=None, owner=True, revision=None):
-        calls=[]
-        def api(path, body=None, *, trusted_cli=None):
-            self.assertEqual(trusted_cli, Path("opencode.exe"))
-            calls.append((path,body))
-            if body:
-                self.assertEqual(body["delivery"],"queue")
-                return {"id":body["id"],"type":"compaction","sessionID":SID if receipt else "ses_other"}
-            if path.endswith("limit=40"):
-                return [MESSAGE] if msgs is None else msgs
-            if path=="session/active":
-                return {SID:{}} if busy else {}
-            returned=copy.deepcopy(response)
-            if changed and len(calls)>1:
-                returned["time"]["busy"]+=1
-            return returned
-        request = {"op":"compact","client":"OpenCode","id":SID,
-                   "revision":revision if revision is not None else relay.open_context_revision(response)}
-        with patch.object(relay,"api",side_effect=api), patch.object(relay,"compact_cli",return_value=Path("opencode.exe")), patch.object(relay,"open_context_owned",return_value=owner):
-            if expected:
-                with self.assertRaises(expected):
-                    relay.handle(request)
-                result=None
-            else:
-                result=relay.handle(request)
-        return result,[x for x in calls if x[1] is not None]
-
-    def test_compact_idle_exact_receipt(self):
-        result,writes=self.run_compact()
-        self.assertEqual(result,{"requested":True})
-        self.assertEqual(writes[0][0],"session/"+SID+"/compact")
-        self.assertEqual(len(writes),1)
-        self.assertEqual(self.run_compact(receipt=False)[0], {"error":"unconfirmed"})
-
-    def test_compact_blocks_busy_stale_failed_unknown_and_other_provider(self):
-        self.assertEqual(self.run_compact(busy=True),({"error":"busy"},[]))
-        self.assertFalse(relay.open_context_idle({"id": SID, "outcome": "succeeded", "time": {"idle": 110}}, {}))
-        self.assertEqual(self.run_compact(changed=True,expected=relay.StaleRequest),(None,[]))
-        self.assertEqual(self.run_compact(response={**SESSION,"id":"ses_stale"},expected=relay.StaleRequest),(None,[]))
-        self.assertEqual(self.run_compact(response={**SESSION,"outcome":"failed"}),({"error":"unsupported"},[]))
-        self.assertEqual(self.run_compact(msgs=[]),({"error":"unsupported"},[]))
-        self.assertEqual(self.run_compact(response={**SESSION,"model":{**MODEL,"providerID":"other"}}),({"error":"unsupported"},[]))
-        self.assertEqual(self.run_compact(owner=False),({"error":"unsupported"},[]))
-        self.assertEqual(self.run_compact(revision="0"*64,expected=relay.StaleRequest),(None,[]))
-        self.assertEqual(self.run_compact(response={**SESSION,"model":{"providerID":"multitool-local"}}),({"error":"unsupported"},[]))
-        with patch.object(relay,"compact_cli",return_value=None),patch.object(relay,"api") as api:
-            self.assertEqual(relay.handle({"op":"compact","client":"OpenCode","id":SID,"revision":relay.open_context_revision(SESSION)}),{"error":"unsupported"})
-            with self.assertRaises(relay.StaleRequest):
-                relay.handle({"op":"compact","client":"OpenCode","id":SID})
-            self.assertEqual(relay.handle({"op":"compact","client":"T3","id":"t3"}),{"error":"unsupported"})
+    def test_old_compaction_rpc_cannot_call_any_api(self):
+        with patch.object(relay,"api") as api:
+            for client in ("OpenCode","T3"):
+                with self.assertRaises(ValueError):
+                    relay.handle({"op":"compact","client":client,"id":SID,"revision":"a"*64})
             api.assert_not_called()
+
+    def test_open_response_usage_uses_own_input_output_reasoning(self):
+        initial=copy.deepcopy(MESSAGE)
+        initial["tokens"]["reasoning"]=7
+        initial["content"]=[{"type":"text","text":"answer"}]
+        other=copy.deepcopy(initial)
+        other["tokens"]["input"]=100
+        totals=[{"prompt_tokens":107,"completion_tokens":9,"total_tokens":116},
+                {"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}]
+        with patch.object(relay,"api",return_value=[initial,other]), patch.object(relay,"open_context",return_value=None):
+            result=relay.handle({"op":"read","client":"OpenCode","id":SID})
+            self.assertEqual([x["usage"] for x in result["messages"]],totals)
+        self.assertIsNone(relay.open_response_usage(MESSAGE,SID))  # reasoning unavailable
+        initial["content"] += [{"type":"step-finish","tokens":initial["tokens"]}]*2
+        self.assertIsNone(relay.open_response_usage(initial,SID))
+
+    def test_t3_response_usage_exact_attribution_and_no_cache_double_count(self):
+        import json
+        db=sqlite3.connect(":memory:")
+        p=relay.PREFIX
+        db.executescript(f"""
+            create table {p}turn_items(thread_id,provider_thread_id,provider_turn_id,type,status,payload_json);
+            create table {p}provider_turns(thread_id,provider_thread_id,provider_turn_id,status,completed_at,payload_json);
+            create table {p}provider_threads(thread_id,provider_thread_id,driver);
+            insert into {p}provider_threads values ('t','p','opencode'),('not-t','p','opencode');
+        """)
+        native={"tokenUsage":{"inputTokens":120,"outputTokens":5,"reasoningOutputTokens":7},
+                "turnTokenUsage":{"inputTokens":120,"cachedInputTokens":100,"outputTokens":12,
+                 "models":["relay/model"],"usageScope":"main_agent","hasSubagents":False,"usageStatus":"complete"}}
+        def insert(mid, turn, content, thread="t", status="completed"):
+            db.execute(f"insert into {p}turn_items values (?,?,?,'assistant_message','completed',?)",
+                       (thread,"p",turn,json.dumps({"messageId":mid})))
+            db.execute(f"insert into {p}provider_turns values (?,?,?,?,1,?)",
+                       (thread,"p",turn,status,json.dumps(content)))
+        insert("m","turn",native)
+        insert("partial","partial-turn",{**native,"turnTokenUsage":{**native["turnTokenUsage"],"inputTokens":240}})
+        insert("wrong","turn",native,thread="not-t")
+        insert("failed","failed-turn",native,status="failed")
+        insert("ambiguous","multi-message",native)
+        db.execute(f"insert into {p}turn_items values ('t','p','multi-message','assistant_message','completed',?)",
+                   (json.dumps({"messageId":"ambiguous-second"}),))
+        found=relay.t3_response_usages(db,"t",["m","partial","wrong","failed","unknown","ambiguous"])
+        self.assertEqual(found,{"m":{"prompt_tokens":120,"completion_tokens":12,"total_tokens":132}})
+        db.close()
 
 if __name__ == "__main__":
     unittest.main()
