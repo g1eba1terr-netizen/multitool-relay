@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.16
+
+- On a fresh, explicit install request, offer to close the verified idle MultiTool window that owns the Relay listener. Cancel and automatic retries never close an application or show the dialog.
+- Recheck work and ownership before requesting a graceful close, reserve the bridge port before writing, and reopen only the application the wizard closed.
+- Upgrade from an earlier waiting version once using the signed Setup over the existing installation. Keep user profiles and history.
+
+
 ## 0.1.0-beta.15
 
 - Bring the selected icon navigation and quota rings into the regular Compic widget, with native accessible labels and no synthetic quota values.
