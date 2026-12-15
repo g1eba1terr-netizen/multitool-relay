@@ -273,10 +273,14 @@ internal sealed partial class Setup {
     static void CheckApplyEligibility(bool explicitClick,int port,bool checkPort){
         if(explicitClick){
             if(!UpdateEnabled())throw new ClickEligibilityChanged(2);
-            if((checkPort && BridgePort()!=port) || !ClientsClosed())throw new ClickEligibilityChanged(3);
-        }else Require(OptedIn() && (!checkPort || BridgePort()==port) && ClientsClosed());
+            if(checkPort && BridgePort()!=port)throw new ClickEligibilityChanged(3);
+        }else Require(OptedIn() && (!checkPort || BridgePort()==port));
     }
     static void ApplyBundle(Bundle installed,Bundle next,byte[] installer,string version,int reservedPort,bool explicitClick){
+        // Only immutable-identical bundles enter this transaction. Desktop,
+        // harness and helper processes do not load these widget/guide files.
+        // Running Relay work is still excluded by the caller's exclusive lease.
+        Require(installed.SameDependencies(next));
         var staging=TransactionFolder();
         Require(!Directory.Exists(staging) && !File.Exists(staging));
         var replacements=new Dictionary<string,byte[]>();
@@ -528,7 +532,6 @@ internal sealed partial class Setup {
             bool explicitClick=explicitTag!=null;
             if(!InstalledUpdater())return 5;
             if(!(explicitClick?UpdateEnabled():OptedIn()))return 2;
-            if(!ClientsClosed())return 3;
             string current=TagOf(App);Require(ReleaseVersion(current)!=null);
             if(explicitClick && !Later(explicitTag,current))return explicitTag==current?0:1;
             // No lock around network IO. A user starting work during download
@@ -545,7 +548,7 @@ internal sealed partial class Setup {
             bool mine;
             int port;
             using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
-                if(!mine || !ClientsClosed())return 3;
+                if(!mine)return 3;
                 if(!(explicitClick?UpdateEnabled():OptedIn()))return 2;
                 var installed=new Bundle(App);
                 port=BridgePort();
@@ -555,7 +558,7 @@ internal sealed partial class Setup {
                     // A stale updater that raced with a repair/update may not overwrite it.
                     if(!InstalledUpdater() || FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=current.Substring(1))return 5;
                     if(Directory.Exists(TransactionFolder())){Recover(installed);return 3;}
-                    if(binary==null || !ClientsClosed())return 3;
+                    if(binary==null)return 3;
                     // Reflection only, and only after authenticating the complete byte array.
                     var metadata=Assembly.ReflectionOnlyLoad(binary);
                     Require(metadata.ReflectionOnly && TagOf(metadata)==candidate);
@@ -566,6 +569,9 @@ internal sealed partial class Setup {
                         return 4;
                     }
                     if(!explicitClick)return 5;
+                    // Different dependency digests or local edits require the
+                    // original interactive flow, with its client safety gates.
+                    if(!ClientsClosed())return 3;
                 }
             }
             // Only the explicit command reaches this branch. The verified standard

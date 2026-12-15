@@ -269,9 +269,6 @@ def run(folder, sign):
     (root / "enabled").unlink()
     invoke(2)
     (root / "enabled").write_bytes(b"")
-    (root / "client-running").touch()
-    invoke(3)
-    (root / "client-running").unlink()
     with socket.socket() as bound:
         bound.bind(("127.0.0.1", port))
         bound.listen()
@@ -280,7 +277,7 @@ def run(folder, sign):
     for tag in [OLD, "v0.1.0-beta.8", "v0.0.9", "v0.1.0-beta.011", "v0.1.0-beta.10/../other"]:
         publish(tag)
         invoke(0)
-    print("PASS opt-in, disabled installation, clients, bridge port lease, version/downgrade gates")
+    print("PASS opt-in, disabled installation, bridge port lease, version/downgrade gates")
     publish(OLD)
     (remote / "relay-update.json.sig").unlink()
     check(0)
@@ -342,7 +339,12 @@ def run(folder, sign):
     invoke(3)
     assert not (wizard / 'AutoUpdate.pending').exists()
     print("PASS changed dependencies, withdrawn consent, local edits, disk failure and crash recovery")
+    # A helper/client present does not use these particular UI files. It must
+    # not block a signed compatible update while the actual Relay port is free.
+    (root/"client-running").touch()
     invoke(4, False)
+    assert (root/"client-running").is_file()
+    (root/"client-running").unlink()
     assert installed.read_bytes() == new_binary and preferences.read_bytes()==consent
     assert all((root / n).read_bytes()==new[n] for n in MODS)
     assert all((wizard / n).read_bytes()==new[n] for n in EXTRAS)
@@ -387,9 +389,6 @@ def run(folder, sign):
     (root / "enabled").unlink()
     invoke(2,False,tag=NEW)
     (root / "enabled").touch()
-    (root / "client-running").touch()
-    invoke(3,False,tag=NEW)
-    (root / "client-running").unlink()
     with socket.socket() as bound:
         bound.bind(("127.0.0.1",port))
         bound.listen()
@@ -406,14 +405,6 @@ def run(folder, sign):
     (remote/'releases.json').write_text(json.dumps([
         dict(tag_name="v0.1.0-beta.99",prerelease=True,draft=False),
         dict(tag_name=NEW,prerelease=True,draft=False)]),encoding='utf-8')
-    (root/"late-client").touch()
-    invoke(3,False,tag=NEW)
-    (root/"late-client").unlink()
-    (root/"client-running").unlink()
-    assert installed.read_bytes()==old_binary
-    assert all((root/n).read_bytes()==old[n] for n in MODS)
-    assert (root/"rollback-local.json").read_bytes()==original_journal
-    assert not (wizard/"AutoUpdate.pending").exists()
     (root / "power-cut").touch()
     invoke(89,False,tag=NEW)
     (root / "power-cut").unlink()
@@ -442,6 +433,11 @@ def run(folder, sign):
     invoke(5,False)
     assert not (root/"handoff-started").exists()
     preferences.write_bytes(off)
+    (root/"client-running").touch()
+    invoke(3,False,tag=NEW)
+    assert not (root/"handoff-started").exists()
+    assert installed.read_bytes()==old_binary
+    (root/"client-running").unlink()
     with subprocess.Popen([str(installed),"--install-update",NEW],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW) as call:
         import time
@@ -471,7 +467,18 @@ def run(folder, sign):
     print("PASS signed incompatible package opens only on explicit click; locks and cleans staged file")
     publish()
     (root/"keep-committed").touch()
-    invoke(4,False,tag=NEW)
+    (root/"late-client").touch()
+    with socket.socket() as detached:
+        # Exercise a localhost service separate from the protected Relay port.
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1",port))
+            detached.bind(("127.0.0.1",0))
+        detached.listen()
+        invoke(4,False,tag=NEW)
+        assert detached.getsockname()[1]!=port
+    assert (root/"client-running").is_file()
+    (root/"client-running").unlink()
+    (root/"late-client").unlink()
     (root/"keep-committed").unlink()
     assert installed.read_bytes()==new_binary and preferences.read_bytes()==off
     after=json.loads((root/"rollback-local.json").read_bytes())
@@ -495,7 +502,7 @@ def run(folder, sign):
     finish(0)
     invoke(0,False,tag=NEW)
     print("PASS committed cleanup with opt-in off, no network, no deletion on incomplete or unknown files")
-    print("PASS exact explicit update with auto opt-in off and ordinary widget rollback snapshot")
+    print("PASS signed widget-only update with background client, both early and late, while Relay lease remains enforced")
 
 
 if __name__=="__main__":
