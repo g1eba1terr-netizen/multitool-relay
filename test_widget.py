@@ -421,6 +421,9 @@ PROBE = r"""
                                 var eyeDemo=(Canvas)Beacon(true,false);
                                 var eyeFace=(Canvas)eyeDemo.Children[1];
                                 var eyeDefault=(Canvas)eyeFace.Children[2];
+                                var originalLeft=eyeDefault.Children[0];
+                                var originalRight=eyeDefault.Children[1];
+                                var originalLeftEffect=originalLeft.Effect;
                                 var eyeFrame=eyeFace.Children[0];
                                 var eyeGlass=eyeFace.Children[1];
                                 bool wasExpanded=_isExpanded;_isExpanded=false;
@@ -452,9 +455,13 @@ PROBE = r"""
                                 var askEye=new Dictionary<string,object>{{"id","eye-qa"},{"client","T3"},{"state","ask"}};
                                 ObserveCompactEyeCue(new List<Dictionary<string,object>>{askEye});
                                 compactEyeSignal=3;AnimateCompactEyes(eyeDemo,false,compactCueAt+310);
-                                if(compactCue!=EyeCue.Ask || compactEyes.Opacity<.9)throw new Exception("waiting eyes didn't render");
+                                if(compactCue!=EyeCue.Ask || compactEyes.Opacity<.9 || eyeDefault.Opacity!=1 ||
+                                   eyeDefault.Children[0]!=originalLeft || originalLeft.Effect!=originalLeftEffect ||
+                                   originalLeft.Opacity!=1 || originalRight.Opacity>.1)
+                                   throw new Exception("waiting changed the original left eye or didn't animate the right");
+
                                 _isExpanded=true;ResetCompactEyeFrame();
-                                if(eyeDefault.Opacity!=1 || compactEyes.Opacity!=0 || compactCue!=EyeCue.None)
+                                if(eyeDefault.Opacity!=1 || originalRight.Opacity!=1 || compactEyes.Opacity!=0 || compactCue!=EyeCue.None)
                                     throw new Exception("reaction would leak into the expanded avatar");
                                 board=beforeEyes;compactEyeSignal=previousSignal;_isExpanded=wasExpanded;
                                 if((Beacon(false,false) as Canvas).Tag!=null ||

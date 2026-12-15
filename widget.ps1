@@ -791,12 +791,14 @@ namespace MultiToolRelayWidget
             private static readonly Geometry screen=new RectangleGeometry(new Rect(3,3,20,14),4,4);
             private static readonly Geometry wink=Geometry.Parse("M6.7,10.6 Q9,8.0 11.3,10.6");
             private readonly Canvas ordinary;
+            private readonly UIElement originalRight;
             private double closedLeft,closedRight;
             private EyeCue cue;
             private double age,alpha;
             private Brush tint;
             public CompactEyes(Canvas eyes){
-                ordinary=eyes;Width=26;Height=20;IsHitTestVisible=false;Clip=screen;
+                ordinary=eyes;originalRight=eyes.Children[1];
+                Width=26;Height=20;IsHitTestVisible=false;Clip=screen;
             }
             private static double Smooth(double x){x=Math.Max(0,Math.Min(1,x));return x*x*(3-2*x);}
             public void SetFrame(EyeCue next,double elapsed,double left,double right,Brush hue){
@@ -806,9 +808,13 @@ namespace MultiToolRelayWidget
                 if(cue==next && Math.Abs(alpha-blend)<.003 && Math.Abs(closedLeft-left)<.003 &&
                    Math.Abs(closedRight-right)<.003 && (next==EyeCue.None || Math.Abs(age-elapsed)<1) && tint==hue)return;
                 cue=next;age=elapsed;alpha=blend;closedLeft=left;closedRight=right;tint=hue;
-                ordinary.Opacity=1-alpha;Opacity=alpha;InvalidateVisual();
+                // A wink replaces only the original right eye. The left eye
+                // remains the original rectangle, with its own glow and gaze.
+                ordinary.Opacity=cue==EyeCue.Ask?1:1-alpha;
+                originalRight.Opacity=cue==EyeCue.Ask?1-alpha:1;
+                Opacity=alpha;InvalidateVisual();
             }
-            public void ClearFrame(){ordinary.Opacity=1;Opacity=0;alpha=0;cue=EyeCue.None;}
+            public void ClearFrame(){ordinary.Opacity=1;originalRight.Opacity=1;Opacity=0;alpha=0;cue=EyeCue.None;}
             private static void Eye(DrawingContext dc,Brush hue,double x,double y,double closure){
                 double height=6-4.7*closure,width=3+1.25*closure;
                 dc.DrawRoundedRectangle(hue,null,new Rect(x-width/2,y-height/2,width,height),height/2,height/2);
@@ -827,7 +833,6 @@ namespace MultiToolRelayWidget
                     dc.DrawGeometry(null,pen,wink);dc.Pop();dc.Pop();
                 }else if(cue==EyeCue.Ask){
                     double squint=Smooth(age/195);
-                    Eye(dc,tint,9,10,0);
                     var lid=new StreamGeometry();
                     using(var shape=lid.Open()){
                         double end=17+1.38*squint;
