@@ -444,7 +444,7 @@ PROBE = r"""
                                 ObserveCompactEyeCue(new List<Dictionary<string,object>>{doneEye});
                                 if(compactCue!=EyeCue.Done)throw new Exception("a new successful result didn't animate the eyes");
                                 AnimateCompactEyes(eyeDemo,false,compactCueAt+320);
-                                if(compactEyes.Opacity<.9)throw new Exception("stars didn't render on the compact screen");
+                                if(compactEyes.Opacity<.9)throw new Exception("smiling eyes didn't render on the compact screen");
                                 var cueThen=compactCueAt;
                                 board=new Dictionary<string,object>{{"sessions",new[]{doneEye}}};
                                 ObserveCompactEyeCue(new List<Dictionary<string,object>>{doneEye});

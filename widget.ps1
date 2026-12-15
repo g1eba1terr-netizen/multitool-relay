@@ -789,7 +789,6 @@ namespace MultiToolRelayWidget
         private sealed class CompactEyes : FrameworkElement
         {
             private static readonly Geometry screen=new RectangleGeometry(new Rect(3,3,20,14),4,4);
-            private static readonly Geometry question=Geometry.Parse("M18,7 C18.1,6 19.7,5.7 20.4,6.5 C21.2,7.6 19.3,8.1 19.3,9");
             private static readonly Geometry wink=Geometry.Parse("M6.7,10.6 Q9,8.0 11.3,10.6");
             private readonly Canvas ordinary;
             private double closedLeft,closedRight;
@@ -814,40 +813,22 @@ namespace MultiToolRelayWidget
                 double height=6-4.7*closure,width=3+1.25*closure;
                 dc.DrawRoundedRectangle(hue,null,new Rect(x-width/2,y-height/2,width,height),height/2,height/2);
             }
-            private static void Star(DrawingContext dc,Brush hue,double x,double y,double size){
-                var g=new StreamGeometry();
-                using(var ctx=g.Open()){
-                    ctx.BeginFigure(new Point(x,y-size),true,true);
-                    ctx.PolyLineTo(new[]{new Point(x+size*.29,y-size*.28),new Point(x+size*.76,y),
-                        new Point(x+size*.29,y+size*.27),new Point(x,y+size),new Point(x-size*.29,y+size*.27),
-                        new Point(x-size*.76,y),new Point(x-size*.29,y-size*.28)},true,false);
-                }
-                dc.DrawGeometry(hue,null,g);
-            }
             private static Pen EyePen(Brush hue,double width){
                 return new Pen(hue,width){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
             }
             protected override void OnRender(DrawingContext dc){
                 if(tint==null || alpha<=0)return;
                 if(cue==EyeCue.Done){
-                    double smile=Smooth((age-525)/190);
-                    if(smile<1){
-                        dc.PushOpacity(1-smile);
-                        double size=2.6+1.1*Math.Sin(Math.Min(Math.PI,age/195));
-                        Star(dc,tint,9,9.9,size);Star(dc,tint,17,9.9,size);
-                        dc.Pop();
-                    }
-                    if(smile>0){
-                        dc.PushOpacity(smile);
-                        dc.DrawGeometry(null,EyePen(tint,1.5),wink);
-                        dc.PushTransform(new TranslateTransform(8,0));
-                        dc.DrawGeometry(null,EyePen(tint,1.5),wink);dc.Pop();dc.Pop();
-                    }
+                    double settle=Smooth(age/210);
+                    dc.PushTransform(new TranslateTransform(0,-.55*settle));
+                    var pen=EyePen(tint,1.5);
+                    dc.DrawGeometry(null,pen,wink);
+                    dc.PushTransform(new TranslateTransform(8,0));
+                    dc.DrawGeometry(null,pen,wink);dc.Pop();dc.Pop();
                 }else if(cue==EyeCue.Ask){
-                    Eye(dc,tint,8.5,10.8,.55);
-                    Eye(dc,tint,14,9.4-.9*Smooth(age/230),.10);
-                    dc.DrawGeometry(null,EyePen(tint,1.05),question);
-                    dc.DrawEllipse(tint,null,new Point(19.3,11),.57,.57);
+                    double lean=Smooth(age/220);
+                    Eye(dc,tint,9,10+.42*lean,.08+.69*lean);
+                    Eye(dc,tint,17,10-.74*lean,.04+.07*lean);
                 }else{
                     Eye(dc,tint,9,10,closedLeft);Eye(dc,tint,17,10,closedRight);
                 }
