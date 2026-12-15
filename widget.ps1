@@ -2386,7 +2386,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.13";
+        private const string WidgetVersion="0.1.0-beta.14";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
@@ -2885,8 +2885,8 @@ namespace MultiToolRelayWidget
                 newer && updateResult!=1?T("Доступна версия","Update available"):
                 T("Установлено","Installed");
             updateInfo.Visibility=Visible(link || install);
-            var retryHint=updateResult==3?T("Закройте MultiTool, OpenCode и T3. Повтор каждые 5 минут.",
-                "Close MultiTool, OpenCode and T3. Retrying every 5 minutes."):exact;
+            var retryHint=updateResult==3?T("Relay повторит проверку через 5 минут. Активные задачи не прерываются.",
+                "Relay will check again in 5 minutes. Active jobs are not interrupted."):exact;
             AutomationProperties.SetHelpText(updateInfo,retryHint);
             AutomationProperties.SetHelpText(updateStatus,retryHint);
             if(!link && !checkingUpdate && updateResult<0 && !notifyUpdates && !(autoUpdate && supportsUpdates))
