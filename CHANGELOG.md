@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.17
+
+- Hide quota rings for providers without a supported CLI. In the quota panel, offer an optional official CLI guide only when the matching desktop app is installed. Keep transient read errors separate from missing CLI and zero remaining quota.
+- Prevent restarted apps from keeping the update output open. Compic can finish the signed update and reopen even while the restored MultiTool is running.
+
+
 ## 0.1.0-beta.16
 
 - On a fresh, explicit install request, offer to close the verified idle MultiTool window that owns the Relay listener. Cancel and automatic retries never close an application or show the dialog.
