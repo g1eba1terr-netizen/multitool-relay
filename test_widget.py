@@ -422,7 +422,7 @@ PROBE = r"""
                                 var eyeFace=(Canvas)eyeDemo.Children[1];
                                 var eyeDefault=(Canvas)eyeFace.Children[2];
                                 var originalLeft=eyeDefault.Children[0];
-                                var originalRight=eyeDefault.Children[1];
+                                var originalRight=(System.Windows.Shapes.Shape)eyeDefault.Children[1];
                                 var originalLeftEffect=originalLeft.Effect;
                                 var eyeFrame=eyeFace.Children[0];
                                 var eyeGlass=eyeFace.Children[1];
@@ -457,7 +457,10 @@ PROBE = r"""
                                 compactEyeSignal=3;AnimateCompactEyes(eyeDemo,false,compactCueAt+310);
                                 if(compactCue!=EyeCue.Ask || compactEyes.Opacity<.9 || eyeDefault.Opacity!=1 ||
                                    eyeDefault.Children[0]!=originalLeft || originalLeft.Effect!=originalLeftEffect ||
-                                   originalLeft.Opacity!=1 || originalRight.Opacity>.1)
+                                   originalLeft.Opacity!=1 || originalRight.Opacity>.1 ||
+                                   !(compactEyes.Effect is System.Windows.Media.Effects.DropShadowEffect) ||
+                                   ((System.Windows.Media.Effects.DropShadowEffect)compactEyes.Effect).Color!=
+                                   ((System.Windows.Media.Effects.DropShadowEffect)originalRight.Effect).Color)
                                    throw new Exception("waiting changed the original left eye or didn't animate the right");
 
                                 _isExpanded=true;ResetCompactEyeFrame();

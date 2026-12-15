@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import tempfile
@@ -324,8 +325,10 @@ PROBE = r"""
 
 def widget_fixture(source, sandbox_root, witness, expected, *, manual=False, after=False):
     root = csharp_literal(sandbox_root)
+    version_lines=re.findall(r'private const string WidgetVersion="[^"]+";',source)
+    assert len(version_lines)==1, "Expected exactly one widget version"
     source = exactly(source,
-                     'private const string WidgetVersion="0.1.0-beta.11";',
+                     version_lines[0],
                      'private const string WidgetVersion="'+(NEW if after else OLD)[1:]+'";\n'
                      '        private bool QaRoot {get{return String.Equals(_rootDir,'+root+
                      ',StringComparison.Ordinal) && _demoMode;}}')

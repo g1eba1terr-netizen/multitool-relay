@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-beta.13
+
+- Add compact Compic eye expressions for task completion, waiting for input, and idle sleep. The case, expanded widget, and tray icon are unchanged.
+- Keep the original left eye and match the original colour and glow during the right-eye wink.
+- Keep Setup and widget versions aligned. If beta.12 offers a download link instead of automatic installation, run the verified beta.13 Setup once over the existing version.
+
 ## 0.1.0-beta.12
 
 - Route the context upgrade through the verified Windows installer so the legacy stock V4.1 Flash limit is migrated to 512,000 tokens. A widget-only update does not edit client profiles.

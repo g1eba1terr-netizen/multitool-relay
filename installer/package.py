@@ -16,6 +16,12 @@ def digest(data):
 def main(archive,out):
     if sys.version_info < (3,11):
         raise SystemExit('This build requires Python 3.11+; no Python is needed to run Setup.')
+    setup_source=(BASE/'Setup.cs').read_text(encoding='utf-8-sig')
+    widget_source=(REPO/'widget.ps1').read_text(encoding='utf-8-sig')
+    tags=re.findall(r'AssemblyInformationalVersion\("([^"]+)"\)',setup_source)
+    widget_tags=re.findall(r'private const string WidgetVersion="([^"]+)";',widget_source)
+    if len(tags)!=1 or tags!=widget_tags:
+        raise SystemExit('Setup and widget release versions must match before packaging.')
     compiler=Path(os.environ['WINDIR'])/'Microsoft.NET'/'Framework64'/'v4.0.30319'/'csc.exe'
     dist=Path(out).resolve()
     dist.mkdir(parents=True,exist_ok=True)

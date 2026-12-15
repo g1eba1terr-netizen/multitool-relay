@@ -791,13 +791,15 @@ namespace MultiToolRelayWidget
             private static readonly Geometry screen=new RectangleGeometry(new Rect(3,3,20,14),4,4);
             private static readonly Geometry wink=Geometry.Parse("M6.7,10.6 Q9,8.0 11.3,10.6");
             private readonly Canvas ordinary;
-            private readonly UIElement originalRight;
+            private readonly Shape originalRight;
+            private readonly System.Windows.Media.Effects.Effect originalGlow;
             private double closedLeft,closedRight;
             private EyeCue cue;
             private double age,alpha;
             private Brush tint;
             public CompactEyes(Canvas eyes){
-                ordinary=eyes;originalRight=eyes.Children[1];
+                ordinary=eyes;originalRight=(Shape)eyes.Children[1];
+                originalGlow=originalRight.Effect==null?null:originalRight.Effect.CloneCurrentValue();
                 Width=26;Height=20;IsHitTestVisible=false;Clip=screen;
             }
             private static double Smooth(double x){x=Math.Max(0,Math.Min(1,x));return x*x*(3-2*x);}
@@ -805,6 +807,7 @@ namespace MultiToolRelayWidget
                 double duration=next==EyeCue.Done?1150:930;
                 double strength=next==EyeCue.None?0:Smooth(elapsed/135)*Smooth((duration-elapsed)/180);
                 double blend=Math.Max(Math.Max(left,right),strength);
+                if(next==EyeCue.Ask)hue=originalRight.Fill;
                 if(cue==next && Math.Abs(alpha-blend)<.003 && Math.Abs(closedLeft-left)<.003 &&
                    Math.Abs(closedRight-right)<.003 && (next==EyeCue.None || Math.Abs(age-elapsed)<1) && tint==hue)return;
                 cue=next;age=elapsed;alpha=blend;closedLeft=left;closedRight=right;tint=hue;
@@ -812,9 +815,11 @@ namespace MultiToolRelayWidget
                 // remains the original rectangle, with its own glow and gaze.
                 ordinary.Opacity=cue==EyeCue.Ask?1:1-alpha;
                 originalRight.Opacity=cue==EyeCue.Ask?1-alpha:1;
+                var glow=cue==EyeCue.Ask?originalGlow:null;
+                if(Effect!=glow)Effect=glow;
                 Opacity=alpha;InvalidateVisual();
             }
-            public void ClearFrame(){ordinary.Opacity=1;originalRight.Opacity=1;Opacity=0;alpha=0;cue=EyeCue.None;}
+            public void ClearFrame(){ordinary.Opacity=1;originalRight.Opacity=1;Opacity=0;Effect=null;alpha=0;cue=EyeCue.None;}
             private static void Eye(DrawingContext dc,Brush hue,double x,double y,double closure){
                 double height=6-4.7*closure,width=3+1.25*closure;
                 dc.DrawRoundedRectangle(hue,null,new Rect(x-width/2,y-height/2,width,height),height/2,height/2);
@@ -2381,7 +2386,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.11";
+        private const string WidgetVersion="0.1.0-beta.13";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
