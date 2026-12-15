@@ -826,9 +826,16 @@ namespace MultiToolRelayWidget
                     dc.PushTransform(new TranslateTransform(8,0));
                     dc.DrawGeometry(null,pen,wink);dc.Pop();dc.Pop();
                 }else if(cue==EyeCue.Ask){
-                    double lean=Smooth(age/220);
-                    Eye(dc,tint,9,10+.42*lean,.08+.69*lean);
-                    Eye(dc,tint,17,10-.74*lean,.04+.07*lean);
+                    double squint=Smooth(age/195);
+                    Eye(dc,tint,9,10,0);
+                    var lid=new StreamGeometry();
+                    using(var shape=lid.Open()){
+                        double end=17+1.38*squint;
+                        shape.BeginFigure(new Point(end,8.5-.55*squint),false,false);
+                        shape.LineTo(new Point(17-1.25*squint,10),true,true);
+                        shape.LineTo(new Point(end,11.5+.55*squint),true,true);
+                    }
+                    dc.DrawGeometry(null,EyePen(tint,2.0),lid);
                 }else{
                     Eye(dc,tint,9,10,closedLeft);Eye(dc,tint,17,10,closedRight);
                 }
