@@ -2499,7 +2499,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.16";
+        private const string WidgetVersion="0.1.0-beta.17";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
