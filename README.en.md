@@ -96,7 +96,7 @@ Relay accepts PNG, JPEG and WebP images. It extracts text from ordinary PDFs and
 
 ## Chat context and compaction
 The widget displays measured session context and per-response token usage separately from the account quota. Missing measurements are not estimated. The widget does not initiate compaction.
-DeepSeek V4.1 Flash defaults to a 512,000-token window. Updates migrate the exact old stock setting of 65,536 and preserve customized limits. Other models keep their settings.
+DeepSeek V4.1 Flash defaults to a 512,000-token window. Beta.12 opens the verified Windows Setup from the update notification. Setup migrates the old stock setting of 65,536 and preserves customized limits. Reopen OpenCode or T3 and send a new message to see the updated context. Other models keep their settings.
 OpenCode owns compaction. In T3, send `/compact` by itself in the desired chat. A summary can omit details; receiving a request acknowledgment does not mean completion.
 From beta.9 or earlier, run the new Setup EXE and choose **Update**. This migration cannot be applied by the old background updater. Do not uninstall first.
 

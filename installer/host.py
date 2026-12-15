@@ -10,6 +10,39 @@ import opencode_cli as cli
 def status(label,**data):
     print('RELAY:'+json.dumps(dict(label=label,**data),ensure_ascii=True),flush=True)
 
+def installed_target():
+    """Offer the current Relay registration on upgrade, not all installed apps."""
+    if not (relay.root/'enabled').is_file():
+        return None
+    def config(slot):
+        try:
+            return relay.load(relay.targets[slot])[0]
+        except (SystemExit,OSError):
+            return {}
+    global_relay=relay.owns_relay_provider(config('open'))
+    private_relay=relay.owns_relay_provider(config('t3_open'))
+    instances=config('t3').get('providerInstances')
+    entry=instances.get(cli.OPENCODE_ID) if isinstance(instances,dict) else None
+    if isinstance(entry,dict) and entry.get('enabled') is True and entry.get('driver')=='opencode':
+        options=entry.get('config')
+        environment=entry.get('environment',[])
+        if not isinstance(options,dict) or options.get('serverUrl') or not isinstance(environment,list):
+            return None
+        overrides=[item.get('value') for item in environment if isinstance(item,dict)
+                   and item.get('name')=='OPENCODE_CONFIG']
+        marker=[item.get('value') for item in environment if isinstance(item,dict)
+                and item.get('name')==cli.T3_RELAY_CLIENT['name']]
+        if (entry.get('displayName')!=cli.LEGACY_OPENCODE_NAME and not
+                (entry.get('displayName')==cli.OPENCODE_NAME and marker==[cli.T3_RELAY_CLIENT['value']])):
+            return None
+        if overrides==[str(relay.targets['t3_open'])] and private_relay:
+            return 't3'
+        if not overrides and global_relay:
+            return 'both'
+        return None
+    return 'opencode' if global_relay else None
+
+
 def detect():
     t3=relay.installed_desktop("t3code",("T3 Code.exe","T3 Code (Beta).exe","T3 Code (Alpha).exe","T3 Code (Nightly).exe"))
     desktop=relay.installed_desktop("ai.opencode.desktop",("OpenCode.exe","OpenCode Desktop.exe"))
@@ -18,7 +51,7 @@ def detect():
     return dict(multi=relay.installed_desktop("MultiTool",("MultiTool.exe",)),t3=t3,desktop=desktop,
                 cli=have_cli,cached=cached.is_file() and cli.sha256(cached)==cli.CLI_SHA256,
                 installed=(relay.root/'enabled').is_file(),backup=relay.rollback_path.is_file(),exists=relay.root.exists(),
-                guide=(HERE/'relay-windows-guide.html').is_file())
+                guide=(HERE/'relay-windows-guide.html').is_file(),target=installed_target())
 
 def run_relay(*args):
     sys.argv=['setup_global.py',*args]
@@ -161,7 +194,28 @@ def self_test():
         def check(*args):
             if child(sys.executable,*args,env=env):raise RuntimeError('Sandbox setup step failed: '+args[0])
         check('install','t3',str(binary))
-        if not (root/'t3-opencode.json').is_file() or oc.read_bytes()!=orig:raise RuntimeError('Private profile unexpectedly changed global config')
+        private=root/'t3-opencode.json'
+        if not private.is_file() or oc.read_bytes()!=orig:raise RuntimeError('Private profile unexpectedly changed global config')
+        model=relay.V41_MODEL
+        def limit(p,override=None):
+            doc=json.loads(p.read_bytes())
+            limits=doc['providers'][relay.provider_id]['models'][model]
+            if override is not None:
+                limits['limit']=override
+                p.write_bytes(relay.encode(doc))
+            return limits['limit']
+        def probe(mode):
+            result=subprocess.run([sys.executable,'-I','-B',str(HERE/'host.py'),'probe'],env=env,
+                                  capture_output=True,text=True,timeout=15,check=True)
+            line=next(line for line in result.stdout.splitlines() if line.startswith('RELAY:'))
+            if json.loads(line[6:]).get('target')!=mode:raise RuntimeError('Wrong upgrade target: '+mode)
+        probe('t3')
+        limit(private,relay.LEGACY_V41_LIMIT)
+        old_t3=(home/'test-t3'/'userdata'/'settings.json').read_bytes()
+        check('install','t3',str(binary))
+        if (limit(private)['context']!=relay.V41_STOCK_CONTEXT or oc.read_bytes()!=orig or
+                old_t3!=(home/'test-t3'/'userdata'/'settings.json').read_bytes()):
+            raise RuntimeError('Private T3 migration did not preserve the existing registration')
         cfg=root/'runtime.json'
         runtime=json.loads(cfg.read_bytes())
         runtime.update(parallel_requests=1,idle_timeout=137,request_deadline=900)
@@ -173,11 +227,28 @@ def self_test():
         check('install','both',str(binary))
         if older.read_bytes()!=b'previous ABI placeholder' or not native.is_file():raise RuntimeError('Interpreter upgrade did not retain the previous ABI')
         if (root/'t3-opencode.json').exists() or json.loads(cfg.read_bytes())!=runtime:raise RuntimeError('Upgrade did not retain runtime preferences')
+        probe('both')
         journal=(root/'rollback-local.json').read_bytes()
         check('install','both',str(binary))
         if (root/'rollback-local.json').read_bytes()!=journal:raise RuntimeError('Repair changed the previous transaction')
         check('rollback')
         if oc.read_bytes()!=orig or not (root/'t3-opencode.json').exists():raise RuntimeError('Rollback did not restore the profiles')
+        check('install','both',str(binary))
+        limit(oc,relay.LEGACY_V41_LIMIT)
+        check('install','both',str(binary))
+        if limit(oc)['context']!=relay.V41_STOCK_CONTEXT:
+            raise RuntimeError('Shared profile did not migrate')
+        custom={'context':128000,'output':8192}
+        limit(oc,custom)
+        check('install','both',str(binary))
+        if limit(oc)!=custom:raise RuntimeError('Shared profile custom limit was overwritten')
+        check('install','t3',str(binary))
+        limit(private,relay.LEGACY_V41_LIMIT)
+        limit(oc,relay.LEGACY_V41_LIMIT)
+        check('install','t3',str(binary))
+        if any(limit(p)['context']!=relay.V41_STOCK_CONTEXT for p in (oc,private)):
+            raise RuntimeError('Parallel desktop and private T3 profiles did not both migrate')
+        check('install','both',str(binary))
         check('disable')
         if (root/'enabled').exists():raise RuntimeError('Disable failed')
         check('install','opencode',str(binary))
@@ -188,7 +259,7 @@ def self_test():
         check_health(py,root,env)
         check('purge')
         if root.exists() or json.loads(oc.read_bytes())!=json.loads(orig):raise RuntimeError('Purge left managed files or changed an unrelated provider')
-        status('selftest',ok=True,python='3.14.11',targets=['t3','both','opencode'],repair=True,rollback=True,disable=True,purge=True,bridgeImports=True,health=True,sideBySideABI=True)
+        status('selftest',ok=True,python='3.14.11',targets=['t3','both','opencode'],repair=True,rollback=True,disable=True,purge=True,bridgeImports=True,health=True,sideBySideABI=True,contextMigration=True)
 
 def main(argv):
     mode=argv[0]

@@ -22,7 +22,7 @@ try {
     $test=Start-Process -FilePath $exe -ArgumentList @('--self-test',('"'+$report+'"')) -WindowStyle Hidden -Wait -PassThru
     if ($test.ExitCode -ne 0) {throw ('Self-test failed: '+ (Get-Content -Raw -LiteralPath $report))}
     $result=Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-    foreach ($flag in 'ok','repair','rollback','disable','purge','bridgeImports','health','sideBySideABI') {
+    foreach ($flag in 'ok','repair','rollback','disable','purge','bridgeImports','health','sideBySideABI','contextMigration') {
         if ($result.$flag -ne $true) {throw "Failed test: $flag"}
     }
     'PASS: package install/repair, migration, bridge /health, rollback and purge'
@@ -59,13 +59,24 @@ try {
         $data['t3']=[bool]($mask -band 2)
         $data['cli']=[bool]($mask -band 1)
         $data['desktop']=$data['cli']
-        $data['exists']=$true;$data['backup']=$true;$data['installed']=$true
+        $data['exists']=$true;$data['backup']=$true;$data['installed']=$false
         $t.GetMethod('ShowSelection',$iflags).Invoke($w,@($data.PSObject.BaseObject))
         $available=$data['multi'] -and ($data['cli'] -or $data['t3'])
         if($wnd.FindName('Next').IsEnabled -ne $available){throw "install enabled mismatch $mask"}
         $expected=@('','opencode','t3','both')[($mask -band 3)]
         if($t.GetField('target',$iflags).GetValue($w) -ne $expected){throw "target mismatch: $mask"}
     }
+    $data['installed']=$true
+    foreach($target in 't3','opencode','both','unknown'){
+        $data['target']=$target
+        $t.GetMethod('ShowSelection',$iflags).Invoke($w,@($data.PSObject.BaseObject))
+        $expected=if($target -eq 'unknown'){''}else{$target}
+        if($t.GetField('target',$iflags).GetValue($w) -ne $expected){throw "upgrade target mismatch: $target"}
+    }
+    $data['target']='both';$data['t3']=$false
+    $t.GetMethod('ShowSelection',$iflags).Invoke($w,@($data.PSObject.BaseObject))
+    if($wnd.FindName('Next').IsEnabled){throw 'A partially detected upgrade must not preselect another mode'}
+    'PASS: setup retains recognized targets and does not guess an unknown upgrade mode'
     $t.GetMethod('Maintenance',$iflags).Invoke($w,@())
     if(!$wnd.FindName('Undo').IsEnabled -or !$wnd.FindName('Disable').IsEnabled -or !$wnd.FindName('Erase').IsEnabled){throw 'maintenance'}
     'PASS: 8 WPF states, T3/OpenCode targets, missing MultiTool gates and maintenance options'

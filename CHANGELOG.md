@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-beta.12
+
+- Route the context upgrade through the verified Windows installer so the legacy stock V4.1 Flash limit is migrated to 512,000 tokens. A widget-only update does not edit client profiles.
+- The installer preselects the existing recognized OpenCode/T3 integration, including a private T3 profile. Custom limits and the other models keep their settings.
+
 ## 0.1.0-beta.11 · 2026-12-15
 
 - Keep context in the widget read-only. Compaction is controlled from native OpenCode or T3, not from Relay.

@@ -148,12 +148,15 @@ def configure_t3_open_code(registration, config_file, use_private_config):
     if not isinstance(environment, list) or not all(isinstance(item, dict) for item in environment):
         raise SystemExit('The Relay T3 provider has unsupported environment settings.')
     managed = {'name':'OPENCODE_CONFIG', 'value':str(config_file), 'sensitive':False}
-    updated = [item for item in environment if not (item.get('name') == managed['name']
-               and item.get('value') == managed['value'])]
+    def is_managed(item):
+        return item.get('name') == managed['name'] and item.get('value') == managed['value']
+    updated = [item for item in environment if not is_managed(item)]
     if use_private_config:
         if any(item.get('name') == managed['name'] for item in updated):
             raise SystemExit('The Relay T3 provider already has a custom OPENCODE_CONFIG. Remove that override before selecting T3 only.')
-        updated.append(managed)
+        indices = [index for index,item in enumerate(environment) if is_managed(item)]
+        # Keep the current environment byte-stable on a repair or context upgrade.
+        updated.insert(indices[0] if indices else len(updated),managed)
     # T3 owns the active browser. The OpenCode Desktop bridge has no desktop
     # browser attached when this OpenCode process is launched by T3.
     if not any(item.get('name') == 'OPENCODE_CONFIG_CONTENT' for item in updated):

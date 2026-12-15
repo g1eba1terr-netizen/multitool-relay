@@ -113,6 +113,19 @@ def relay_key_ref():
     return "{file:"+(root/"local.key").as_posix()+"}"
 
 
+def owns_relay_provider(config):
+    providers=config.get("providers")
+    provider=providers.get(provider_id) if isinstance(providers,dict) else None
+    settings=provider.get("settings") if isinstance(provider,dict) else None
+    return (isinstance(settings,dict) and settings.get("baseURL")=="http://127.0.0.1:37923/v1"
+            and settings.get("apiKey")==relay_key_ref())
+
+
+V41_MODEL="deepseek-v4.1-flash"
+V41_STOCK_CONTEXT=512000
+LEGACY_V41_LIMIT={"context":65536,"output":8192}
+
+
 def doctor(with_t3=False, live=False):
     open_config=oc
     if with_t3:
@@ -326,8 +339,7 @@ def main():
     current=providers.get(provider_id)
     keyref=relay_key_ref()
     endpoint="http://127.0.0.1:37923/v1"
-    current_settings=current.get("settings") if isinstance(current,dict) else None
-    owned=isinstance(current_settings,dict) and current_settings.get("baseURL")==endpoint and current_settings.get("apiKey")==keyref
+    owned=owns_relay_provider(o)
     remove=args.uninstall
     levels={"deepseek-v4.1-flash":("low","medium","high","max"),"deepseek-v4-flash":("low","medium","high","max"),"gigachat-4":("high","low")}
     if current is not None and not owned: raise SystemExit("Provider name collision; existing provider was not changed.")
@@ -425,14 +437,16 @@ def main():
         providers[provider_id]={
           "name":"MultiTool Relay","package":"@opencode/ai/providers/openai-compatible",
           "settings":{"baseURL":endpoint,"apiKey":keyref,"headers":{"X-Relay-Harness":"OpenCode"}},
-          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image","pdf"],"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":512000 if m=="deepseek-v4.1-flash" else 65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
+          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image","pdf"],"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":V41_STOCK_CONTEXT if m==V41_MODEL else 65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),
               ("deepseek-v4-flash","MultiTool DeepSeek V4 Flash"), ("gigachat-4","MultiTool GigaChat 4"), ("gigachat-4-moa","MultiTool GigaChat 4 MoA")]}
         }
         for model,new_model in providers[provider_id]["models"].items():
             limit=saved_limits.get(model)
-            # Promote the exact old stock limit; keep customized windows and reservations.
-            if model=="deepseek-v4.1-flash" and limit=={"context":65536,"output":8192}:
+            # Run inside the installer transaction. Preserve any custom context,
+            # reserved output or explicit input limit; do not infer from size alone.
+            if model==V41_MODEL and limit==LEGACY_V41_LIMIT:
+                print(f"Updating the legacy DeepSeek V4.1 Flash context to {V41_STOCK_CONTEXT} tokens.",flush=True)
                 continue
             if isinstance(limit,dict):
                 candidate={k:v for k,v in limit.items() if k in {"context","input","output"} and type(v) is int and v>0}
@@ -440,6 +454,21 @@ def main():
                 if merged["output"]<merged["context"] and merged.get("input",1)<=merged["context"]:
                     new_model["limit"]=merged
     if remove:writes["enabled"]=None
+    elif open_slot=="t3_open":
+        # A T3-private installation can coexist with a previously registered
+        # desktop provider. Do not register or rewrite an unrelated profile.
+        try:
+            secondary,secondary_raw=load(oc)
+        except (SystemExit,OSError):
+            pass
+        else:
+            if secondary_raw is not None and owns_relay_provider(secondary):
+                models=secondary["providers"][provider_id].get("models")
+                model=models.get(V41_MODEL) if isinstance(models,dict) else None
+                if isinstance(model,dict) and model.get("limit")==LEGACY_V41_LIMIT:
+                    model["limit"]={**LEGACY_V41_LIMIT,"context":V41_STOCK_CONTEXT}
+                    writes["open"]=encode(secondary)
+                    expected["open"]=secondary_raw
     writes[open_slot]=encode(o) if o or oo is not None else None
     writes["multi"]=encode(m) if m or mo is not None else None
     install_transaction(writes,expected)

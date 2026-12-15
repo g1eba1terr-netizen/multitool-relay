@@ -24,8 +24,8 @@ using Proc=System.Diagnostics.Process;
 [assembly:AssemblyProduct("MultiTool Relay")]
 [assembly:AssemblyDescription("Personal installation and maintenance for MultiTool Relay")]
 [assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("0.1.0.11")]
-[assembly:AssemblyInformationalVersion("0.1.0-beta.11")]
+[assembly:AssemblyFileVersion("0.1.0.12")]
+[assembly:AssemblyInformationalVersion("0.1.0-beta.12")]
 
 internal sealed partial class Setup {
     static readonly Assembly App=Assembly.GetExecutingAssembly();
@@ -218,8 +218,12 @@ internal sealed partial class Setup {
         T("Heading").Text="Куда подключить модели?";
         T("Intro").Text="Выберите одно приложение или оба сразу.";
         bool oc=Flag(d,"cli"),t3=Flag(d,"t3");
-        C("OC").IsEnabled=oc;C("OC").IsChecked=oc;
-        C("T3").IsEnabled=t3;C("T3").IsChecked=t3;
+        object priorTarget;
+        string previous=d.TryGetValue("target",out priorTarget)?priorTarget as string:null;
+        previous=previous??(repaired?"unknown":"");
+        if(previous=="both" && (!oc || !t3))previous="unknown";
+        C("OC").IsEnabled=oc;C("OC").IsChecked=oc && (previous=="" || previous=="opencode" || previous=="both");
+        C("T3").IsEnabled=t3;C("T3").IsChecked=t3 && (previous=="" || previous=="t3" || previous=="both");
         T("OCLabel").Text=oc?(Flag(d,"desktop")?"Установлен":"Найден CLI"):Flag(d,"desktop")?"Не найден CLI 2.x":"Не найден";
         T("T3Label").Text=t3?"Установлен":"Не найден";
         T("MTLabel").Text=Flag(d,"multi")?"MultiTool установлен":"MultiTool не найден";
