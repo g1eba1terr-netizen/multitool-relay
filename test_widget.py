@@ -417,6 +417,46 @@ PROBE = r"""
                                     throw new Exception("wrong T3 session");
                                 try{T3Link("mcp:../test",testEnv);throw new Exception("invalid T3 session accepted");}catch(InvalidDataException){}
                                 try{T3Link("mcp:test","invalid");throw new Exception("invalid T3 environment accepted");}catch(FormatException){}
+                                // Exercise the production compact eye renderer on the same fixed Beacon tree.
+                                var eyeDemo=(Canvas)Beacon(true,false);
+                                var eyeFace=(Canvas)eyeDemo.Children[1];
+                                var eyeDefault=(Canvas)eyeFace.Children[2];
+                                var eyeFrame=eyeFace.Children[0];
+                                var eyeGlass=eyeFace.Children[1];
+                                bool wasExpanded=_isExpanded;_isExpanded=false;
+                                int previousSignal=compactEyeSignal;compactEyeSignal=0;
+                                ResetCompactEyeFrame();
+                                AnimateCompactEyes(eyeDemo,false,100);
+                                if(compactEyes==null || compactEyes.IsHitTestVisible || compactEyes.Clip.Bounds!=new Rect(3,3,20,14) ||
+                                   eyeFrame!=eyeFace.Children[0] || eyeGlass!=eyeFace.Children[1] || eyeDemo.Width!=30 || eyeDemo.Height!=30)
+                                    throw new Exception("eyes are not clipped to the original compact screen");
+                                for(long e=38100;e<39200;e+=33)AnimateCompactEyes(eyeDemo,false,e);
+                                if(compactLidLeft<.9 || compactLidRight<.9 || eyeDefault.Opacity>.1)
+                                    throw new Exception("idle mascot didn't close both eyes");
+                                AnimateCompactEyes(eyeDemo,true,39200);
+                                if(compactLidLeft>=compactLidRight || compactLidLeft>=.95)
+                                    throw new Exception("hover did not wake one eye first");
+                                var beforeEyes=board;
+                                var pendingEye=new Dictionary<string,object>{{"id","eye-qa"},{"client","T3"},{"state","running"}};
+                                var nextEyes=new List<Dictionary<string,object>>{pendingEye};
+                                board=new Dictionary<string,object>{{"sessions",nextEyes.ToArray()}};
+                                var doneEye=new Dictionary<string,object>{{"id","eye-qa"},{"client","T3"},{"state","done"},{"ended",NowMs}};
+                                ObserveCompactEyeCue(new List<Dictionary<string,object>>{doneEye});
+                                if(compactCue!=EyeCue.Done)throw new Exception("a new successful result didn't animate the eyes");
+                                AnimateCompactEyes(eyeDemo,false,compactCueAt+320);
+                                if(compactEyes.Opacity<.9)throw new Exception("stars didn't render on the compact screen");
+                                var cueThen=compactCueAt;
+                                board=new Dictionary<string,object>{{"sessions",new[]{doneEye}}};
+                                ObserveCompactEyeCue(new List<Dictionary<string,object>>{doneEye});
+                                if(compactCueAt!=cueThen)throw new Exception("the same result replayed");
+                                var askEye=new Dictionary<string,object>{{"id","eye-qa"},{"client","T3"},{"state","ask"}};
+                                ObserveCompactEyeCue(new List<Dictionary<string,object>>{askEye});
+                                compactEyeSignal=3;AnimateCompactEyes(eyeDemo,false,compactCueAt+310);
+                                if(compactCue!=EyeCue.Ask || compactEyes.Opacity<.9)throw new Exception("waiting eyes didn't render");
+                                _isExpanded=true;ResetCompactEyeFrame();
+                                if(eyeDefault.Opacity!=1 || compactEyes.Opacity!=0 || compactCue!=EyeCue.None)
+                                    throw new Exception("reaction would leak into the expanded avatar");
+                                board=beforeEyes;compactEyeSignal=previousSignal;_isExpanded=wasExpanded;
                                 if((Beacon(false,false) as Canvas).Tag!=null ||
                                    (Motion && !((Beacon(true,false) as Canvas).Tag is TranslateTransform)))
                                     throw new Exception("only enabled eyes may track");
