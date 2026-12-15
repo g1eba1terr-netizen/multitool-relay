@@ -40,7 +40,7 @@ internal sealed partial class Setup {
     const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\MultiToolRelay";
     static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
     Window w;
-    bool working, busy, maint, done, repaired, canLaunch, notice, initialMaintenance;
+    bool working, busy, maint, done, repaired, canLaunch, notice, initialMaintenance, consentOnly;
     Dictionary<string,object> info=new Dictionary<string,object>();
     string target="";
 
@@ -112,13 +112,16 @@ internal sealed partial class Setup {
         if(args.Length==1 && args[0]=="--check-update")return CheckUpdate();
         if(args.Length==1 && args[0]=="--auto-update")return RunUpdate();
         if(args.Length==2 && args[0]=="--install-update")return RunUpdate(args[1]);
+        if(args.Length==3 && args[0]=="--install-update" && args[2]=="--allow-dialog")return RunUpdate(args[1],true);
         if(args.Length==1 && args[0]=="--finish-update")return FinishUpdate();
         bool automation=args.Length==2 && (args[0]=="--probe"||args[0]=="--self-test"||args[0]=="--preview");
         try{
             if(!Environment.Is64BitOperatingSystem||Environment.OSVersion.Version.Major<10)
                 throw new InvalidOperationException("Требуется Windows 10 или 11 x64.");
-            if(!automation && args.Length>0 && !(args.Length==1 && args[0]=="--maintenance"))
+            bool consent=args.Length==1 && args[0]=="--consent-update";
+            if(!automation && !consent && args.Length>0 && !(args.Length==1 && args[0]=="--maintenance"))
                 throw new InvalidOperationException("Неизвестный параметр запуска.");
+            if(consent && string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase))return 5;
             if(!automation && string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase)){
                 // Run outside the managed folder so maintenance can remove it without unlocking or killing any process.
                 var payload=File.ReadAllBytes(Installed);
@@ -141,7 +144,8 @@ internal sealed partial class Setup {
             using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
                 if(!mine){MessageBox.Show("Мастер уже открыт.","MultiTool Relay");return 2;}
                 var app=new Application();
-                var wizard=new Setup();wizard.Init();wizard.initialMaintenance=args.Length==1;
+                var wizard=new Setup();wizard.Init();wizard.initialMaintenance=!consent && args.Length==1;
+                wizard.consentOnly=consent;
                 wizard.w.Loaded+=delegate{wizard.Detect();};
                 return app.Run(wizard.w);
             }
@@ -213,7 +217,13 @@ internal sealed partial class Setup {
             ShowSelection(p);
             if(initialMaintenance){initialMaintenance=false;if(Flag(info,"exists"))Maintenance();}
         }catch(Exception e){T("Intro").Text=e.Message;}
-        finally{busy=false;B("Check").IsEnabled=true;}
+        finally{busy=false;B("Check").IsEnabled=!consentOnly;}
+        if(consentOnly){
+            object previous;
+            var current=info.TryGetValue("target",out previous)?previous as string:null;
+            if(current!=null && Flag(info,"installed"))Apply("install "+current);
+            else w.Close(); // never guess or offer a profile migration in a click handoff
+        }
     }
     void ShowSelection(Dictionary<string,object> d){
         info=d;
@@ -362,8 +372,11 @@ internal sealed partial class Setup {
         try{using(ReserveBridge())return;}catch(SocketException e){
             if(e.SocketErrorCode!=SocketError.AddressAlreadyInUse && e.SocketErrorCode!=SocketError.AccessDenied)throw;
         }
-        Require(File.Exists(IOPath.Combine(Root,"enabled")) && File.Exists(IOPath.Combine(Root,"runtime.json")));
-        var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+InstallerPort()+"/status-data");
+        RequireIdleQueue(InstallerPort(),false);
+    }
+    static void RequireIdleQueue(int port,bool strict){
+        Require(UpdateEnabled() && File.Exists(IOPath.Combine(Root,"runtime.json")));
+        var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+port+"/status-data");
         req.Proxy=null;req.AllowAutoRedirect=false;req.UseDefaultCredentials=false;req.KeepAlive=false;
         req.Timeout=1500;req.ReadWriteTimeout=1500;
         using(var response=(HttpWebResponse)req.GetResponse())
@@ -380,7 +393,71 @@ internal sealed partial class Setup {
             Require(object.Equals(status["status"],"ok"));
             if(!object.Equals(queue["running"],0) || !object.Equals(queue["queued"],0) || status["active"]!=null)
                 throw new ActiveRequests();
+            if(strict){
+                var jobs=status["active_jobs"] as System.Collections.IList;
+                Require(jobs!=null && jobs.Count==0);
+            }
         }
+    }
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetExtendedTcpTable(IntPtr table,ref int bytes,bool sorted,int addressFamily,int tableClass,uint reserved);
+    [StructLayout(LayoutKind.Sequential)]
+    struct ListenerProcessInfo {
+        public IntPtr Exit, Environment, Affinity, Priority, Id, Parent;
+    }
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr process,int kind,out ListenerProcessInfo info,int size,out int written);
+    static int RelayListenerPid(int port){
+        int bytes=0;
+        // AF_INET + TCP_TABLE_OWNER_PID_LISTENER. Exclude wildcard or ambiguous owners.
+        if(GetExtendedTcpTable(IntPtr.Zero,ref bytes,false,2,3,0)!=122 || bytes<4 || bytes>4*1024*1024)return 0;
+        var handle=Marshal.AllocHGlobal(bytes);
+        try{
+            if(GetExtendedTcpTable(handle,ref bytes,false,2,3,0)!=0)return 0;
+            int count=Marshal.ReadInt32(handle),matched=0;
+            if(count<0 || count>(bytes-4)/24)return 0;
+            for(int i=0;i<count;i++){
+                int row=4+i*24;
+                int p=Marshal.ReadInt32(handle,row+8);
+                if(((p&255)<<8 | (p>>8)&255)!=port)continue;
+                if(matched!=0 || Marshal.ReadInt32(handle,row)!=2 ||
+                   Marshal.ReadInt32(handle,row+4)!=0x0100007f)return 0;
+                matched=Marshal.ReadInt32(handle,row+20);
+            }
+            return matched>0?matched:0;
+        }finally{Marshal.FreeHGlobal(handle);}
+    }
+    static ClientWindow VerifiedIdleBridgeOwner(int port){
+        try{
+            if(!UpdateEnabled() || BridgePort()!=port)return null;
+            int pid=RelayListenerPid(port);
+            if(pid==0)return null;
+            string tools=IOPath.Combine(Root,"tools"),pythonHome=IOPath.Combine(tools,"python-3.14.11-x64");
+            string expected=IOPath.Combine(pythonHome,"python.exe");
+            if(!Normal(Root) || !Normal(tools) || !Normal(pythonHome) || !Normal(expected))return null;
+            object configured;
+            if(!Settings("runtime.json").TryGetValue("python",out configured) ||
+               !string.Equals(configured as string,expected,StringComparison.OrdinalIgnoreCase))return null;
+            using(var child=Proc.GetProcessById(pid))
+            using(var self=Proc.GetCurrentProcess()){
+                if(child.SessionId!=self.SessionId || !SameWindowsUser(child) ||
+                   !string.Equals(child.MainModule.FileName,expected,StringComparison.OrdinalIgnoreCase))return null;
+                ListenerProcessInfo info;int written;
+                if(NtQueryInformationProcess(child.Handle,0,out info,Marshal.SizeOf(typeof(ListenerProcessInfo)),out written)!=0 ||
+                   info.Id.ToInt64()!=pid || info.Parent.ToInt64()<=0 || info.Parent.ToInt64()>int.MaxValue)return null;
+                using(var parent=Proc.GetProcessById(info.Parent.ToInt32())){
+                    var owner=WindowOf(parent,"MultiTool",self.SessionId);
+                    if(owner.Handle==IntPtr.Zero || parent.StartTime>child.StartTime)return null;
+                    // Only probe after authenticating the local process. No key,
+                    // proxy, redirect or logs. A changed owner/queue fails closed.
+                    RequireIdleQueue(port,true);
+                    parent.Refresh();
+                    if(child.HasExited || RelayListenerPid(port)!=pid || BridgePort()!=port ||
+                       !owner.SameWindow(WindowOf(parent,"MultiTool",self.SessionId)))return null;
+                    return owner;
+                }
+            }
+        }catch(Exception){return null;}
     }
     sealed class RestartClient {
         public ClientWindow Window;
@@ -398,10 +475,14 @@ internal sealed partial class Setup {
         }
     }
     static ClientWindow[] CloseApproved(ClientWindow[] approved,bool consent,int waitMs,List<RestartClient> restart){
+        return CloseApprovedCore(approved,consent,waitMs,restart,delegate(ClientWindow unused){CheckIdle();},RunningClients);
+    }
+    static ClientWindow[] CloseApprovedCore(ClientWindow[] approved,bool consent,int waitMs,List<RestartClient> restart,
+                                            Action<ClientWindow> checkIdle,Func<ClientWindow[]> remainingClients){
         if(!consent)return approved;
         using(var self=Proc.GetCurrentProcess()){
             foreach(var item in approved.Where(c=>c.Handle!=IntPtr.Zero)){
-                CheckIdle(); // A request may have started while the prompt was open.
+                checkIdle(item); // A request may have started while the prompt was open.
                 Proc p=null;
                 try{
                     p=Proc.GetProcessById(item.Id);
@@ -409,7 +490,7 @@ internal sealed partial class Setup {
                     var candidate=RememberClient(item,p);
                     // Hashing may take a moment; recheck the same process and
                     // the Relay queue before the only allowed close operation.
-                    CheckIdle();
+                    checkIdle(item);
                     p.Refresh();
                     if(item.SameWindow(WindowOf(p,item.Name,self.SessionId)) && p.CloseMainWindow()){
                         restart.Add(candidate);p=null; // keep the live process handle for exit evidence
@@ -421,7 +502,7 @@ internal sealed partial class Setup {
         }
         var elapsed=Stopwatch.StartNew();
         for(;;){
-            var remaining=RunningClients();
+            var remaining=remainingClients();
             if(remaining.Length==0 || elapsed.ElapsedMilliseconds>=waitMs)return remaining;
             Thread.Sleep(200);
         }
@@ -472,7 +553,8 @@ internal sealed partial class Setup {
         restart.Clear();
         return failures.Count==0?"":"Не удалось безопасно открыть снова: "+string.Join(", ",failures.Distinct())+". Откройте вручную.";
     }
-    Window CloseDialog(ClientWindow[] clients){
+    Window CloseDialog(ClientWindow[] clients){return ClosePrompt(clients,false);}
+    Window ClosePrompt(ClientWindow[] clients,bool updateOnly){
         var dialog=new Window{Title="MultiTool Relay",Width=480,SizeToContent=SizeToContent.Height,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,
             Background=w.Background,Foreground=w.Foreground,Icon=w.Icon,ShowInTaskbar=false,
@@ -492,6 +574,12 @@ internal sealed partial class Setup {
         var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
         var cancel=new Button{Content="Закрою сам",IsDefault=true,IsCancel=true,Margin=new Thickness(0,0,10,0)};
         var allow=new Button{Content="Закрыть и продолжить",Background=(Brush)w.FindResource("Accent"),Foreground=w.Background};
+        if(updateOnly){
+            cancel.Content="Отмена";
+            allow.Content="Закрыть MultiTool и обновить";
+            System.Windows.Automation.AutomationProperties.SetAutomationId(cancel,"relay-update-cancel-close");
+            System.Windows.Automation.AutomationProperties.SetAutomationId(allow,"relay-update-allow-close");
+        }
         cancel.Click+=delegate{dialog.DialogResult=false;};
         allow.Click+=delegate{dialog.DialogResult=true;};
         actions.Children.Add(cancel);actions.Children.Add(allow);content.Children.Add(actions);dialog.Content=content;
@@ -517,7 +605,18 @@ internal sealed partial class Setup {
     // can refuse on an idle desktop helper before even verifying suitability.
     // Main holds the standard Setup mutex; the same UI transaction keeps the
     // bridge lease and never calls the profile installer or shell registration.
+    sealed class SignedWidgetPlan {
+        public byte[] Incoming;
+        public string CurrentHash,Tag;
+        public Bundle Old,Next;
+    }
     static int TrySignedWizardWidgetUpdate(string selected,string registered){
+        SignedWidgetPlan plan;
+        int check=PrepareSignedWidgetUpdate(selected,registered,out plan);
+        return check==0?ApplySignedWidgetUpdate(plan):check;
+    }
+    static int PrepareSignedWidgetUpdate(string selected,string registered,out SignedWidgetPlan plan){
+        plan=null;
         if(selected!=registered || !new[]{"opencode","t3","both"}.Contains(selected) ||
            !UpdateEnabled() || !File.Exists(Installed) ||
            string.Equals(App.Location,Installed,StringComparison.OrdinalIgnoreCase))return 5;
@@ -542,20 +641,58 @@ internal sealed partial class Setup {
             int size;
             string digest=VerifiedManifest(current,next,out size);
             Require(incoming.Length==size && Hash(incoming)==digest);
+            plan=new SignedWidgetPlan{Incoming=incoming,CurrentHash=Hash(oldBytes),Tag=next,Old=oldBundle,Next=newBundle};
+            return 0;
+        }catch(WebException){return 5;} // offline downloads retain the original interactive installer
+         catch(Exception){return 1;}
+    }
+    static int ApplySignedWidgetUpdate(SignedWidgetPlan plan){
+        try{
             using(var lease=ReserveBridge()){
                 int port=((IPEndPoint)lease.LocalEndPoint).Port;
                 Require(Normal(Root) && Normal(IOPath.GetDirectoryName(Installed)) &&
-                        Hash(Data(Installed,PackageLimit))==Hash(oldBytes));
+                        Hash(Data(Installed,PackageLimit))==plan.CurrentHash);
                 if(!UpdateEnabled())return 2;
                 if(Directory.Exists(TransactionFolder()) || BridgePort()!=port)return 3;
-                if(!Unmodified(oldBundle))return 5;
-                ApplyBundle(oldBundle,newBundle,incoming,next,port,true);
+                if(!Unmodified(plan.Old))return 5;
+                ApplyBundle(plan.Old,plan.Next,plan.Incoming,plan.Tag,port,true);
                 return 4;
             }
         }catch(SocketException){return 3;}
          catch(ClickEligibilityChanged state){return state.Code;}
-         catch(WebException){return 5;} // offline downloads retain the original interactive installer
          catch(Exception){return 1;}
+    }
+    async Task<int> PromptSignedWidgetUpdate(string selected,string registered,List<RestartClient> restart){
+        var pending=await Task.Run(()=>{
+            SignedWidgetPlan plan;
+            int status=PrepareSignedWidgetUpdate(selected,registered,out plan);
+            return Tuple.Create(status,plan);
+        });
+        if(pending.Item1!=0)return pending.Item1;
+        int result=await Task.Run(()=>ApplySignedWidgetUpdate(pending.Item2));
+        if(result!=3 || Directory.Exists(TransactionFolder()))return result;
+        int port=BridgePort();
+        var owner=await Task.Run(()=>VerifiedIdleBridgeOwner(port));
+        if(owner==null)return 3;
+        if(ClosePrompt(new[]{owner},true).ShowDialog()!=true)return 8;
+        var remaining=await Task.Run(()=>CloseApprovedCore(new[]{owner},true,10000,restart,
+            item=>{
+                var proven=VerifiedIdleBridgeOwner(port);
+                if(proven==null || !item.SameWindow(proven))throw new ActiveRequests();
+            },
+            ()=>RunningClients().Where(p=>p.Name=="MultiTool" && p.Id==owner.Id).ToArray()));
+        if(remaining.Length!=0)return 3;
+        return await Task.Run(()=>{
+            // The verified GUI may exit a moment before its child releases the
+            // socket. Never write until the exclusive bind itself succeeds.
+            var timer=Stopwatch.StartNew();
+            for(;;){
+                int update=ApplySignedWidgetUpdate(pending.Item2);
+                if(update!=3 || timer.ElapsedMilliseconds>=3000 || BridgePort()!=port ||
+                   Directory.Exists(TransactionFolder()))return update;
+                Thread.Sleep(150);
+            }
+        });
     }
     static bool RestartOpenWidget(){
         EventWaitHandle stop;
@@ -603,13 +740,19 @@ internal sealed partial class Setup {
                 object value;info.TryGetValue("target",out value);
                 string selected=action.Substring(8),registered=value as string;
                 if(selected==registered){
-                    int result=await Task.Run(()=>TrySignedWizardWidgetUpdate(selected,registered));
+                    int result=await PromptSignedWidgetUpdate(selected,registered,restart);
+                    if(result==8){
+                        content.IsEnabled=true;working=false;
+                        if(consentOnly)w.Close();
+                        return; // cancellation never closes a client or falls through
+                    }
                     if(result==3)throw new WidgetUpdateBusy();
                     if(result!=4 && result!=5)
                         throw new WidgetUpdateUnverified("Не удалось проверить или применить подписанное обновление. Изменения не подтверждены.");
                     quick=result==4;
                 }
             }
+            if(consentOnly && !quick)throw new WidgetUpdateBusy();
             if(!quick && await PrepareClients(install,restart)){
                 if(install){
                     // Hold the endpoint until configuration and registration finish.
@@ -632,6 +775,7 @@ internal sealed partial class Setup {
                 if(warningRestore!="")T("Intro").Text+=" "+warningRestore;
             }
             content.IsEnabled=true;working=false;
+            if(consentOnly)w.Close();
             return;
         }
         content.IsEnabled=true;
@@ -640,7 +784,15 @@ internal sealed partial class Setup {
             Get<ProgressBar>("Progress").Value=100;
             Get<TextBox>("Log").Clear();
             T("Heading").Text="Compic обновлён";
-            T("Intro").Text="OpenCode, T3 и MultiTool не закрывались. Настройки приложений не изменились.";
+            T("Intro").Text=restart.Count==0?"OpenCode, T3 и MultiTool не закрывались. Настройки приложений не изменились.":
+                "OpenCode и T3 не закрывались. Настройки приложений не изменились.";
+            if(restart.Count!=0){
+                var warningRestore=await Task.Run(()=>RestoreClosedClients(restart));
+                if(warningRestore!="")T("Intro").Text+=" "+warningRestore;
+            }
+            // An in-widget handoff is already being awaited by the old
+            // widget, which restarts itself with its preserved view.
+            if(consentOnly){working=false;w.Close();return;}
             bool restarted=false;
             try{restarted=await Task.Run(()=>RestartOpenWidget());}catch(Exception){}
             working=false;canLaunch=!restarted;

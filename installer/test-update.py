@@ -83,6 +83,10 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None, payload_overrides=No
     entry='public static int Main(string[] args){'
     assert entry in source
     source=source.replace(entry,entry+r"""
+        if(args.Length==1 && args[0]=="--consent-update"){
+            File.WriteAllText(IOPath.Combine(Root,"consent-started"),App.Location);
+            return 0; // fake safe cancellation, no files or processes changed
+        }
         if(args.Length==0){
             File.WriteAllText(IOPath.Combine(Root,"handoff-started"),App.Location);
             for(int n=0;n<200 && !File.Exists(IOPath.Combine(Root,"handoff-close"));n++)
@@ -144,6 +148,15 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None, payload_overrides=No
         'catch(Exception error){File.WriteAllText(Path.Combine(Root,"last-error.txt"),error.ToString());return 1;}')
     source=source.replace("MultiToolRelayWidget","RelayWidgetSandbox"+uid)
     source=source.replace("MultiToolRelay.Setup","RelaySandbox"+uid)
+    source=source.replace("static ClientWindow VerifiedIdleBridgeOwner(int port){",r"""
+    static ClientWindow VerifiedIdleBridgeOwner(int port){
+        if(!File.Exists(Path.Combine(Root,"proved-owner")) || RelayListenerPid(port)==0)return null;
+        try{
+            RequireIdleQueue(port,true);
+            return new ClientWindow{Name="MultiTool",Executable="fake-verified",Started=100,Handle=new IntPtr(100),Id=100};
+        }catch(Exception){return null;}
+    }
+    static ClientWindow OriginalVerifiedIdleBridgeOwner(int port){""")
     # Compile an offline transport in the temporary test assembly only. Never
     # expose a trust-pin or URL override in a production package.
     update = update.replace('static byte[] Download(string url,int limit){', r"""
@@ -255,8 +268,8 @@ def run(folder, sign):
         (remote / ASSET).write_bytes(binary)
         return raw
 
-    def invoke(expected, check_old=True, tag=None):
-        args=["--auto-update"] if tag is None else ["--install-update",tag]
+    def invoke(expected, check_old=True, tag=None, dialog=True):
+        args=["--auto-update"] if tag is None else ["--install-update",tag]+(["--allow-dialog"] if dialog else [])
         proc = subprocess.run([str(installed), *args], cwd=root, timeout=20,
                               creationflags=subprocess.CREATE_NO_WINDOW)
         error = root / 'last-error.txt'
@@ -480,7 +493,7 @@ def run(folder, sign):
     assert not (root/"handoff-started").exists()
     assert installed.read_bytes()==old_binary
     (root/"client-running").unlink()
-    with subprocess.Popen([str(installed),"--install-update",NEW],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+    with subprocess.Popen([str(installed),"--install-update",NEW,"--allow-dialog"],cwd=root,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW) as call:
         import time
         for _ in range(200):
@@ -617,6 +630,64 @@ def run(folder, sign):
     finally:
         if child_handle:win.CloseHandle(child_handle)
     print("PASS soft stop and verified relaunch of only the already-running widget, in order")
+
+    # Occupied-loopback regressions. The fixture replaces only the Windows
+    # parent-process authority with a marker; TCP ownership, strict JSON,
+    # signature validation, launcher and CLI are real.
+    installed.write_bytes(old_binary)
+    for name in MODS:
+        (root/name).write_bytes(old[name])
+    for name in EXTRAS+("payload-manifest.json",):
+        (wizard/name).write_bytes(old[name])
+    publish()
+    from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+    from threading import Thread
+    class Gate(BaseHTTPRequestHandler):
+        status=0
+        break_after=None
+        count=0
+        def do_GET(self):
+            assert self.path=="/status-data"
+            assert "Authorization" not in self.headers and "x-api-key" not in self.headers
+            Gate.count+=1
+            active=Gate.status or (Gate.break_after is not None and Gate.count>Gate.break_after)
+            job={"id":"test-only"} if active else None
+            doc={"status":"ok","queue":{"running":int(active),"queued":0},"active":job,
+                 "active_jobs":[job] if active else []}
+            payload=json.dumps(doc).encode()
+            self.send_response(200)
+            self.send_header("Content-Length",str(len(payload)))
+            self.end_headers(); self.wfile.write(payload)
+        def log_message(self,*args): pass
+    with ThreadingHTTPServer(("127.0.0.1",port),Gate) as server:
+        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            invoke(3,False,tag=NEW)  # Idle-looking data is not precedence over unproved owner.
+            assert Gate.count==0
+            (root/"proved-owner").touch()
+            preferences.write_bytes(consent)
+            invoke(3,False)  # automatic check never opens a dialog
+            preferences.write_bytes(off)
+            invoke(3,False,tag=NEW,dialog=False)  # deferred exact click retry is silent
+            assert Gate.count==0
+            Gate.status=1
+            invoke(3,False,tag=NEW)
+            assert Gate.count==1 and not (root/"consent-started").exists()
+            Gate.status=0; Gate.break_after=Gate.count+1
+            invoke(3,False,tag=NEW)  # became busy between click verification and staged launch
+            assert not (root/"consent-started").exists()
+            Gate.break_after=None
+            run=subprocess.run([str(installed),"--install-update",NEW,"--allow-dialog"],cwd=root,
+                               capture_output=True,timeout=20,creationflags=subprocess.CREATE_NO_WINDOW)
+            assert run.returncode==7 and json.loads(run.stdout)=={"handoff":NEW},(run.returncode,run.stdout,run.stderr)
+            assert (root/"consent-started").is_file()
+            # The child cancelled: not one installed byte or preference changed.
+            assert installed.read_bytes()==old_binary and preferences.read_bytes()==off
+            assert all((root/n).read_bytes()==old[n] for n in MODS)
+            assert not list(wizard.glob("RelayUpdate-*"))
+        finally:
+            server.shutdown();thread.join(5)
+    print("PASS fresh exact click only: known idle listener opens consent; auto, retry, unknown, active and raced listeners do not; cancel untouched")
 
 
 if __name__=="__main__":

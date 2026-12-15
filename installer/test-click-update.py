@@ -360,7 +360,7 @@ def widget_fixture(source, sandbox_root, witness, expected, *, manual=False, aft
                      '            if(start.UseShellExecute || !String.Equals(System.IO.Path.GetFullPath(start.FileName),'
                      + csharp_literal(sandbox_root / "Setup" / ASSET) + ',StringComparison.OrdinalIgnoreCase)\n'
                      '                    || (start.Arguments!="--check-update" && start.Arguments!="--finish-update"'
-                     ' && start.Arguments!="--install-update ' + expected + '"))\n'
+                     ' && start.Arguments!="--install-update ' + expected + ' --allow-dialog"))\n'
                      '                throw new InvalidOperationException("Outside the isolated Setup commands");\n'
                      '            var proc=Process.Start(start);\n'
                      '            lock(QaLogGate)File.AppendAllText(' + csharp_literal(witness.with_name('qa-children.txt')) + ','
@@ -538,7 +538,7 @@ def run(folder, manual=False):
         assert "closed after click; resume=" in observed, observed
         assert installed.read_bytes() == new_binary, observed
         before = children()
-        assert before[:2] == ["Setup --check-update", "Setup --install-update "+NEW], before
+        assert before[:2] == ["Setup --check-update", "Setup --install-update "+NEW+" --allow-dialog"], before
         assert len(before) <= 4 and all(x == "Setup --finish-update" for x in before[2:]), before
         verify_children(images, jobs, before)
         code, images, jobs = start(desktop, after=True)

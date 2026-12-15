@@ -2634,9 +2634,9 @@ namespace MultiToolRelayWidget
 
         private bool ExactOffer(string tag)
         {
-            return supportsUpdates && !checkingUpdate && !installingExact && acceptedRelease=="" &&
-                authenticatedRelease==tag && availableTag==tag && LaterTag(tag,installedTag) &&
-                (!autoUpdate || updateResult!=3);
+            return supportsUpdates && !checkingUpdate && !installingExact &&
+                (acceptedRelease=="" || acceptedRelease==tag && exactRetry>0) &&
+                authenticatedRelease==tag && availableTag==tag && LaterTag(tag,installedTag);
         }
         private static bool HandoffReport(string tag,string json)
         {
@@ -2644,10 +2644,10 @@ namespace MultiToolRelayWidget
             return System.Text.RegularExpressions.Regex.IsMatch(json,@"\A\s*\{\s*""handoff""\s*:\s*"""+
                 System.Text.RegularExpressions.Regex.Escape(tag)+@"""\s*\}\s*\z");
         }
-        private static int SetupInstall(string setup,string tag,Action handoff,out string output)
+        private static int SetupInstall(string setup,string tag,bool allowDialog,Action handoff,out string output)
         {
             if(ReleaseVersion(tag)==null)throw new InvalidDataException();
-            var start=new ProcessStartInfo(setup,"--install-update "+tag){
+            var start=new ProcessStartInfo(setup,"--install-update "+tag+(allowDialog?" --allow-dialog":"")){
                 WorkingDirectory=System.IO.Path.GetDirectoryName(setup),RedirectStandardOutput=true,
                 UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden};
             using(var child=Process.Start(start)){
@@ -2696,9 +2696,9 @@ namespace MultiToolRelayWidget
         {
             if(!LiveUpdates || !ExactOffer(tag))return;
             acceptedRelease=tag;
-            StartExactRelease();
+            StartExactRelease(true);
         }
-        private void StartExactRelease()
+        private void StartExactRelease(bool allowDialog)
         {
             if(!LiveUpdates || checkingUpdate || installingExact || acceptedRelease!=authenticatedRelease ||
                acceptedRelease!=availableTag || !LaterTag(acceptedRelease,installedTag))return;
@@ -2711,7 +2711,7 @@ namespace MultiToolRelayWidget
                     string setup=InstalledUpdater(out local);
                     if(setup!=null && LiveUpdates){
                         if(local==tag)result=0;
-                        else if(local==current)result=SetupInstall(setup,tag,delegate{
+                        else if(local==current)result=SetupInstall(setup,tag,allowDialog,delegate{
                             UpdateOnUi(delegate{
                                 if(installingExact && acceptedRelease==tag){wizardOpen=true;DrawUpdateStatus();}
                             });
@@ -2771,7 +2771,7 @@ namespace MultiToolRelayWidget
                !LaterTag(acceptedRelease,installedTag)){
                 acceptedRelease="";exactRetry=0;DrawUpdateStatus();return;
             }
-            StartExactRelease();
+            StartExactRelease(false); // a deferred retry must not pop a surprise prompt
         }
         private void RestartAfterRelease(string latest)
         {
@@ -2837,7 +2837,7 @@ namespace MultiToolRelayWidget
             if(result==4 && autoUpdate && supportsUpdates){RestartAfterRelease(latest);return;}
             if(result==0 || result==4)availableTag="";
             else if(LaterTag(latest,installedTag))availableTag=latest;
-            authenticatedRelease=signed && (result==5 || result==6) && LaterTag(latest,installedTag)?latest:"";
+            authenticatedRelease=signed && (result==3 || result==5 || result==6) && LaterTag(latest,installedTag)?latest:"";
             if(noticeTag!="" && noticeTag!=availableTag)CloseReleaseNotice();
             DrawUpdateStatus();
             if(LaterTag(availableTag,installedTag) && result!=1)NotifyRelease(availableTag,false);
@@ -2878,6 +2878,8 @@ namespace MultiToolRelayWidget
             if(noticeTag!=availableTag){CloseReleaseNotice();return;}
             bool install=ExactOffer(noticeTag), inProgress=installingExact || acceptedRelease!="";
             noticeInstall.Visibility=Visible(install);
+            string installLabel=acceptedRelease==noticeTag?T("Повторить сейчас","Retry now"):T("Установить","Install");
+            noticeInstall.Content=installLabel;AutomationProperties.SetName(noticeInstall,installLabel);
             noticeManual.Visibility=Visible(!install && !inProgress);
             noticeLater.Visibility=Visible(!installingExact);
             string later=acceptedRelease!=""?T("Отменить","Cancel"):T("Позже","Later");
@@ -2973,9 +2975,11 @@ namespace MultiToolRelayWidget
             bool link=newer && !checkingUpdate && updateResult!=1 && !inProgress && !install;
             installRelease.Visibility=Visible(install);
             installRelease.IsEnabled=LiveUpdates && install;
+            string installLabel=inProgress?T("Повторить сейчас","Retry now"):T("Установить","Install");
+            installRelease.Content=installLabel;AutomationProperties.SetName(installRelease,installLabel);
             AutomationProperties.SetHelpText(installRelease,install?T("Установить только версию ","Install this version only: ")+availableTag:"");
             cancelRelease.Visibility=Visible(!installingExact && acceptedRelease!="");
-            manualRelease.Visibility=Visible(link);updateStatus.Visibility=Visible(!link && !install);
+            manualRelease.Visibility=Visible(link);updateStatus.Visibility=Visible(inProgress || !link && !install);
             manualRelease.Content=link?T("Открыть ","Get ")+availableTag.Substring(1)+" ↗":"";
             if(link)AutomationProperties.SetName(manualRelease,T("Открыть релиз на GitHub ","Open GitHub release ")+availableTag);
             updateStatus.Text=checkingUpdate?T("Проверяем…","Checking…"):

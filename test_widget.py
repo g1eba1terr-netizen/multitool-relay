@@ -1767,8 +1767,8 @@ READ_ONLY_UPDATE_PROBE = r"""
                                 Home();_win.UpdateLayout();
                                 testUpdates=true;supportsUpdates=true;autoUpdate=false;updateResult=-1;availableTag="";
                                 lastNotified="";authenticatedRelease="";
-                                var requestsMade=new List<string>();string restartedTag="";
-                                testLaunchExact=delegate(string tag){requestsMade.Add(tag);};
+                                var requestsMade=new List<string>();var dialogs=new List<bool>();string restartedTag="";
+                                testLaunchExact=delegate(string tag,bool dialog){requestsMade.Add(tag);dialogs.Add(dialog);};
                                 testRestartRelease=delegate(string tag){restartedTag=tag;};
                                 const string offer1="v0.1.0-beta.71",offer2="v0.1.0-beta.72",offer3="v0.1.0-beta.73";
                                 motionPreference=false;Build();_win.UpdateLayout();
@@ -1798,10 +1798,11 @@ READ_ONLY_UPDATE_PROBE = r"""
                                         ", called "+requestsMade.Count+", later "+noticeLater.Visibility+" resumed "+restartedTag);
                                 ExactReleaseFinished(offer2,3,false,false);
                                 if(installingExact || acceptedRelease!=offer2 || exactRetry<=watch.ElapsedMilliseconds ||
-                                   releaseNotice==null || noticeLater.Visibility!=Visibility.Visible || ExactOffer(offer2))
-                                    throw new Exception("busy case didn't expose cancellable waiting");
+                                   releaseNotice==null || noticeLater.Visibility!=Visibility.Visible || !ExactOffer(offer2) ||
+                                   noticeInstall.Visibility!=Visibility.Visible || !dialogs[0])
+                                    throw new Exception("busy case did not expose cancellable waiting and a fresh retry button");
                                 exactRetry=1;RetryExactRelease();
-                                if(requestsMade.Count!=2 || requestsMade[1]!=offer2 || restartedTag!="")
+                                if(requestsMade.Count!=2 || requestsMade[1]!=offer2 || dialogs[1] || restartedTag!="")
                                     throw new Exception("busy retry did not use the consented version");
                                 ExactReleaseFinished(offer2,3,false,false);click(noticeLater);RetryExactRelease();
                                 if(acceptedRelease!="" || exactRetry!=0 || requestsMade.Count!=2)
@@ -1874,7 +1875,8 @@ def run():
     # auto-update and check traffic stay disabled; no actual install process.
     source = source.replace("private long exactRetry;", """
         private bool testUpdates;
-        private Action<string> testLaunchExact,testRestartRelease;
+        private Action<string,bool> testLaunchExact;
+        private Action<string> testRestartRelease;
         private long exactRetry;""")
     source = source.replace("get{return !_demoMode && String.IsNullOrEmpty(_capturePath) && !_closing;}",
                             "get{return testUpdates || (!_demoMode && String.IsNullOrEmpty(_capturePath) && !_closing);}")
@@ -1882,7 +1884,7 @@ def run():
                             'if(testUpdates || !LiveUpdates || checkingUpdate || installingExact || acceptedRelease!="")return;')
     source = source.replace("installingExact=true;wizardOpen=false;exactRetry=0;DrawUpdateStatus();",
                             "installingExact=true;wizardOpen=false;exactRetry=0;DrawUpdateStatus();\n"
-                            "            if(testUpdates){testLaunchExact(tag);return;}")
+                            "            if(testUpdates){testLaunchExact(tag,allowDialog);return;}")
     source = source.replace("private void RestartAfterRelease(string latest)\n        {",
                             "private void RestartAfterRelease(string latest)\n        {\n"
                             "            if(testUpdates){testRestartRelease(latest);return;}")

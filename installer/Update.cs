@@ -467,7 +467,7 @@ internal sealed partial class Setup {
             }
         }catch(IOException){}catch(UnauthorizedAccessException){}
     }
-    static int OpenVerifiedWizard(byte[] bytes,string tag,string current,int port){
+    static int OpenVerifiedWizard(byte[] bytes,string tag,string current,int port,ClientWindow consentOwner){
         bool mine;
         using(var single=new Mutex(true,@"Local\MultiToolRelay.ClickWizard",out mine)){
             if(!mine)return 3;
@@ -496,8 +496,11 @@ internal sealed partial class Setup {
                                     Require(FileVersionInfo.GetVersionInfo(file).ProductVersion==tag.Substring(1));
                                     if(!InstalledUpdater() || FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=current.Substring(1))return 5;
                                     if(!UpdateEnabled())return 2;
-                                    if(!ClientsClosed() || Directory.Exists(TransactionFolder()) || BridgePort()!=port)return 3;
-                                    using(var lease=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp)){
+                                    if(Directory.Exists(TransactionFolder()) || BridgePort()!=port)return 3;
+                                    if(consentOwner!=null){
+                                        var proven=VerifiedIdleBridgeOwner(port);
+                                        if(proven==null || !consentOwner.SameWindow(proven))return 3;
+                                    }else using(var lease=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp)){
                                         lease.ExclusiveAddressUse=true;
                                         try{lease.Bind(new IPEndPoint(IPAddress.Loopback,port));}catch(SocketException){return 3;}
                                         if(!ClientsClosed())return 3;
@@ -505,7 +508,7 @@ internal sealed partial class Setup {
                                     // The interactive Setup validates its own mutex and
                                     // runtime state again, and never changes settings
                                     // before the user explicitly approves in that UI.
-                                    using(var child=Process.Start(new ProcessStartInfo(file){WorkingDirectory=dir,UseShellExecute=false})){
+                                    using(var child=Process.Start(new ProcessStartInfo(file,consentOwner==null?"":"--consent-update"){WorkingDirectory=dir,UseShellExecute=false})){
                                         Require(child!=null);
                                         try{
                                             byte[] line=Utf8Strict.GetBytes(Json.Serialize(new {handoff=tag})+"\n");
@@ -527,7 +530,7 @@ internal sealed partial class Setup {
     // 4 updated, 5 use the normal installer, 7 verified installer was opened.
     // Explicit clicks authorize exactly one tag in memory, not a newer feed entry
     // and not a change to the stored automatic update preference.
-    static int RunUpdate(string explicitTag=null){
+    static int RunUpdate(string explicitTag=null,bool allowDialog=false){
         try{
             bool explicitClick=explicitTag!=null;
             if(!InstalledUpdater())return 5;
@@ -547,6 +550,7 @@ internal sealed partial class Setup {
             }
             bool mine;
             int port;
+            ClientWindow consentOwner=null;
             using(var gate=new Mutex(true,@"Local\MultiToolRelay.Setup",out mine)){
                 if(!mine)return 3;
                 if(!(explicitClick?UpdateEnabled():OptedIn()))return 2;
@@ -554,30 +558,38 @@ internal sealed partial class Setup {
                 port=BridgePort();
                 using(var lease=new Socket(AddressFamily.InterNetwork,SocketType.Stream,ProtocolType.Tcp)){
                     lease.ExclusiveAddressUse=true;
-                    try{lease.Bind(new IPEndPoint(IPAddress.Loopback,port));}catch(SocketException){return 3;}
+                    bool leased=false;
+                    try{lease.Bind(new IPEndPoint(IPAddress.Loopback,port));leased=true;}
+                    catch(SocketException){if(!explicitClick || !allowDialog || binary==null)return 3;}
                     // A stale updater that raced with a repair/update may not overwrite it.
                     if(!InstalledUpdater() || FileVersionInfo.GetVersionInfo(Installed).ProductVersion!=current.Substring(1))return 5;
-                    if(Directory.Exists(TransactionFolder())){Recover(installed);return 3;}
+                    if(Directory.Exists(TransactionFolder())){if(leased)Recover(installed);return 3;}
                     if(binary==null)return 3;
                     // Reflection only, and only after authenticating the complete byte array.
                     var metadata=Assembly.ReflectionOnlyLoad(binary);
                     Require(metadata.ReflectionOnly && TagOf(metadata)==candidate);
                     Require(Hash(ResourceBytes(metadata,"UpdatePublic.xml",4096))==Hash(Resource("UpdatePublic.xml")));
                     var next=new Bundle(metadata);
-                    if(installed.SameDependencies(next) && Unmodified(installed)){
+                    bool compatible=installed.SameDependencies(next) && Unmodified(installed);
+                    if(compatible && leased){
                         ApplyBundle(installed,next,binary,candidate,port,explicitClick);
                         return 4;
                     }
-                    if(!explicitClick)return 5;
-                    // Different dependency digests or local edits require the
-                    // original interactive flow, with its client safety gates.
-                    if(!ClientsClosed())return 3;
+                    if(!leased){
+                        if(!compatible)return 3;
+                        consentOwner=VerifiedIdleBridgeOwner(port);
+                        if(consentOwner==null)return 3;
+                    }else{
+                        if(!explicitClick || !allowDialog)return 5;
+                        // Different dependencies still require the ordinary wizard.
+                        if(!ClientsClosed())return 3;
+                    }
                 }
             }
             // Only the explicit command reaches this branch. The verified standard
             // wizard uses the same Setup mutex/lease and requests its own install
             // consent. Release our locks before opening it; never automate its UI.
-            return OpenVerifiedWizard(binary,candidate,current,port);
+            return OpenVerifiedWizard(binary,candidate,current,port,consentOwner);
         }catch(ClickEligibilityChanged state){return state.Code;}
          catch(Exception){ return 1;}
     }
