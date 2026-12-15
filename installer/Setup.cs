@@ -129,7 +129,7 @@ internal sealed partial class Setup {
                 if(!File.Exists(path))File.Copy(Installed,path,false);
                 if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0||Hash(File.ReadAllBytes(path))!=Hash(payload))
                     throw new InvalidDataException("Проверка временной копии мастера не пройдена.");
-                Proc.Start(new ProcessStartInfo(path,"--maintenance"){UseShellExecute=false});
+                using(var maintenance=StartPrivateProcess(path,"--maintenance",IOPath.GetDirectoryName(path))){}
                 return 0;
             }
             Prepare();
@@ -541,9 +541,7 @@ internal sealed partial class Setup {
                             if(IsAlreadyRunning(window,self.SessionId))continue;
                             // Fixed absolute executable only. Never replay CLI
                             // arguments, workspaces, URIs or shell commands.
-                            using(var process=Proc.Start(new ProcessStartInfo(window.Executable){
-                                UseShellExecute=false,WorkingDirectory=IOPath.GetDirectoryName(window.Executable)}))
-                                Require(process!=null);
+                            using(var process=StartPrivateProcess(window.Executable,"",IOPath.GetDirectoryName(window.Executable))){}
                             started.Add(window.Executable);
                         }
                     }catch(Exception){failures.Add(window.Name);}
@@ -839,10 +837,57 @@ internal sealed partial class Setup {
     }
     static string PowerShell(){return IOPath.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");}
     static string WidgetArgs(){return "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "+Quote(IOPath.Combine(Root,"widget.ps1"))+" -Root "+Quote(Root);}
-    static Proc StartWidget(){
-        var start=new ProcessStartInfo(PowerShell(),WidgetArgs());Hidden(start);start.WorkingDirectory=Root;
-        return Proc.Start(start);
+    // Setup is also spawned with stdout/stderr redirected by the widget.
+    // A restored GUI must never keep either of those pipes open. Supplying
+    // STARTUPINFO with no standard handles and CreateProcessW inheritance=false
+    // avoids relying on Process.Start's handle policy or on shell associations.
+    [StructLayout(LayoutKind.Sequential)]
+    struct PrivateStartup {
+        public uint Size;
+        public IntPtr Reserved,Desktop,Title;
+        public uint X,Y,Width,Height,CharsX,CharsY,Fill,Flags;
+        public ushort Show,ReservedSize;
+        public IntPtr ReservedData,Input,Output,Error;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PrivateProcessInfo {
+        public IntPtr Process,Thread;
+        public uint ProcessId,ThreadId;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool CreateProcessW(string application,StringBuilder command,IntPtr processSecurity,IntPtr threadSecurity,
+                                      [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,uint creationFlags,IntPtr environment,
+                                      string directory,ref PrivateStartup startup,out PrivateProcessInfo process);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle handle,uint milliseconds);
+    sealed class PrivateChild : IDisposable {
+        readonly SafeWaitHandle handle;
+        public PrivateChild(IntPtr process){handle=new SafeWaitHandle(process,true);}
+        uint Wait(uint timeout){
+            uint state=WaitForSingleObject(handle,timeout);
+            if(state!=0 && state!=258)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return state;
+        }
+        public bool HasExited {get{return Wait(0)==0;}}
+        public void WaitForExit(){Wait(uint.MaxValue);}
+        public void Dispose(){handle.Dispose();}
+    }
+    static PrivateChild StartPrivateProcess(string executable,string arguments,string directory,bool hiddenConsole=false){
+        // Callers supply their already verified absolute EXE; arguments are a
+        // fixed verb or the installer's own immutable widget launch options.
+        Require(IOPath.IsPathRooted(executable) && IOPath.IsPathRooted(directory));
+        var command=new StringBuilder(Quote(executable));
+        if(!String.IsNullOrEmpty(arguments))command.Append(' ').Append(arguments);
+        var startup=new PrivateStartup{Size=(uint)Marshal.SizeOf(typeof(PrivateStartup))};
+        PrivateProcessInfo child;
+        if(!CreateProcessW(executable,command,IntPtr.Zero,IntPtr.Zero,false,hiddenConsole?0x08000000u:0,
+                           IntPtr.Zero,directory,ref startup,out child))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        using(var thread=new SafeWaitHandle(child.Thread,true)){}
+        return new PrivateChild(child.Process);
+    }
+    static PrivateChild StartWidget(){return StartPrivateProcess(PowerShell(),WidgetArgs(),Root,true);}
     void LaunchWidget(){
         try{
             using(var child=StartWidget()){}

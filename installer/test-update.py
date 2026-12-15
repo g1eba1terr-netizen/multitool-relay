@@ -139,7 +139,30 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None, payload_overrides=No
                 m.ReleaseMutex();return 0;
             }
         }""")
-    source=source.replace('    static Proc StartWidget(){',r"""
+    if "    static PrivateChild StartWidget(){" in source:
+        source=source.replace('    static PrivateChild StartWidget(){',r"""
+    static PrivateChild StartWidget(){
+        return StartPrivateProcess(App.Location,"--fixture-new-widget",Root);
+    }
+    static PrivateChild OriginalStartWidget(){""")
+        source=source.replace(entry,entry+r"""
+        if(args.Length==1 && args[0]=="--fixture-spawn-private"){
+            using(var child=StartPrivateProcess(App.Location,"--fixture-lingering-gui",Root)){
+                for(int n=0;n<200 && !File.Exists(IOPath.Combine(Root,"pipe-child-pid"));n++)
+                    Thread.Sleep(25);
+                if(child.HasExited || !File.Exists(IOPath.Combine(Root,"pipe-child-pid")))return 1;
+                byte[] handoff=Encoding.UTF8.GetBytes("{\"handoff\":\""+TagOf(App)+"\"}\n");
+                using(var stdout=Console.OpenStandardOutput())stdout.Write(handoff,0,handoff.Length);
+            }
+            return 7;
+        }
+        if(args.Length==1 && args[0]=="--fixture-lingering-gui"){
+            File.WriteAllText(IOPath.Combine(Root,"pipe-child-pid"),Proc.GetCurrentProcess().Id.ToString());
+            for(int n=0;n<1200 && !File.Exists(IOPath.Combine(Root,"pipe-child-done"));n++)Thread.Sleep(25);
+            return 0;
+        }""")
+    else:
+        source=source.replace('    static Proc StartWidget(){',r"""
     static Proc StartWidget(){
         return Proc.Start(new ProcessStartInfo(App.Location,"--fixture-new-widget"){UseShellExecute=false});
     }
@@ -630,6 +653,29 @@ def run(folder, sign):
     finally:
         if child_handle:win.CloseHandle(child_handle)
     print("PASS soft stop and verified relaunch of only the already-running widget, in order")
+
+    # Exercise the same Windows spawn primitive used to restore verified GUI
+    # clients. The client outlives its redirected updater; both pipes must see
+    # EOF before the client is allowed to exit.
+    with subprocess.Popen([str(standalone),"--fixture-spawn-private"],cwd=root,
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as parent:
+        child_handle=None
+        try:
+            assert parent.wait(10)==7
+            pid_file=root/"pipe-child-pid"
+            assert pid_file.exists()
+            child_handle=win.OpenProcess(0x00100000,0,int(pid_file.read_text(encoding="utf-8")))
+            assert child_handle and win.WaitForSingleObject(child_handle,0)==258
+            stdout,stderr=parent.communicate(timeout=3)
+            assert json.loads(stdout)=={"handoff":NEW} and stderr==b""
+            assert win.WaitForSingleObject(child_handle,0)==258
+        finally:
+            (root/"pipe-child-done").touch()
+            if child_handle:
+                try: assert win.WaitForSingleObject(child_handle,5000)==0
+                finally: win.CloseHandle(child_handle)
+    print("PASS updater stdout and stderr both reach EOF while privately launched GUI remains alive")
 
     # Occupied-loopback regressions. The fixture replaces only the Windows
     # parent-process authority with a marker; TCP ownership, strict JSON,

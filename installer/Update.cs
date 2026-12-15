@@ -508,7 +508,7 @@ internal sealed partial class Setup {
                                     // The interactive Setup validates its own mutex and
                                     // runtime state again, and never changes settings
                                     // before the user explicitly approves in that UI.
-                                    using(var child=Process.Start(new ProcessStartInfo(file,consentOwner==null?"":"--consent-update"){WorkingDirectory=dir,UseShellExecute=false})){
+                                    using(var child=StartPrivateProcess(file,consentOwner==null?"":"--consent-update",dir)){
                                         Require(child!=null);
                                         try{
                                             byte[] line=Utf8Strict.GetBytes(Json.Serialize(new {handoff=tag})+"\n");

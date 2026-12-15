@@ -2652,27 +2652,39 @@ namespace MultiToolRelayWidget
                 UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden};
             using(var child=Process.Start(start)){
                 var bytes=new StringBuilder();
-                bool truncated=false;
+                var sync=new object();
+                bool truncated=false,ended=false;
                 int handoffSeen=0;
                 child.OutputDataReceived+=delegate(object sender,DataReceivedEventArgs e){
-                    if(e.Data==null || truncated)return;
-                    if(bytes.Length+e.Data.Length+1>256){truncated=true;return;}
-                    if(bytes.Length==0 && HandoffReport(tag,e.Data)){
-                        System.Threading.Volatile.Write(ref handoffSeen,1);handoff();
+                    bool report=false;
+                    lock(sync){
+                        if(e.Data==null){ended=true;Monitor.PulseAll(sync);return;}
+                        if(truncated)return;
+                        if(bytes.Length+e.Data.Length+1>256){truncated=true;return;}
+                        if(bytes.Length==0 && HandoffReport(tag,e.Data)){
+                            Volatile.Write(ref handoffSeen,1);report=true;
+                        }
+                        bytes.AppendLine(e.Data);
                     }
-                    bytes.AppendLine(e.Data);
+                    if(report)handoff();
                 };
                 child.BeginOutputReadLine();
-                // Native preflight has its own network limits. If it is still
-                // silent after three minutes, stop waiting without killing an
-                // updater that might be in its atomic apply/recovery section.
-                // A verified interactive handoff can stay open until the user exits.
-                if(!child.WaitForExit(180000) && System.Threading.Volatile.Read(ref handoffSeen)==0){
-                    output="";return 1;
+                // WaitForExit() without a timeout also drains the asynchronous
+                // output reader and can hang on a pipe inherited by another
+                // process. Only wait on the native process and cap output drain.
+                if(!child.WaitForExit(180000) &&
+                   (Volatile.Read(ref handoffSeen)==0 || !child.WaitForExit(1800000))){
+                    output="";return 1; // never kill a setup that may be committing
                 }
-                child.WaitForExit();
-                output=truncated?"!":bytes.ToString().Trim();
-                return child.ExitCode;
+                int code=child.ExitCode;
+                lock(sync){
+                    var drain=Stopwatch.StartNew();
+                    while(!ended && drain.ElapsedMilliseconds<750)
+                        Monitor.Wait(sync,Math.Max(1,750-(int)drain.ElapsedMilliseconds));
+                    output=truncated || code==7 && Volatile.Read(ref handoffSeen)==0?"!":bytes.ToString().Trim();
+                }
+                try{child.CancelOutputRead();}catch(InvalidOperationException){}
+                return code;
             }
         }
         private static void FinishInstalledRelease(string setup)
