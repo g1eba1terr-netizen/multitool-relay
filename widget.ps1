@@ -445,6 +445,8 @@ namespace MultiToolRelayWidget
             {"inbox",TablerPaths("M4 4m0 2a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z",
                 "M4 13h3l3 3h4l3 -3h3")}, // inbox
             {"history",TablerPaths("M12 8l0 4l2 2","M3.05 11a9 9 0 1 1 .5 4m-.5 5v-5h5")}, // history
+            {"gauge",TablerPaths("M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0","M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0",
+                "M13.41 10.59l2.59 -2.59","M7 12a5 5 0 0 1 5 -5")}, // gauge
             {"options",TablerPaths("M14 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 6l8 0", "M16 6l4 0", "M8 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 12l2 0", "M10 12l10 0", "M17 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", "M4 18l11 0", "M19 18l1 0")}, // adjustments-horizontal
             {"close",TablerPaths("M18 6l-12 12", "M6 6l12 12")}, // x
             {"up",TablerPaths("M6 15l6 -6l6 6")}, // chevron-up
@@ -3188,6 +3190,67 @@ namespace MultiToolRelayWidget
             _showSettings=harnessView=true;
             Build();
         }
+        private bool quotaCapabilityChecked,quotaCapabilityPending;
+        private long nextQuotaCapability;
+        private readonly HashSet<string> missingQuotaClis=new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> presentQuotaClis=new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> cliHintApps=new HashSet<string>(StringComparer.Ordinal);
+        private void AcceptQuotaCapabilities(Dictionary<string,object> result)
+        {
+            // Unknown does not establish absence. For a new unreadable result,
+            // restore a neutral icon instead of reusing an old installation offer.
+            missingQuotaClis.Clear();presentQuotaClis.Clear();cliHintApps.Clear();
+            var rows=GetList(result,"capabilities");
+            foreach(var client in HeaderQuotaClients){
+                var matches=rows.FindAll(row=>GetStr(row,"client","")==client);
+                if(matches.Count!=1)continue;
+                string cli=GetStr(matches[0],"cli","");
+                if(cli=="present")presentQuotaClis.Add(client);
+                if(cli!="missing")continue;
+                object desktop;
+                missingQuotaClis.Add(client);headerQuotas.Remove(client);
+                if(matches[0].TryGetValue("desktop",out desktop) && true.Equals(desktop))cliHintApps.Add(client);
+            }
+        }
+        private void PollQuotaCapabilities()
+        {
+            // One metadata-only probe on the visible Home screen. A visible
+            // quota page can recheck later (e.g. after the user installs a CLI).
+            // No provider process is launched by this adapter operation.
+            if(UseDemoFixtures || !_win.IsVisible || _closing || folding || !(IsHome || AtHarnessQuotas) ||
+                IsHome && quotaCapabilityChecked || quotaCapabilityPending || harnessQuotaPending ||
+                watch.ElapsedMilliseconds<nextQuotaCapability)return;
+            quotaCapabilityPending=true;quotaCapabilityChecked=true;
+            Adapter(new Dictionary<string,object>{{"op","harness_quota_capabilities"}},delegate(Dictionary<string,object> result){
+                quotaCapabilityPending=false;nextQuotaCapability=watch.ElapsedMilliseconds+60000;
+                AcceptQuotaCapabilities(result);
+                if(!_win.IsVisible || _closing || folding)return;
+                if(AtHarnessQuotas){DrawHarnessQuotas();PollHarnessQuotas();}
+                else if(IsHome)PaintQuotaTab();
+            });
+        }
+        private Border QuotaCliHint(string client)
+        {
+            if(!cliHintApps.Contains(client))return null;
+            var title=Prefix(Logo(client,16),Label(client+" · "+T("Квоты через CLI","Quotas via CLI"),12,Soft),7);
+            var guide=ActionButton(T("Инструкция ↗","Guide ↗"),delegate{OpenQuotaCliGuide(client);},Sky,
+                client+" · "+T("Официальная инструкция по CLI","Official CLI guide"));
+            guide.Height=25;
+            AutomationProperties.SetAutomationId(guide,"relay-quota-cli-guide-"+client.ToLowerInvariant());
+            AutomationProperties.SetHelpText(guide,T("Установка CLI не обязательна. Откроется справка производителя.",
+                "The CLI is optional. Opens the provider's official guide."));
+            return SettingsCard(Line(title,guide,31),"relay-quota-cli-hint-"+client.ToLowerInvariant());
+        }
+        private void OpenQuotaCliGuide(string client)
+        {
+            if(_demoMode || !_win.IsVisible || !AtHarnessQuotas || !cliHintApps.Contains(client))return;
+            string page=client=="Codex"?"https://developers.openai.com/codex/cli/":
+                client=="Antigravity"?"https://antigravity.google/docs/cli/getting-started?app=antigravity":"";
+            if(page=="")return;
+            try{using(Process.Start(new ProcessStartInfo(page){UseShellExecute=true})){}}
+            catch {Notice(T("Не удалось открыть инструкцию","Could not open the guide"));Refresh();}
+        }
+
         private bool harnessQuotaView, harnessQuotaPending, harnessQuotaDirty;
         private long nextHarnessQuota, firstQuotaReset;
         private Dictionary<string,object> harnessQuotaData;
@@ -3245,7 +3308,7 @@ namespace MultiToolRelayWidget
         }
         private void PollHarnesses()
         {
-            if(AtHarnessQuotas){PollHarnessQuotas();return;}
+            if(AtHarnessQuotas){PollQuotaCapabilities();PollHarnessQuotas();return;}
             // One request in flight, only while on screen. Do not let a late
             // adapter response replace a newer page, or keep stale jobs "running".
             if(UseDemoFixtures || (!AtHarnesses && !IsHome) || !_win.IsVisible || _closing || folding ||
@@ -3283,6 +3346,7 @@ namespace MultiToolRelayWidget
                 AcceptHeaderQuotas(harnessQuotaData,NowMs);
                 DrawHarnessQuotas();return;
             }
+            PollQuotaCapabilities();
             if(!harnessQuotaPending && watch.ElapsedMilliseconds<nextHarnessQuota)DrawHarnessQuotas();
             else {
                 harnessHost.Children.Add(SettingsCard(Label(T("Читаю квоты…","Reading quotas…"),13,Dim),"relay-harness-quota-loading"));
@@ -3295,7 +3359,7 @@ namespace MultiToolRelayWidget
             if(harnessQuotaDirty || (firstQuotaReset>0 && NowMs/1000>=firstQuotaReset))DrawHarnessQuotas();
             // Navigation, visibility changes and repeated ticks share one in-flight
             // request and a one-minute, in-memory cooldown, including failed reads.
-            if(harnessQuotaPending || watch.ElapsedMilliseconds<nextHarnessQuota)return;
+            if(quotaCapabilityPending || harnessQuotaPending || watch.ElapsedMilliseconds<nextHarnessQuota)return;
             harnessQuotaPending=true;nextHarnessQuota=watch.ElapsedMilliseconds+60000;
             Adapter(new Dictionary<string,object>{{"op","harness_quotas"}},delegate(Dictionary<string,object> result){
                 harnessQuotaPending=false;
@@ -3403,6 +3467,8 @@ namespace MultiToolRelayWidget
                 var pct=QuotaValue(raw);
                 long reset=Stamp(row,"resets");
                 if(!pct.HasValue || reset<0 || reset>253402300799 || reset>0 && reset<=now/1000)continue;
+                // A real measured window after discovery is newer evidence than "missing".
+                missingQuotaClis.Remove(client);cliHintApps.Remove(client);presentQuotaClis.Add(client);
                 headerQuotas[client]=new HeaderQuota{Percent=pct.Value,Observed=now,Reset=reset};
             }
         }
@@ -3419,13 +3485,27 @@ namespace MultiToolRelayWidget
             if(quotasTab==null)return;
             var now=NowMs;
             var codex=HeaderQuotaPercent("Codex",now);var gemini=HeaderQuotaPercent("Antigravity",now);
-            var key=codex+"|"+gemini;
+            bool showCodex=!missingQuotaClis.Contains("Codex"),showGemini=!missingQuotaClis.Contains("Antigravity");
+            var key=showCodex+"|"+codex+"|"+showGemini+"|"+gemini;
             if(key.Equals(quotasTab.Tag))return;
             quotasTab.Tag=key;
-            var second=BrandedQuotaRing("Antigravity",gemini);second.Margin=new Thickness(3,0,0,0);
-            quotasTab.Content=Stack(true,BrandedQuotaRing("Codex",codex),second);
-            string name=T("Квоты","Quotas")+" · Codex · "+QuotaPeriod(300)+": "+MeasuredQuotaText(codex,true)+
-                " · Antigravity Gemini · "+QuotaPeriod(300)+": "+MeasuredQuotaText(gemini,true);
+            string name=T("Квоты","Quotas");
+            var marks=Stack(true);
+            if(showCodex){
+                marks.Children.Add(BrandedQuotaRing("Codex",codex));
+                name+=" · Codex · "+QuotaPeriod(300)+": "+MeasuredQuotaText(codex,true);
+            }
+            if(showGemini){
+                var mark=BrandedQuotaRing("Antigravity",gemini);
+                if(showCodex)mark.Margin=new Thickness(3,0,0,0);
+                marks.Children.Add(mark);
+                name+=" · Antigravity Gemini · "+QuotaPeriod(300)+": "+MeasuredQuotaText(gemini,true);
+            }
+            if(!showCodex && !showGemini){
+                var mark=Glyph("gauge",homeQuota?Ink:Dim,18);
+                mark.IsHitTestVisible=false;marks.Children.Add(mark);
+            }
+            quotasTab.Content=marks;
             AutomationProperties.SetName(quotasTab,name);
             AutomationProperties.SetHelpText(quotasTab,T("Откройте «Квоты», чтобы загрузить значения.","Open Quotas to load the values."));
         }
@@ -3442,16 +3522,27 @@ namespace MultiToolRelayWidget
                 var multi=HarnessQuotaCard("MultiTool",MultiToolQuotaProvider());
                 if(multi!=null)harnessHost.Children.Add(multi);
             }
-            if(providers.Count==0){
-                harnessHost.Children.Add(SettingsCard(Paragraph(harnessQuotaPending?
+            if(providers.Count==0 && cliHintApps.Count==0 && presentQuotaClis.Count==0){
+                harnessHost.Children.Add(SettingsCard(Paragraph(harnessQuotaPending || quotaCapabilityPending?
                     T("Читаю квоты…","Reading quotas…"):T("Не удалось получить квоты. Повторю через минуту.",
                     "Quotas unavailable. Retrying in a minute."),13,Dim),"relay-harness-quota-error"));
                 return;
             }
             foreach(string client in new[]{"Codex","Antigravity","OpenCode","T3"}){
                 var provider=providers.Find(p=>GetStr(p,"client","")==client);
-                var card=HarnessQuotaCard(client,provider);
+                var card=missingQuotaClis.Contains(client)?null:HarnessQuotaCard(client,provider);
                 if(card!=null)harnessHost.Children.Add(card);
+                else if(presentQuotaClis.Contains(client)){
+                    var owner=Prefix(Logo(client,16),Label(client,12,Soft),7);
+                    var label=harnessQuotaPending || quotaCapabilityPending || watch.ElapsedMilliseconds>=nextHarnessQuota?
+                        T("Загрузка…","Loading…"):T("Квота недоступна","Quota unavailable");
+                    harnessHost.Children.Add(SettingsCard(Line(owner,Label(label,12,Dim),31),
+                        "relay-quota-cli-unavailable-"+client.ToLowerInvariant()));
+                }
+            }
+            foreach(var client in HeaderQuotaClients){
+                var hint=QuotaCliHint(client);
+                if(hint!=null)harnessHost.Children.Add(hint);
             }
             if(harnessHost.Children.Count==0)
                 harnessHost.Children.Add(SettingsCard(Paragraph(T("Нет доступных квот. Обновлю через минуту.",
@@ -3678,9 +3769,10 @@ namespace MultiToolRelayWidget
         private void Adapter(Dictionary<string,object> input, Action<Dictionary<string,object>> callback)
         {
             if(_demoMode){
-                if(!IsHarnessLivePreview || !AtHarnesses)return;
+                if(!IsHarnessLivePreview)return;
                 string op=GetStr(input,"op","");
-                if(op!="harness_overview" && op!="harness_quotas" && op!="kompik_focus")return;
+                if(op=="harness_quota_capabilities"){if(!IsHome && !AtHarnessQuotas)return;}
+                else if(!AtHarnesses || (op!="harness_overview" && op!="harness_quotas" && op!="kompik_focus"))return;
             }
             ThreadPool.QueueUserWorkItem(delegate {
                 var json=new JavaScriptSerializer {MaxJsonLength=16777216};
@@ -5202,6 +5294,7 @@ namespace MultiToolRelayWidget
             var quotaClock=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(1250)};
             quotaClock.Tick+=delegate {
                 if(!_win.IsVisible){HideModelQuotaHover();return;}
+                if(IsHome)PollQuotaCapabilities();
                 if(IsHome || homeQuota){ReadQuotasIfDue();PaintQuotaTab();if(IsHome)DrawQuotas(snap);}
             };
             quotaClock.Start();

@@ -177,6 +177,37 @@ PROBE = r"""
                                 if(HeaderQuotaPercent("Antigravity",sampleClock+120001).HasValue)
                                     throw new Exception("quota without a reset did not expire");
                                 headerQuotas.Clear();PaintQuotaTab();
+                                Action<string,string,object,object> observeCapability=delegate(string codexCli,string agyCli,object codexApp,object agyApp){
+                                    AcceptQuotaCapabilities(new Dictionary<string,object>{{"capabilities",new object[]{
+                                        new Dictionary<string,object>{{"client","Codex"},{"cli",codexCli},{"desktop",codexApp}},
+                                        new Dictionary<string,object>{{"client","Antigravity"},{"cli",agyCli},{"desktop",agyApp}}
+                                    }}});
+                                    PaintQuotaTab();
+                                };
+                                var sameQuotaButton=quotasTab;
+                                observeCapability("present","missing",true,true);
+                                var oneBrand=(StackPanel)quotasTab.Content;
+                                if(quotasTab!=sameQuotaButton || oneBrand.Children.Count!=1 ||
+                                   ((Image)((Grid)oneBrand.Children[0]).Children[1]).Source!=logos["codex"] ||
+                                   QuotaCliHint("Codex")!=null || QuotaCliHint("Antigravity")==null ||
+                                   widgetPart(QuotaCliHint("Antigravity"),"relay-quota-cli-guide-antigravity")==null)
+                                    throw new Exception("CLI present / absent did not affect the exact provider and optional hint");
+                                observeCapability("missing","missing",false,null);
+                                var genericQuota=(StackPanel)quotasTab.Content;
+                                if(quotasTab!=sameQuotaButton || quotasTab.MinWidth!=63 || genericQuota.Children.Count!=1 ||
+                                   !(genericQuota.Children[0] is Canvas) || QuotaCliHint("Antigravity")!=null || QuotaCliHint("Codex")!=null ||
+                                   AutomationProperties.GetName(quotasTab)!=T("Квоты","Quotas"))
+                                    throw new Exception("both missing must leave one generic navigation target, with no absent-desktop offers");
+                                observeCapability("missing","present","true",true);
+                                if(QuotaCliHint("Codex")!=null || QuotaCliHint("Antigravity")!=null)
+                                    throw new Exception("non-Boolean Desktop result or present CLI caused an install offer");
+                                observeCapability("missing","unknown",true,null);
+                                if(QuotaCliHint("Codex")==null || QuotaCliHint("Antigravity")!=null)
+                                    throw new Exception("verified Desktop without CLI lost its optional guide");
+                                AcceptQuotaCapabilities(null);PaintQuotaTab();
+                                if(((StackPanel)quotasTab.Content).Children.Count!=2 || QuotaCliHint("Codex")!=null ||
+                                    QuotaCliHint("Antigravity")!=null)
+                                    throw new Exception("unknown capability became absence or reused a stale installation hint");
                                 hoverProbe(CreateButtonTemplate(),true,false);
                                 hoverProbe(CreateButtonTemplate(8,false),false,false);
                                 hoverProbe(CreateButtonTemplate(16,false),false,false);

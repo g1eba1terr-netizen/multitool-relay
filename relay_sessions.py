@@ -993,15 +993,64 @@ def conversation_origins(client, sid):
         return []
 
 
+def codex_desktop_installed():
+    """Check the current user's registered OpenAI Codex MSIX family only."""
+    if os.name != "nt":
+        return None
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    # No package names, install directories or registry dumps are read into UI.
+    try:
+        get_packages = ct.WinDLL("kernel32", use_last_error=True).GetPackagesByPackageFamily
+        get_packages.argtypes = [wt.LPCWSTR, ct.POINTER(wt.UINT), ct.POINTER(wt.LPWSTR),
+                                 ct.POINTER(wt.UINT), wt.LPWSTR]
+        get_packages.restype = wt.LONG
+        count, length = wt.UINT(), wt.UINT()
+        status = get_packages("OpenAI.Codex_2p2nqsd0c76g0", ct.byref(count), None, ct.byref(length), None)
+        if status == 0:
+            return count.value > 0
+        if status == 122 and count.value > 0:  # ERROR_INSUFFICIENT_BUFFER: package found.
+            return True
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def quota_capabilities(source):
+    """Report the exact existing resolver's result, not command-line sign-in."""
+    config = (("Codex", "relay_codex", "_codex_exe", codex_desktop_installed),
+              ("Antigravity", "relay_antigravity_quota", "_launcher",
+               lambda: bool(source._load("relay_antigravity")._installations())))
+    providers = []
+    for name, module, resolver, desktop_check in config:
+        cli, desktop = "unknown", None
+        if os.name == "nt":
+            try:
+                cli = "missing" if getattr(source._load(module), resolver)() is None else "present"
+            except Exception:
+                pass
+            if cli == "missing":
+                try:
+                    result = desktop_check()
+                    desktop = result if type(result) is bool else None
+                except Exception:
+                    pass
+        providers.append(dict(client=name, cli=cli, desktop=desktop))
+    return dict(capabilities=providers)
+
+
 def handle(req):
     op=req["op"]
     if op=="list":
         return board()
-    if op in ("harness_overview","harness_quotas"):
+    if op in ("harness_overview","harness_quotas","harness_quota_capabilities"):
         import importlib.util
         spec = importlib.util.spec_from_file_location("relay_harness_overview", ROOT / "relay_harness_overview.py")
         source = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(source)
+        if op=="harness_quota_capabilities":
+            return quota_capabilities(source)
         return (source.read_quotas(sys.modules[__name__]) if op=="harness_quotas" else source.read_overview(sys.modules[__name__]))
     if op=="kompik_list":
         return kompik_list()
