@@ -425,12 +425,15 @@ def main():
         providers[provider_id]={
           "name":"MultiTool Relay","package":"@opencode/ai/providers/openai-compatible",
           "settings":{"baseURL":endpoint,"apiKey":keyref,"headers":{"X-Relay-Harness":"OpenCode"}},
-          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image","pdf"],"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
+          "models":{m:{"name":n,"capabilities":{"tools":True,"input":["text","image","pdf"],"output":["text"],**({"reasoning":{"supported":True,"effort":list(levels[m])}} if m in levels else {})},"limit":{"context":512000 if m=="deepseek-v4.1-flash" else 65536,"output":8192}, "variants":[{"id":x,"headers":{"X-MultiTool-Variant":x}} for x in levels.get(m,())]} for m,n in [
               ("deepseek-v4.1-flash","MultiTool DeepSeek V4.1 Flash"),
               ("deepseek-v4-flash","MultiTool DeepSeek V4 Flash"), ("gigachat-4","MultiTool GigaChat 4"), ("gigachat-4-moa","MultiTool GigaChat 4 MoA")]}
         }
         for model,new_model in providers[provider_id]["models"].items():
             limit=saved_limits.get(model)
+            # Promote the exact old stock limit; keep customized windows and reservations.
+            if model=="deepseek-v4.1-flash" and limit=={"context":65536,"output":8192}:
+                continue
             if isinstance(limit,dict):
                 candidate={k:v for k,v in limit.items() if k in {"context","input","output"} and type(v) is int and v>0}
                 merged={**new_model["limit"],**candidate}

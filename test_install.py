@@ -90,6 +90,9 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert (root/'enabled').is_file() and (root/'widget.ps1').is_file()
     for module in ('widget.ps1', 'widget-icons.json', 'relay_sessions.py', 'relay_harness_overview.py','relay_t3_native.py','relay_antigravity.py','relay_antigravity_activity.py','relay_codex.py','relay_antigravity_quota.py','relay_opencode_quota.py'):
         assert (root/module).read_bytes()==(src/module).read_bytes()
+    assert a['providers']['multitool-local']['models']['deepseek-v4.1-flash']['limit']=={'context':512000,'output':8192}
+    for model in ('deepseek-v4-flash','gigachat-4','gigachat-4-moa'):
+        assert a['providers']['multitool-local']['models'][model]['limit']=={'context':65536,'output':8192}
     print('PASS clean installation',flush=True)
     if len(sys.argv)>1:
         check_opencode_cli(Path(sys.argv[1]).resolve(strict=True),home,root,env)
@@ -98,6 +101,19 @@ with tempfile.TemporaryDirectory(prefix="mt-r7-install-") as d:
     assert (root/'rollback-local.json').read_bytes()==journal
     assert len(read(multi)['plugin'])==2
     print('PASS repeat installation without duplicate or new backup',flush=True)
+    model = 'deepseek-v4.1-flash'
+    a = read(oc)
+    a['providers']['multitool-local']['models'][model]['limit']={'context':65536,'output':8192}
+    write(oc,a)
+    run()
+    assert read(oc)['providers']['multitool-local']['models'][model]['limit']=={'context':512000,'output':8192}
+    a = read(oc)
+    a['providers']['multitool-local']['models'][model]['limit']={'context':128000,'output':8192}
+    write(oc,a)
+    run()
+    assert read(oc)['providers']['multitool-local']['models'][model]['limit']=={'context':128000,'output':8192}
+    print('PASS stock profile migration changes only V4.1 and preserves explicit context overrides',flush=True)
+    a = read(oc)
     a['providers']['multitool-local']['models']['deepseek-v4.1-flash']['limit']={'context':524288,'input':516096,'output':8192}
     a['providers']['multitool-local']['models']['gigachat-4']['limit']={'context':180000,'input':171808,'output':8192}
     write(oc,a)

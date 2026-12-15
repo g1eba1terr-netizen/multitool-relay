@@ -1165,6 +1165,7 @@ namespace MultiToolRelayWidget
             if(!IsHome){cards=null;sessionScroll=null;meterLogo=null;queueBadge=null;queueCount=null;quotaBadge=null;quotaRows=null;quotaOptions=null;quotaHint=null;}
             if(_isExpanded){mini=null;miniAvatar=null;}
             headerAvatar=null;headerAvatarKey="";
+            contextStrip=null;
             if(!AtDetail){chat=null;allowDecision=denyDecision=null;}
             // The avatar keeps the same pivot on all pages. Extra inset belongs to
             // the inner page, not to the movable edge of the window.
@@ -2248,7 +2249,7 @@ namespace MultiToolRelayWidget
 
         // Unpackaged widgets can read public release tags only. Only an installed
         // matching Setup can verify signed manifests or change the installation.
-        private const string WidgetVersion="0.1.0-beta.9";
+        private const string WidgetVersion="0.1.0-beta.10";
         private const string ReleasePage="https://github.com/g1eba1terr-netizen/multitool-relay/releases";
         private volatile bool autoUpdate;
         private bool notifyUpdates=true, supportsUpdates, checkingUpdate;
@@ -3227,6 +3228,166 @@ namespace MultiToolRelayWidget
             return normalized.Substring(1+Math.Max(normalized.LastIndexOf('\\'),normalized.LastIndexOf('/')));
         }
 
+
+        // This is the last measured window of ONE turn, not the conversation's
+        // token bill. Unknown halves stay unknown, never a zero or a guessed %.
+        private const double ContextExtra=37; // 46 DIP row less 9 DIP of path padding.
+        private sealed class ContextStrip
+        {
+            public string Key,Revision;
+            public long Stamp,ConfirmUntil;
+            public bool Supported,T3Hint;
+            public TextBlock Amount,Percent,Hint;
+            public Border Track,Fill;
+            public Button Action;
+        }
+        private sealed class CompactReceipt
+        {
+            public long Stamp;
+            public bool Pending,Retryable;
+            public string Note;
+        }
+        private ContextStrip contextStrip;
+        private readonly Dictionary<string,CompactReceipt> compactReceipts=new Dictionary<string,CompactReceipt>();
+        private FrameworkElement ChatContext(Dictionary<string,object> session)
+        {
+            var row=contextStrip=new ContextStrip{Key=Identity(session)};
+            row.Amount=Label(T("Загрузка…","Loading…"),12,Soft);
+            row.Percent=Label("",12,Mint,true);
+            row.Percent.Margin=new Thickness(8,0,0,0);
+            row.Fill=new Border{CornerRadius=new CornerRadius(2),Background=Mint};
+            row.Track=Box(row.Fill,Edge,2,new Thickness(0));
+            row.Track.Height=4;row.Track.VerticalAlignment=VerticalAlignment.Center;
+            row.Track.Visibility=Visibility.Hidden;
+            var top=Prefix(Label(T("Контекст","Context"),12,Ink,true),Line(row.Track,row.Percent,18),9);
+            var values=Stack(false,top,row.Amount);
+            values.VerticalAlignment=VerticalAlignment.Center;
+            row.Hint=Label("",12,Dim);row.Hint.TextAlignment=TextAlignment.Right;
+            row.Action=ActionButton(T("Сжать","Compact"),delegate{CompactChat(row);},Lavender);
+            row.Action.Visibility=Visibility.Collapsed;row.Action.Background=Layer;
+            row.Action.Width=82;row.Action.Height=28;row.Action.Padding=new Thickness(4,0,4,0);
+            var commands=Stack(true,row.Hint,row.Action);
+            commands.Margin=new Thickness(12,0,0,0);
+            var line=Line(values,commands,46);
+            line.Margin=new Thickness(2,0,2,0);
+            AutomationProperties.SetAutomationId(line,"relay-chat-context");
+            AutomationProperties.SetAutomationId(row.Amount,"relay-context-amount");
+            AutomationProperties.SetAutomationId(row.Percent,"relay-context-percent");
+            AutomationProperties.SetAutomationId(row.Action,"relay-context-compact");
+            AutomationProperties.SetAutomationId(row.Hint,"relay-context-hint");
+            return line;
+        }
+        private static int? ContextCount(Dictionary<string,object> data,string key,int min)
+        {
+            object n;
+            if(data==null || !data.TryGetValue(key,out n) || !(n is int || n is long))return null;
+            long value=Convert.ToInt64(n);
+            return value>=min && value<=Int32.MaxValue?(int?)value:null;
+        }
+        private void UpdateChatContext(Dictionary<string,object> session,Dictionary<string,object> result)
+        {
+            var row=contextStrip;
+            if(!AtDetail || row==null || row.Key!=Identity(session) || row.Key!=Identity(focused) ||
+                Stamp(session)!=Stamp(focused) || GetStr(session,"model","")!=GetStr(focused,"model","") ||
+                GetStr(session,"path","")!=GetStr(focused,"path",""))return;
+            var data=result==null || result.ContainsKey("error")?null:GetDict(result,"context");
+            bool oc=GetStr(session,"client","")=="OpenCode";
+            if(GetStr(data,"source","")!=(oc?"OpenCode":"T3/OpenCode"))data=null;
+            int? used=ContextCount(data,"used",0),limit=ContextCount(data,"limit",1);
+            bool measured=used.HasValue && limit.HasValue;
+            string revision=GetStr(data,"compact_revision","");
+            bool supported=oc && used.HasValue && data.ContainsKey("can_compact") && true.Equals(data["can_compact"]) &&
+                System.Text.RegularExpressions.Regex.IsMatch(revision,@"\A[0-9a-f]{64}\z");
+            if(row.Stamp!=Stamp(session) || row.Revision!=revision || !supported)row.ConfirmUntil=0;
+            row.Stamp=Stamp(session);row.Revision=revision;row.Supported=supported;
+            row.T3Hint=GetStr(session,"client","")=="T3" && GetStr(data,"source","")=="T3/OpenCode";
+            string units=T(" ток."," tokens");
+            row.Amount.Text=measured?TokenCount(used.Value)+" / "+TokenCount(limit.Value)+units:
+                used.HasValue?T("Занято: ","Used: ")+TokenCount(used.Value)+units:
+                limit.HasValue?T("Лимит: ","Limit: ")+TokenCount(limit.Value)+units:T("Нет данных","Unavailable");
+            AutomationProperties.SetHelpText(row.Amount,T("Контекст последнего шага: ","Last step context: ")+row.Amount.Text);
+            row.Track.Visibility=measured?Visibility.Visible:Visibility.Hidden;
+            row.Percent.Text="";
+            if(measured){
+                double pct=100.0*used.Value/limit.Value;
+                row.Percent.Text=pct>0 && pct<1?"<1%":pct>99 && pct<100?">99%":
+                    pct>100 && pct<101?">100%":QuotaText(pct);
+                row.Fill.Background=row.Percent.Foreground=pct>=90?Rose:pct>=75?Amber:Mint;
+                row.Fill.RenderTransform=new ScaleTransform(Math.Min(1,pct/100),1);
+            }
+            CompactReceipt receipt;
+            // A preflight rejection may be retried after a fresh read. Keep a
+            // queued/ambiguous submission locked until another completed turn.
+            if(compactReceipts.TryGetValue(row.Key,out receipt) && !receipt.Pending && data!=null &&
+                (receipt.Retryable || row.Stamp>receipt.Stamp && GetStr(session,"state","")=="done"))
+                compactReceipts.Remove(row.Key);
+            RefreshContextAction();
+        }
+        private bool CompactReady(ContextStrip row)
+        {
+            if(row==null || row!=contextStrip || !AtDetail || !row.Supported || syncFailed || acting ||
+                readingGeneration==generation || deferredReadGeneration==generation || compactReceipts.ContainsKey(row.Key) ||
+                row.Key!=Identity(focused) || row.Stamp!=Stamp(focused) || GetStr(focused,"client","")!="OpenCode" ||
+                GetStr(focused,"state","")!="done" || GetDict(focused,"request")!=null || IsNativeRow(focused) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(GetStr(focused,"id",""),@"\Ases_[A-Za-z0-9_-]{1,120}\z"))return false;
+            var matches=GetList(board,"sessions").FindAll(x=>Identity(x)==row.Key);
+            if(matches.Count!=1)return false;
+            var item=matches[0];
+            return GetStr(item,"state","")=="done" && Stamp(item)==row.Stamp && GetDict(item,"request")==null &&
+                !IsNativeRow(item) && !true.Equals(item.ContainsKey("read_only")?item["read_only"]:null) &&
+                GetStr(item,"model","")==GetStr(focused,"model","") && GetStr(item,"path","")==GetStr(focused,"path","");
+        }
+        private void RefreshContextAction()
+        {
+            var row=contextStrip;
+            if(row==null || !AtDetail || row.Key!=Identity(focused))return;
+            bool ready=CompactReady(row);
+            if(!row.Supported || row.Stamp!=Stamp(focused) || GetStr(focused,"state","")!="done" ||
+                watch.ElapsedMilliseconds>=row.ConfirmUntil)row.ConfirmUntil=0;
+            bool confirm=row.ConfirmUntil>0;
+            string label=confirm?T("Да, сжать","Confirm"):T("Сжать","Compact");
+            bool rechecking=row.Supported && readingGeneration==generation && !compactReceipts.ContainsKey(row.Key) &&
+                GetStr(focused,"state","")=="done";
+            row.Action.Visibility=Visible(ready || rechecking);row.Action.IsEnabled=ready;
+            row.Action.Content=label;row.Action.Foreground=confirm?Amber:Lavender;
+            AutomationProperties.SetName(row.Action,confirm?T("Подтвердить сжатие в OpenCode","Confirm compaction in OpenCode"):
+                T("Сжать контекст в OpenCode","Compact context in OpenCode"));
+            CompactReceipt receipt;
+            row.Hint.Text=row.T3Hint?T("/compact в T3","/compact in T3"):
+                compactReceipts.TryGetValue(row.Key,out receipt)?receipt.Note:
+                GetStr(focused,"state","")=="running"?T("В работе","Running"):"";
+            row.Hint.Visibility=Visible(row.Hint.Text!="");
+        }
+        private void CompactChat(ContextStrip row)
+        {
+            if(_demoMode || !CompactReady(row))return;
+            if(row.ConfirmUntil<=watch.ElapsedMilliseconds){
+                row.ConfirmUntil=watch.ElapsedMilliseconds+5000;
+                RefreshContextAction();return;
+            }
+            // A queue receipt is not completion. Keep a per-chat guard across
+            // navigation and uncertain timeouts; never submit again on a poll.
+            var receipt=new CompactReceipt{Stamp=row.Stamp,Pending=true,Note=T("Отправка…","Sending…")};
+            compactReceipts[row.Key]=receipt;
+            RefreshContextAction();
+            Adapter(new Dictionary<string,object>{{"op","compact"},{"client","OpenCode"},{"id",focused["id"]},{"revision",row.Revision}},
+                delegate(Dictionary<string,object> result){
+                    receipt.Pending=false;
+                    bool accepted=result!=null && !result.ContainsKey("error") &&
+                        result.ContainsKey("requested") && true.Equals(result["requested"]);
+                    string error=GetStr(result,"error","");
+                    receipt.Retryable=error=="busy" || error=="stale" || error=="unsupported";
+                    receipt.Note=accepted?T("Сжатие в очереди\nПродолжи в OpenCode","Compaction queued\nContinue in OpenCode"):
+                        error=="busy"?T("Чат занят","Chat is busy"):
+                        error=="stale"?T("Откройте заново","Reopen chat"):
+                        error=="unsupported"?T("Недоступно","Not supported"):
+                        error=="unavailable"?T("Нет связи","Unavailable"):
+                        T("Не подтверждено","Unconfirmed");
+                    nextSync=0;
+                    if(contextStrip!=null && contextStrip.Key==row.Key)RefreshContextAction();
+                });
+        }
+
         private RichTextBox chat;
         private string rendered="";
         private int readingGeneration=-1,deferredReadGeneration=-1;
@@ -3293,14 +3454,18 @@ namespace MultiToolRelayWidget
                 body.Children.Add(choices);
                 return;
             }
-            chat=new RichTextBox{Height=Fit(560,135),Background=Clear,BorderThickness=new Thickness(0),
+            // Keep one fixed slot above the transcript. Metadata updates never
+            // rebuild the page, change scroll offsets or move the avatar.
+            path.Margin=new Thickness(2,0,2,2);
+            body.Children.Add(ChatContext(s));
+            chat=new RichTextBox{Height=Fit(560,135+ContextExtra),Background=Clear,BorderThickness=new Thickness(0),
                 SelectionBrush=Accent,Foreground=Ink,IsReadOnly=true,IsDocumentEnabled=true,IsUndoEnabled=false,FontSize=15,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
             System.Windows.Automation.AutomationProperties.SetName(chat,T("Диалог сессии","Session conversation"));
             var view=chat;
             Action sizeChat=delegate{
                 if(view!=chat)return;
-                double reserve=Math.Max(135,86+title.ActualHeight+path.ActualHeight)+(state=="failed"?24:0);
+                double reserve=Math.Max(135,86+title.ActualHeight+path.ActualHeight)+ContextExtra+(state=="failed"?24:0);
                 var height=Fit(560,reserve);
                 if(Math.Abs(view.Height-height)>.5)view.Height=height;
             };
@@ -3453,6 +3618,7 @@ namespace MultiToolRelayWidget
             Action<Dictionary<string,object>> done=delegate(Dictionary<string,object> result){
                 if(token!=generation || !AtDetail || chat==null)return;
                 readingGeneration=-1;
+                UpdateChatContext(s,result);
                 if(result!=null && result.ContainsKey("relay_origins")){
                     chatOrigins.Clear();
                     var ids=result["relay_origins"] as IList;
@@ -4144,7 +4310,7 @@ namespace MultiToolRelayWidget
                     if(homeBusy!=busy || homeOffline!=connectionLost)DrawCards();
                     Footer(state,tint,name,timer,queued);UpdateTimers();
                 }
-                else if(AtDetail)UpdateRelayThoughts();
+                else if(AtDetail){UpdateRelayThoughts();RefreshContextAction();}
             } else if(streamView) {
                 var stats=GetDict(snap,"stats");
                 if(!offline && busy && !stalled && !retry && GetStr(GetDict(snap,"live"),"text","")=="" && GetStr(GetDict(snap,"live"),"reasoning","")!="") state=T("Размышляет","Thinking");

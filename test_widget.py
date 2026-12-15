@@ -1231,7 +1231,127 @@ PROBE = r"""
                                 if(focused!=items[3] || new TextRange(chat.Document.ContentStart,chat.Document.ContentEnd).Text.Contains("Must not leak"))
                                     throw new Exception("deferred refresh leaked into another session");
                                 items[0]["state"]="ask";_hasCustomPos=true;_customX=300;_customY=18;expandedAnchor=null;
-                                testWorkArea=new Rect(0,0,344,490);Inspect(items[0]);
+                                testWorkArea=new Rect(0,0,344,490);
+                                // Isolated read and adapter fixtures: no process or network call.
+                                {
+                                    var savedBoard=board;
+                                    var target=new Dictionary<string,object>(items[3]);
+                                    target["id"]="ses_context_test";target["state"]="done";target["updated"]=NowMs;
+                                    board=new Dictionary<string,object>{{"sessions",new object[]{target}}};
+                                    testContext=new Dictionary<string,object>{{"source","OpenCode"},{"used",6425},{"limit",128000},
+                                        {"can_compact",true},{"compact_revision",new string('a',64)}};
+                                    Inspect(target);
+                                    var strip=contextStrip;
+                                    if(strip==null || strip.Percent.Text!="5%" || strip.Track.Visibility!=Visibility.Visible ||
+                                        !strip.Amount.Text.Contains(TokenCount(6425)+" / "+TokenCount(128000)) ||
+                                        strip.Action.Visibility!=Visibility.Visible || !strip.Action.IsEnabled)
+                                        throw new Exception("missing measured OpenCode context");
+                                    Action measureContext=delegate{
+                                        _win.UpdateLayout();
+                                        foreach(var el in new FrameworkElement[]{contextStrip.Amount,contextStrip.Hint,contextStrip.Action}){
+                                            if(el.Visibility!=Visibility.Visible)continue;
+                                            Point pt=el.TranslatePoint(new Point(),body);
+                                            if(pt.X< -1 || pt.X+el.ActualWidth>body.ActualWidth+1 ||
+                                                el.ActualWidth<=0 || el.ActualHeight<=0)
+                                                throw new Exception("context clipped at "+body.ActualWidth);
+                                            var txt=el as TextBlock;
+                                            var sample=new TextBlock{
+                                                Text=txt!=null?txt.Text:contextStrip.Action.Content.ToString(),
+                                                FontFamily=txt!=null?txt.FontFamily:contextStrip.Action.FontFamily,
+                                                FontWeight=txt!=null?txt.FontWeight:contextStrip.Action.FontWeight,
+                                                FontSize=txt!=null?txt.FontSize:contextStrip.Action.FontSize};
+                                            sample.Measure(new Size(Double.PositiveInfinity,Double.PositiveInfinity));
+                                            if(sample.DesiredSize.Width+(txt!=null?0:10)>el.ActualWidth+1 ||
+                                                sample.DesiredSize.Height>el.ActualHeight+1)
+                                                throw new Exception("context text clipped: "+sample.Text+" at "+el.ActualWidth);
+                                        }
+                                        if(panelScroll.ScrollableWidth>1 || panelScroll.ScrollableHeight>1)
+                                            throw new Exception("extra transcript scrollbar for context");
+                                    };
+                                    measureContext();
+                                    double chatTop=chat.TranslatePoint(new Point(),body).Y;
+                                    var sameTurn=chat.Document.Blocks.LastBlock;
+                                    click(strip.Action);
+                                    if(strip.ConfirmUntil!=0 || compactReceipts.Count!=0)
+                                        throw new Exception("demo compaction was not isolated");
+                                    foreach(object invalid in new object[]{null,false,0,-1,"128000",1.5,2147483648L}){
+                                        testContext["limit"]=invalid;ReadMessages();
+                                        if(strip.Percent.Text!="" || strip.Track.Visibility==Visibility.Visible ||
+                                            !strip.Amount.Text.Contains(TokenCount(6425)))
+                                            throw new Exception("made up limit or lost valid used count");
+                                    }
+                                    testContext["limit"]=128000;testContext["used"]=null;ReadMessages();
+                                    if(strip.Percent.Text!="" || strip.Action.IsEnabled || !strip.Amount.Text.Contains(TokenCount(128000)))
+                                        throw new Exception("missing usage cannot be zero or compactable");
+                                    testContext["used"]=0;ReadMessages();
+                                    if(strip.Percent.Text!="0%")throw new Exception("lost real zero context");
+                                    testContext["used"]=1;ReadMessages();
+                                    if(strip.Percent.Text!="<1%")throw new Exception("rounded nonzero usage to zero");
+                                    testContext["used"]=6425;testContext["can_compact"]="true";ReadMessages();
+                                    if(strip.Action.IsEnabled)throw new Exception("non-boolean capability accepted");
+                                    testContext["can_compact"]=true;testContext.Remove("compact_revision");ReadMessages();
+                                    if(strip.Action.IsEnabled)throw new Exception("missing revision accepted");
+                                    testContext["compact_revision"]=new string('b',64);ReadMessages();
+                                    if(chat.Document.Blocks.LastBlock!=sameTurn || Math.Abs(chatTop-chat.TranslatePoint(new Point(),body).Y)>.5)
+                                        throw new Exception("a metrics-only poll rebuilt or moved the chat");
+                                    int compactCalls=0;
+                                    Action<Dictionary<string,object>> completeCompact=null;
+                                    testCompactRpc=delegate(Dictionary<string,object> command,Action<Dictionary<string,object>> deliver){
+                                        if(GetStr(command,"op","")!="compact" || GetStr(command,"client","")!="OpenCode" ||
+                                            GetStr(command,"id","")!="ses_context_test" ||
+                                            GetStr(command,"revision","")!=GetStr(testContext,"compact_revision","") || command.Count!=4)
+                                            throw new Exception("compaction targeted wrong chat or revision");
+                                        ++compactCalls;completeCompact=deliver;
+                                    };
+                                    click(strip.Action);ReadMessages();
+                                    if(strip.ConfirmUntil==0 || compactCalls!=0)throw new Exception("poll cleared manual confirmation");
+                                    measureContext();
+                                    testContext["compact_revision"]=new string('c',64);ReadMessages();
+                                    if(strip.ConfirmUntil!=0)throw new Exception("confirmation survived a revision change");
+                                    click(strip.Action);target["state"]="running";RefreshContextAction();
+                                    CompactChat(strip);target["state"]="done";RefreshContextAction();
+                                    if(compactCalls!=0 || strip.ConfirmUntil!=0)throw new Exception("compact ran while busy");
+                                    board["sessions"]=new object[0];CompactChat(strip);
+                                    if(strip.ConfirmUntil!=0 || compactCalls!=0)throw new Exception("compact targeted missing chat");
+                                    board["sessions"]=new object[]{target};RefreshContextAction();
+                                    foreach(string compactError in new[]{"busy","stale","unsupported"}){
+                                        click(strip.Action);click(strip.Action);
+                                        if(completeCompact==null || strip.Action.IsEnabled)throw new Exception("compact submission guard");
+                                        completeCompact(new Dictionary<string,object>{{"error",compactError}});
+                                        completeCompact=null;
+                                        if(strip.Hint.Text=="")throw new Exception("failure not surfaced");
+                                        ReadMessages();
+                                        if(!strip.Action.IsEnabled)throw new Exception("preflight rejection locked a confirmed retry");
+                                    }
+                                    click(strip.Action);click(strip.Action);CompactChat(strip);
+                                    if(compactCalls!=4 || strip.Action.IsEnabled)throw new Exception("duplicate queue request");
+                                    completeCompact(new Dictionary<string,object>{{"requested",true}});
+                                    if(!strip.Hint.Text.Contains(T("в очереди","queued")) || !strip.Hint.Text.Contains("OpenCode") ||
+                                        strip.Action.IsEnabled)throw new Exception("receipt mistaken for completion");
+                                    measureContext();
+                                    Inspect(target);CompactChat(strip);CompactChat(contextStrip);
+                                    if(compactCalls!=4 || contextStrip.Action.IsEnabled)throw new Exception("navigation lost queue guard");
+                                    target["updated"]=Stamp(target)+1000;testContext["compact_revision"]=new string('d',64);ReadMessages();
+                                    if(!contextStrip.Action.IsEnabled)throw new Exception("new turn failed to release compact lock");
+                                    click(contextStrip.Action);click(contextStrip.Action);
+                                    testContext=new Dictionary<string,object>{{"source","T3/OpenCode"},{"used",13547},{"limit",128000},{"can_compact",true}};
+                                    board=savedBoard;Inspect(items[2]);completeCompact(new Dictionary<string,object>{{"error","timeout"}});
+                                    if(contextStrip.Action.IsEnabled || contextStrip.Action.Visibility!=Visibility.Collapsed ||
+                                        !contextStrip.Hint.Text.Contains("/compact") || contextStrip.Percent.Text!="11%" ||
+                                        !contextStrip.Amount.Text.Contains(TokenCount(13547)))
+                                        throw new Exception("T3 must be a command hint, not an action or an old receipt");
+                                    measureContext();
+                                    testContext["source"]="Other";ReadMessages();
+                                    if(contextStrip.Hint.Text.Contains("/compact"))throw new Exception("wrong T3 provider command hint");
+                                    board=new Dictionary<string,object>{{"sessions",new object[]{target}}};
+                                    testContext=new Dictionary<string,object>{{"source","OpenCode"},{"used",6425},{"limit",128000},
+                                        {"can_compact",true},{"compact_revision",new string('d',64)}};
+                                    Inspect(target);ReadMessages();CompactChat(contextStrip);
+                                    if(compactCalls!=5 || contextStrip.Action.IsEnabled || contextStrip.Hint.Text!=T("Не подтверждено","Unconfirmed"))
+                                        throw new Exception("timeout allowed a duplicate submission");
+                                    compactReceipts.Clear();testCompactRpc=null;testContext=null;board=savedBoard;
+                                }
+                                Inspect(items[0]);
                                 break;
                             case 10:
                             case 11:
@@ -1531,6 +1651,23 @@ def run():
     source = source.replace("private Rect WorkArea()", "private Rect? testWorkArea; private Rect WorkArea()")
     source = source.replace("var primary=SystemParameters.WorkArea;",
                             "if(testWorkArea.HasValue)return testWorkArea.Value;var primary=SystemParameters.WorkArea;")
+    # Inject a callback-only fake compact adapter in this isolated copy.
+    # A production -Demo never enables compaction; probe the guard before opting in.
+    source = source.replace("private ContextStrip contextStrip;", """
+        private Dictionary<string,object> testContext;
+        private Action<Dictionary<string,object>,Action<Dictionary<string,object>>> testCompactRpc;
+        private ContextStrip contextStrip;""")
+    source = source.replace("if(_demoMode || !CompactReady(row))return;",
+                            "if((_demoMode && testCompactRpc==null) || !CompactReady(row))return;")
+    source = source.replace("                UpdateChatContext(s,result);", """
+                if(testContext!=null)result["context"]=testContext;
+                UpdateChatContext(s,result);""")
+    adapter = "private void Adapter(Dictionary<string,object> input, Action<Dictionary<string,object>> callback)\n        {"
+    source = source.replace(adapter, adapter + """
+            if(GetStr(input,"op","")=="compact"){
+                if(!_demoMode || testCompactRpc==null)throw new Exception("live adapter entered test");
+                testCompactRpc(input,callback);return;
+            }""")
     start = source.index("timer.Tick+=delegate { timer.Stop(); CaptureWindowPng")
     end = source.index("timer.Start();", start)
     with tempfile.TemporaryDirectory() as folder:

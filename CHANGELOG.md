@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.10 · 2026-12-15
+
+- Extend the existing Windows widget with unified history and quotas for OpenCode, T3, Codex and Antigravity, wherever the application exposes real data.
+- Show verified per-chat context separately from total token usage and account quotas. Relay does not invent context counts or rewrite chat history.
+- Use OpenCode native compaction for supported sessions. For T3, use native `/compact` in the owning chat.
+- Default DeepSeek V4.1 Flash to a 512,000-token window and migrate the exact legacy stock setting. Preserve customized limits and leave other models unchanged.
+
 ## 0.1.0-beta.9 · 2026-12-13
 
 - Match the tray context menu to the widget and remove tray shortcut hints without disabling the shortcut.

@@ -1,11 +1,12 @@
 """Relay's Windows widget adapter. One request via stdin, one JSON result via stdout.
 
 Read the T3 projection and query the OpenCode CLI. A decision on a still-pending
-OpenCode or T3 permission is the only write. No prompts, background server or cache.
+OpenCode or T3 permission decision or an explicit OpenCode compaction is the only write.
 """
 import concurrent.futures
 import datetime
 import json
+import hashlib
 import os
 import re
 import sqlite3
@@ -14,6 +15,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent
 T3 = Path(os.environ.get("T3CODE_HOME", Path.home() / ".t3"))
@@ -84,8 +86,8 @@ def command(args):
     return data
 
 
-def api(path, body=None):
-    args = [str(executable()), "api", "GET" if body is None else "POST", "/api/" + path]
+def api(path, body=None, *, trusted_cli=None):
+    args = [str(trusted_cli or executable()), "api", "GET" if body is None else "POST", "/api/" + path]
     if body is not None:
         args += ["--data", json.dumps(body, ensure_ascii=False)]
     result = command(args)
@@ -617,8 +619,235 @@ def text_parts(parts, kinds):
     return "\n".join(out)
 
 
-def transcript(client, sid):
+# Compaction is a native write. Pin the known Authenticode-verified
+# Windows OpenCode 2.5.1-x64 CLI; a new release must be verified before enabling.
+COMPACT_CLI_SHA256 = frozenset({
+    "435545fa956faebbe10314a73258dc50100a0f7420d3868c9e54254fea4e6e37",
+})
+
+
+def compact_cli():
+    binary = executable()
+    with binary.open("rb") as file:
+        fingerprint = hashlib.file_digest(file, "sha256").hexdigest()
+    return binary if fingerprint in COMPACT_CLI_SHA256 else None
+
+
+def context_count(value, minimum=0):
+    return value if type(value) is int and minimum <= value <= 2147483647 else None
+
+
+def context_record(source, used=None, limit=None, can_compact=False):
+    return dict(used=context_count(used), limit=context_count(limit, 1),
+                source=source, can_compact=bool(can_compact))
+
+
+def native_model_id(model):
+    if not isinstance(model, dict):
+        return None
+    value = model.get("id") or model.get("modelID")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def open_context_used(messages, sid, model, minimum_completed=0):
+    # OpenCode v2 projects messages newest first. Never reuse an older
+    # assistant when a newer assistant failed or did not report usage.
+    selected = native_model_id(model)
+    if selected is None or not isinstance(messages, list):
+        return None
+    for item in messages:
+        if not isinstance(item, dict) or item.get("sessionID", sid) != sid:
+            return None
+        if item.get("type") in ("user", "compaction", "summary"):
+            return None
+        if item.get("type") != "assistant":
+            continue
+        observed = item.get("model") or {}
+        stamp = item.get("time") or {}
+        if (not isinstance(observed, dict) or not isinstance(stamp, dict)
+                or observed.get("providerID") != model.get("providerID")
+                or native_model_id(observed) != selected
+                or epoch_ms(stamp.get("completed")) < max(1, minimum_completed) or item.get("error")
+                or item.get("finish") in ("error", "unknown")
+                or item.get("summary") is True):
+            return None
+        parts = item.get("content")
+        steps = [part for part in parts if isinstance(part, dict) and part.get("type") == "step-finish"] if isinstance(parts, list) else []
+        tokens = steps[-1].get("tokens") if steps else item.get("tokens")
+        if not isinstance(tokens, dict) or not isinstance(tokens.get("cache"), dict):
+            return None
+        cache = tokens["cache"]
+        values = [context_count(value) for value in (tokens.get("input"), tokens.get("output"),
+                                                    cache.get("read"), cache.get("write"))]
+        return context_count(sum(values)) if None not in values and any(values) else None
+    return None
+
+
+def open_context_limit(item, model):
+    location = item.get("location") or {}
+    directory = location.get("directory") if isinstance(location, dict) else None
+    if not isinstance(directory, str) or not _local_path(Path(directory)):
+        return None
+    records = api("model?location%5Bdirectory%5D=" + quote(directory, safe=""))
+    if not isinstance(records, list):
+        return None
+    selected_id = model.get("id") or model.get("modelID")
+    provider_id = model.get("providerID")
+    if not isinstance(selected_id, str) or not isinstance(provider_id, str):
+        return None
+    matches = [record for record in records if isinstance(record, dict)
+               and record.get("providerID") == provider_id
+               and selected_id in (record.get("id"), record.get("modelID"))]
+    if len(matches) != 1 or not isinstance(matches[0].get("limit"), dict):
+        return None
+    limit = matches[0]["limit"]
+    return context_count(limit.get("input") if "input" in limit else limit.get("context"), 1)
+
+
+def open_context_target(sid, call=None):
+    call = api if call is None else call
+    if not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,120}", sid):
+        raise ValueError("invalid OpenCode id")
+    session = call("session/" + sid)
+    stamp = session.get("time") if isinstance(session, dict) else None
+    if (not isinstance(stamp, dict) or session.get("id") != sid or session.get("parentID")
+            or stamp.get("archived") or stamp.get("deleted")):
+        raise StaleRequest("missing OpenCode session")
+    return session
+
+
+def open_context_idle(session, active):
+    if not isinstance(active, dict):
+        return False
+    stamp = session["time"]
+    return (session["id"] not in active and epoch_ms(stamp.get("idle")) > 0
+            and 0 < epoch_ms(stamp.get("busy")) <= epoch_ms(stamp.get("idle"))
+            and session.get("outcome") == "succeeded")
+
+
+def open_context_owned(sid):
+    if conversation_origins("OpenCode", sid) != [sid]:
+        return False
+    if not (T3 / "userdata/statev2.sqlite").is_file():
+        return True
+    # Also reject any other T3 OpenCode instance with a matching native
+    # thread; conversation_origins covers Relay's registered instance.
+    try:
+        db = database()
+        try:
+            mapped = db.execute(f"""select 1 from {PREFIX}provider_threads
+                where driver='opencode' and
+                (provider_session_id=? or json_extract(payload_json,'$.nativeThreadRef.nativeId')=?)
+                limit 1""", (sid, sid)).fetchone()
+            return mapped is None
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        return False
+
+
+def open_context_revision(session):
+    # Only native identity and run clocks; no chat text, credentials or path.
+    model = session["model"]
+    stamp = session["time"]
+    binding = [session["id"], model.get("providerID"), native_model_id(model), model.get("variant"),
+               epoch_ms(stamp.get("busy")), epoch_ms(stamp.get("idle")), session.get("outcome")]
+    return hashlib.sha256(json.dumps(binding, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def open_context(sid, messages):
+    session = open_context_target(sid)
+    model = session.get("model")
+    if not isinstance(model, dict) or not _kompik_provider_id(model.get("providerID")):
+        return None
+    used = open_context_used(messages, sid, model, epoch_ms(session["time"].get("busy")))
+    try:
+        limit = open_context_limit(session, model)
+    except Exception:
+        limit = None
+    try:
+        can = (used is not None and model.get("providerID") == PROVIDER
+               and open_context_owned(sid) and open_context_idle(session, api("session/active"))
+               and compact_cli() is not None)
+    except Exception:
+        can = False
+    result = context_record("OpenCode", used, limit, can)
+    if can:
+        result["compact_revision"] = open_context_revision(session)
+    return result
+
+
+def t3_context(sid):
+    # The active provider thread is the exact T3 attribution boundary.
+    # Consume the native usedTokens as-is; cached input is already included.
+    db = database()
+    try:
+        row = db.execute(f"""select v.status, v.completed_at,
+                            json_type(v.payload_json, '$.tokenUsage.usedTokens'),
+                            json_extract(v.payload_json, '$.tokenUsage.usedTokens'),
+                            json_type(v.payload_json, '$.tokenUsage.maxTokens'),
+                            json_extract(v.payload_json, '$.tokenUsage.maxTokens')
+                 from {PREFIX}threads t
+                 join {PREFIX}provider_threads p on p.thread_id=t.thread_id
+                        and p.provider_thread_id=t.active_provider_thread_id
+                 join {PREFIX}provider_turns v on v.thread_id=p.thread_id
+                        and v.provider_thread_id=p.provider_thread_id
+                 where t.thread_id=? and t.archived_at is null and t.deleted_at is null
+                   and p.driver='opencode'
+                 order by v.ordinal desc, v.rowid desc limit 1""", (sid,)).fetchone()
+        if row is None:
+            return None
+        if row[0] != "completed" or not row[1] or row[2] != "integer":
+            return context_record("T3/OpenCode")
+        return context_record("T3/OpenCode", row[3], row[5] if row[4] == "integer" else None)
+    finally:
+        db.close()
+
+
+def compact_open_context(sid, revision):
+    if not isinstance(sid, str) or not re.fullmatch(r"ses_[A-Za-z0-9_-]{1,120}", sid):
+        raise ValueError("invalid OpenCode id")
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
+        raise StaleRequest("missing OpenCode revision")
+    if not open_context_owned(sid):
+        return {"error": "unsupported"}
+    binary = compact_cli()
+    if binary is None:
+        return {"error": "unsupported"}
+
+    def call(path, body=None):
+        return api(path, body, trusted_cli=binary)
+
+    session = open_context_target(sid, call)
+    model = session.get("model")
+    if native_model_id(model) is None or model.get("providerID") != PROVIDER:
+        return {"error": "unsupported"}
+    if open_context_revision(session) != revision:
+        raise StaleRequest("OpenCode session changed since display")
+    if session.get("outcome") != "succeeded":
+        return {"error": "busy" if sid in (call("session/active") or {}) else "unsupported"}
+    messages = call("session/" + sid + "/message?limit=40")
+    if open_context_used(messages, sid, model, epoch_ms(session["time"].get("busy"))) is None:
+        return {"error": "unsupported"}
+    rechecked = open_context_target(sid, call)
+    if not isinstance(rechecked.get("model"), dict) or open_context_revision(rechecked) != revision:
+        raise StaleRequest("OpenCode session changed")
+    if not open_context_owned(sid):
+        raise StaleRequest("OpenCode session ownership changed")
+    if not open_context_idle(rechecked, call("session/active")):
+        return {"error": "busy"}
+    # Queue never interrupts a prompt that begins between the check and POST.
+    request_id = "msg_" + uuid.uuid4().hex
+    receipt = call("session/" + sid + "/compact", {"id": request_id, "delivery": "queue"})
+    if (not isinstance(receipt, dict) or receipt.get("type") != "compaction"
+            or receipt.get("id") != request_id or receipt.get("sessionID") != sid):
+        return {"error": "unconfirmed"}
+    return {"requested": True}
+
+
+def transcript(client, sid, *, include_context=False):
     lines = []
+    context = None
     if client=="T3":
         db=database()
         try:
@@ -633,8 +862,19 @@ def transcript(client, sid):
                     lines.append(dict(role=role,text=content))
         finally:
             db.close()
+        if include_context:
+            try:
+                context = t3_context(sid)
+            except Exception:
+                pass
     else:
-        for msg in reversed(api("session/"+sid+"/message?limit=40")):
+        messages = api("session/"+sid+"/message?limit=40")
+        if include_context:
+            try:
+                context = open_context(sid, messages)
+            except Exception:
+                pass
+        for msg in reversed(messages):
             if msg["type"]=="user":
                 lines.append(dict(role="user",text=msg.get("text","")))
             if msg["type"]=="assistant":
@@ -649,7 +889,10 @@ def transcript(client, sid):
             value=line.get(field)
             if isinstance(value,str) and len(value)>40000:
                 line[field]=":"+value[-40000:]
-    return dict(messages=lines[-24:])
+    data = dict(messages=lines[-24:])
+    if context is not None:
+        data["context"] = context
+    return data
 
 
 def decide(req):
@@ -786,10 +1029,14 @@ def handle(req):
     if op=="read":
         client=req["client"]
         sid=ident(req["id"])
-        result=transcript(client,sid)
+        result=transcript(client,sid,include_context=True)
         if req.get("relay") is True:
             result["relay_origins"]=conversation_origins(client,sid)
         return result
+    if op=="compact":
+        if req["client"]!="OpenCode":
+            return {"error":"unsupported"}
+        return compact_open_context(req["id"],req.get("revision"))
     if op=="decide":
         return decide(req)
     raise ValueError("unknown operation")
@@ -808,6 +1055,6 @@ if __name__=="__main__":
     except (ValueError, KeyError, TypeError):
         result={"error":"invalid"}
     except Exception:
-        result={"error":"unconfirmed" if req.get("op")=="decide" else "unavailable"}
+        result={"error":"unconfirmed" if req.get("op") in ("decide","compact") else "unavailable"}
     print(json.dumps(result,ensure_ascii=True))
 

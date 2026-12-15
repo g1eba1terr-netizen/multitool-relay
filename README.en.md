@@ -94,6 +94,12 @@ Open **MultiTool Relay** from Start. Its folder also contains **Руководс
 
 Relay accepts PNG, JPEG and WebP images. It extracts text from ordinary PDFs and can pass PDFs directly to MoA. Scanned text recognition is not guaranteed. Direct audio and video inputs are unsupported. Tool-enabled responses may arrive as a block after validation. The client's configuration and permissions determine access to files, shell commands, browser features, skills and MCP servers.
 
+## Chat context and compaction
+Session context reports the latest measured context, not a sum of all turn tokens or an account quota. If a trustworthy measurement is missing, Relay does not guess.
+DeepSeek V4.1 Flash defaults to a 512,000-token window. Updates migrate the exact old stock setting of 65,536 and preserve customized limits. Other models keep their settings.
+OpenCode owns compaction. In T3, send `/compact` by itself in the desired chat. A summary can omit details; receiving a request acknowledgment does not mean completion.
+From beta.9 or earlier, run the new Setup EXE and choose **Update**. This migration cannot be applied by the old background updater. Do not uninstall first.
+
 ## Repair, update and remove
 
 Open **Settings → Updates** to see the installed version, check manually, or manage notifications. Notifications are independent of automatic installation. To install compatible updates in the background, run the current EXE once, then enable automatic updates. Compatible signed releases install when MultiTool, OpenCode and T3 are closed. Updates to the bridge or its dependencies still need the regular installer. See the [publisher guide](docs/publishing-updates.md).
