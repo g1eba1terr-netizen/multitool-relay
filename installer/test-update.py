@@ -88,7 +88,12 @@ def fixture(folder, tag, dependencies=b"runtime", pin=None, payload_overrides=No
             return 0; // fake safe cancellation, no files or processes changed
         }
         if(args.Length==0){
-            File.WriteAllText(IOPath.Combine(Root,"handoff-started"),App.Location);
+            // Publish a complete path before the parent observes the marker.
+            string marker=IOPath.Combine(Root,"handoff-started");
+            string ready=marker+"."+Guid.NewGuid().ToString("N");
+            File.WriteAllText(ready,App.Location);
+            if(File.Exists(marker)) File.Replace(ready,marker,null);
+            else File.Move(ready,marker);
             for(int n=0;n<200 && !File.Exists(IOPath.Combine(Root,"handoff-close"));n++)
                 Thread.Sleep(50);
             return 0;
@@ -527,7 +532,10 @@ def run(folder, sign):
             marker=root/"handoff-started"
             assert marker.exists(),(call.poll(), (root/"last-error.txt").read_text("utf-8-sig") if (root/"last-error.txt").exists() else "")
             staged=Path(marker.read_text(encoding="utf-8-sig"))
-            assert staged.parent.parent==wizard and staged.parent.name.startswith("RelayUpdate-")
+            # Assembly.Location may expand the runner's 8.3 TEMP alias.
+            assert staged.is_absolute() and staged.name==ASSET, staged
+            assert staged.parent.name.startswith("RelayUpdate-"), staged
+            assert staged.parent.parent.samefile(wizard), (staged,wizard)
             assert staged.read_bytes()==incompatible
             try:
                 with staged.open("r+b"):
